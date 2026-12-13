@@ -74,7 +74,7 @@ if exist "%SJ_PS_DONE%" goto :cleanup_and_exit
 
 rem --- Pure-batch fallback if PowerShell is unavailable or blocked by policy ---
 echo StarveJIT - Basic diagnostics ^(PowerShell unavailable^)
-if not defined SJ_DIAG_NO_UPLOAD echo System details and logs will be uploaded to Sentry and may contain personal data.
+if not defined SJ_DIAG_NO_UPLOAD echo System details and logs will be uploaded to Sentry.
 if not defined SJ_DIAG_NOTE if not defined SJ_DIAG_NO_PAUSE set /p "SJ_DIAG_NOTE=Describe the problem or press Enter to skip: "
 call :batch_fallback
 set "SJ_EXIT=%ERRORLEVEL%"
@@ -183,7 +183,7 @@ copy /b "%FB_ENV%"+"%~1"+"%FB_ENV%.nl" "%FB_ENV%.out" >nul 2>&1
 if not errorlevel 1 (
     curl.exe -sS -m 20 --fail -X POST -H "Content-Type: application/x-sentry-envelope" -H "X-Sentry-Auth: %FB_AUTH%" --data-binary "@%FB_ENV%.out" "%FB_URL%" >nul 2>&1
     if not errorlevel 1 (
-        echo Uploaded. Report ID: %FB_EID%
+        echo Report ID: %FB_EID%
     )
 )
 exit /b 0
@@ -222,7 +222,7 @@ Write-Host (Get-DiagText "StarveJIT $SJ_RELEASE 诊断" "StarveJIT $SJ_RELEASE D
 if ($noUpload) {
     Write-Host (Get-DiagText '离线模式，仅保存到本机。' 'Offline mode. The report stays on this PC.')
 } else {
-    Write-Host (Get-DiagText '系统信息和日志将上传至 Sentry，可能包含个人信息。' 'System details and logs will be sent to Sentry and may contain personal data.')
+    Write-Host (Get-DiagText '系统信息和日志将上传至 Sentry。' 'System details and logs will be sent to Sentry.')
 }
 if (-not $userNote -and -not $env:SJ_DIAG_NO_PAUSE) {
     $userNote = Read-Host (Get-DiagText '问题描述（回车跳过）' 'Describe the problem or press Enter to skip')
@@ -1807,8 +1807,7 @@ if (-not $noUpload) {
 
 $shortId = $eventId.Substring(0, 8)
 if ($uploaded) {
-    Write-Host (Get-DiagText '上传成功，请将诊断编号发给作者：' 'Uploaded. Send this report ID to the author:')
-    Write-Host $eventId
+    Write-Host (Get-DiagText "诊断编号: $eventId" "Report ID: $eventId")
     if ($savePath) {
         [IO.File]::WriteAllText($savePath, $diagReportText, $utf8NoBom)
     }
