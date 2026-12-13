@@ -96,6 +96,57 @@ def native(path):
     return "Z:" + str(path).replace("/", "\\") if WINE else str(path)
 
 
+@unittest.skipUnless(os.name == "nt", "Windows batch diagnostics")
+class TestDiagnose(unittest.TestCase):
+    def test_offline_and_loopback(self):
+        tmp = tempfile.TemporaryDirectory(prefix="SJ diagnosis ")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        bin64 = root / "bin64"
+        bin64.mkdir()
+        (bin64 / "dontstarve_steam_x64.exe").touch()
+        dll = bin64 / "dbghelp.dll"
+        dll.touch()
+        Path(str(dll) + ":Zone.Identifier").write_bytes(
+            b"[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.invalid/?sig=SECRET_URL\r\n")
+        injector = root / "starvejit_dst.log"
+        injector.write_text("test injector\n", encoding="utf8")
+        # Put metadata outside both the first 80 lines and the last 256 KiB.
+        head = "[00:00:01]: SteamID: 76561199999999999\n[00:00:01]: [Say] SECRET_CHAT\n"
+        head += "".join(f"startup {i}\n" for i in range(100))
+        tail = "".join(f"tail {i} {'x' * 1024}\n" for i in range(270))
+        (root / "client_log.txt").write_text(head + START * 2 + tail, encoding="utf8")
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+        self.addCleanup(httpd.server_close)
+        httpd.received, httpd.code, httpd.delay = [], 200, 0
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        env = dict(os.environ, SENTRY_DSN=f"http://abc@127.0.0.1:{httpd.server_port}/1",
+                   SJ_DIAG_KLEI_DIR=str(root), STARVEJIT_DST_LOG=str(injector),
+                   SENTRY_ENVIRONMENT="development", SJ_DIAG_FB_URL="")
+        report = root / "report.txt"
+        args = ["cmd.exe", "/d", "/c", r"dst\starvejit-dst-win64-diagnose.bat", root,
+                "--no-pause", "--note", "诊断 test", "--out", report]
+        subprocess.run([*args, "--no-upload"], cwd=ROOT, env=env, capture_output=True,
+                       timeout=60, check=True)
+        self.assertFalse(httpd.received)
+        self.assertTrue("DBGHELP_MOTW_PRESENT" in report.read_text(encoding="utf8"))
+        result = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, timeout=60, check=True)
+        self.assertEqual(len(httpd.received), 1)
+        path, _, body = httpd.received[0]
+        self.assertEqual(path, "/api/1/envelope/")
+        event, files = unpack(body)
+        self.assertTrue(event["event_id"].encode() in result.stdout)
+        self.assertEqual(event["extra"]["user_note"], "诊断 test")
+        self.assertEqual(event["contexts"]["diagnose"]["loaded_mod_count"], 4)
+        self.assertEqual(event["contexts"]["versions"]["starvejit_log_companion"], "1.1.2")
+        self.assertTrue(files["diagnosis-report.txt"] == report.read_bytes())
+        self.assertTrue(b"intermediate log lines omitted" in files["client_log.txt"])
+        for marker in (b"SECRET_URL", b"SECRET_CHAT", b"76561199999999999"):
+            self.assertFalse(marker in body or marker in result.stdout)
+
+
 class TestReporter(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

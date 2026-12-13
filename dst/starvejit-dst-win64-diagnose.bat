@@ -382,12 +382,9 @@ function Get-FileVersionStr([string]$path) {
 
 function Test-ZoneIdentifier([string]$path) {
     try {
-        $zonePath = $path + ':Zone.Identifier'
-        if (Get-Command Get-Content -ErrorAction SilentlyContinue) {
-            try {
-                $lines = Get-Content -LiteralPath $path -Stream 'Zone.Identifier' -ErrorAction Stop
-                if ($lines) { return (($lines -join '; ').Trim()) }
-            } catch {}
+        # HostUrl and ReferrerUrl may contain signed download credentials.
+        foreach ($line in (Get-Content -LiteralPath $path -Stream 'Zone.Identifier' -ErrorAction Stop)) {
+            if ($line -match '^\s*ZoneId\s*=\s*([0-4])\s*\x00?$') { return $Matches[1] }
         }
     } catch {}
     return ''
@@ -513,7 +510,7 @@ function Read-PeInfo([string]$path, [bool]$scanStarveJit) {
 }
 
 # Repeat-folding log reader (matches FoldedLog contract: first 80 lines + up to maxTailBytes folded tail)
-function Get-FoldedLog([string]$path, [int]$startupCap, [int]$maxTailBytes) {
+function Get-FoldedLog([string]$path, [int]$startupCap, [int]$maxTailBytes, $metadata = $null) {
     if (-not $path -or -not (Test-Path -LiteralPath $path)) { return '' }
     $fs = $null
     $sr = $null
@@ -555,6 +552,12 @@ function Get-FoldedLog([string]$path, [int]$startupCap, [int]$maxTailBytes) {
                 $body = $ln.Substring($m.Length)
             }
             if ($body.Length -gt 8192) { $body = $body.Substring(0, 8192) + '...[truncated]' }
+            $body = $body -replace '\b(?:[KO]U_[\w-]+|7656119\d{10})\b', '[redacted]'
+            $body = $body -replace '^(Command Line Arguments|Logging in as|using inventory state token|\[(?:Say|Whisper|Chat)\]).*$', '$1 [redacted]'
+            # Preserve startup metadata before trimming the middle of the attachment.
+            if ($null -ne $metadata -and $body -match '^(?:Version:|Steam AppBuildID:|Loading mod:|\[StarveJIT\] Active:)') {
+                $metadata.Add($body)
+            }
             $fc = $folded.Count
             if ($fc -gt 0 -and $folded[$fc - 1].Body -eq $body) {
                 $folded[$fc - 1].Count++
@@ -755,6 +758,8 @@ try {
     $cs = Get-WmiObject -Class Win32_ComputerSystem -ErrorAction Stop
     if ($cs -and $cs.TotalPhysicalMemory) { $ramTotal = [uint64]$cs.TotalPhysicalMemory }
     $osWmi = Get-WmiObject -Class Win32_OperatingSystem -ErrorAction Stop
+    # The registry ProductName can still say Windows 10 on Windows 11.
+    if ($osWmi -and $osWmi.Caption) { $osProduct = $osWmi.Caption.Trim() }
     if ($osWmi -and $osWmi.FreePhysicalMemory) { $ramAvail = [uint64]$osWmi.FreePhysicalMemory * 1024 }
     $vcs = Get-WmiObject -Class Win32_VideoController -ErrorAction Stop
     foreach ($vc in @($vcs)) {
@@ -1112,8 +1117,8 @@ if ($dstDir) {
         $dbghelpPe.AuthSig = Get-AuthSigStatus (Join-Path $bin64 'dbghelp.dll')
     }
 
-    if ($dbghelpPe.Exists -and $dbghelpPe.ZoneId) {
-        Add-Issue 'DBGHELP_MOTW_BLOCKED' "bin64\dbghelp.dll has Windows Mark-of-the-Web Zone.Identifier ($($dbghelpPe.ZoneId))." "bin64\dbghelp.dll 带有网络下载锁定标记（Zone.Identifier），部分安全软件可能阻止加载。"
+    if ($dbghelpPe.Exists -and $dbghelpPe.ZoneId -match '^[34]$') {
+        Add-Issue 'DBGHELP_MOTW_PRESENT' "bin64\dbghelp.dll has Windows Mark-of-the-Web (ZoneId=$($dbghelpPe.ZoneId)). This alone does not confirm a load failure." "bin64\dbghelp.dll 带有网络下载标记（Zone.Identifier），仅凭此标记无法确认加载失败。"
     }
 
     if ($bin32DbghelpPe.Exists) {
@@ -1236,7 +1241,8 @@ if ($dbghelpStateTag -eq 'starvejit' -and (-not $sjLogText)) {
 $docsDir = [Environment]::GetFolderPath('MyDocuments')
 $kleiDir = if ($env:SJ_DIAG_KLEI_DIR) { $env:SJ_DIAG_KLEI_DIR } elseif ($docsDir) { Join-Sub $docsDir 'Klei\DoNotStarveTogether' } else { '' }
 $clientLogPath = if ($kleiDir) { Join-Sub $kleiDir 'client_log.txt' } else { '' }
-$clientLogText = Get-FoldedLog $clientLogPath 80 (256 * 1024)
+$clientMetadata = New-Object System.Collections.Generic.List[string]
+$clientLogText = Get-FoldedLog $clientLogPath 80 (256 * 1024) $clientMetadata
 $clientLogMeta = if ($clientLogPath -and (Test-Path -LiteralPath $clientLogPath)) {
     $fi = Get-Item -LiteralPath $clientLogPath -ErrorAction SilentlyContinue
     "exists=True, size=$(if($fi){$fi.Length}else{0}), mtime=$(if($fi){$fi.LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm:ssZ')}else{''})"
@@ -1249,9 +1255,9 @@ $logSjEngine = ''
 $logSjCompanion = ''
 $logMods = New-Object System.Collections.Generic.List[string]
 $modsMap = @{}
-if ($clientLogText) {
+if ($clientMetadata.Count -gt 0) {
     $seenMod = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
-    foreach ($ln in ($clientLogText -split "`r?`n")) {
+    foreach ($ln in $clientMetadata) {
         $m = [regex]::Match($ln, 'Version:\s*([0-9]{4,9})\s*$')
         if ($m.Success) { $logDstVer = $m.Groups[1].Value }
         $m = [regex]::Match($ln, 'Steam AppBuildID:\s*([0-9]{1,12})')
