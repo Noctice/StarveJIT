@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul 2>&1
 
-title StarveJIT Windows x64 Diagnostics / 诊断工具
+title StarveJIT Windows Diagnostics
 
 set "SJ_SELF=%~f0"
 set "SJ_DIAG_DST_ARG="
@@ -10,6 +10,7 @@ set "SJ_DIAG_NOTE="
 set "SJ_DIAG_NO_PAUSE="
 set "SJ_DIAG_NO_UPLOAD="
 set "SJ_DIAG_SAVE_PATH="
+set "SJ_BASIC_MODE="
 
 :parse_args
 if "%~1"=="" goto :args_done
@@ -43,40 +44,14 @@ goto :parse_args
 
 :show_help
 echo Usage: %~nx0 [DST_DIR] [--note "symptom"] [--no-upload] [--no-pause] [--out FILE]
-echo Strictly READ-ONLY diagnostic tool for StarveJIT on Windows x64.
-echo 严格只读的 StarveJIT Windows 64 位安装与启动故障诊断工具。
+echo Uploads system details and logs to Sentry unless --no-upload is set.
 exit /b 0
 
 :args_done
-echo ========================================================================
-echo   StarveJIT v1.1.2 - Windows x64 Diagnostics / 安装与启动诊断工具
-echo ========================================================================
-echo [INFO] Strictly READ-ONLY: never modifies game files, Steam, or registry.
-echo [说明] 本工具严格只读，绝不修改任何游戏文件、Steam 配置或注册表。
-if not defined SJ_DIAG_NO_UPLOAD (
-    echo [INFO] Collects system/DST/StarveJIT versions, PE headers, logs, and WER
-    echo        crash events, then uploads to StarveJIT Sentry and prints a Report ID.
-    echo [说明] 将收集系统/游戏/StarveJIT 版本、PE 信息、日志与系统崩溃事件，
-    echo        自动上传至 StarveJIT Sentry 并返回诊断编号（可贴到评论区反馈）。
-) else (
-    echo [INFO] --no-upload mode: saves report locally without uploading.
-    echo [说明] 离线模式（--no-upload）：仅在本地保存诊断报告，不上传。
-)
-echo.
-
-if not defined SJ_DIAG_NOTE if not defined SJ_DIAG_NO_PAUSE (
-    echo Optional 1-line note ^(e.g. "game window won't open" / "install failed", Enter to skip^):
-    echo 可选：用一句话描述遇到的问题（如“装完点开始没反应”“安装失败”），直接回车跳过：
-    set /p "SJ_DIAG_NOTE=> "
-    echo.
-)
-
+rem Keep the cmd.exe launcher ASCII-only. PowerShell handles localized console text.
 set "SJ_DIAG_WORK=%TEMP%\starvejit_diag_%RANDOM%_%RANDOM%"
 mkdir "%SJ_DIAG_WORK%" >nul 2>&1
 set "SJ_PS_DONE=%SJ_DIAG_WORK%\ps_done.flag"
-
-echo [INFO] Collecting diagnostics... / 正在收集诊断信息，请稍候...
-echo.
 
 set "SJ_PS_EXE="
 where powershell.exe >nul 2>&1 && set "SJ_PS_EXE=powershell.exe"
@@ -98,19 +73,21 @@ if defined SJ_PS_EXE (
 if exist "%SJ_PS_DONE%" goto :cleanup_and_exit
 
 rem --- Pure-batch fallback if PowerShell is unavailable or blocked by policy ---
-echo [WARN] PowerShell failed or is restricted; running pure-batch fallback...
-echo [警告] PowerShell 不可用或被策略限制，已自动切换为纯批处理诊断模式...
+echo StarveJIT - Basic diagnostics ^(PowerShell unavailable^)
+if not defined SJ_DIAG_NO_UPLOAD echo System details and logs will be uploaded to Sentry and may contain personal data.
+if not defined SJ_DIAG_NOTE if not defined SJ_DIAG_NO_PAUSE set /p "SJ_DIAG_NOTE=Describe the problem or press Enter to skip: "
 call :batch_fallback
 set "SJ_EXIT=%ERRORLEVEL%"
 
 :cleanup_and_exit
 if exist "%SJ_DIAG_WORK%" rmdir /s /q "%SJ_DIAG_WORK%" >nul 2>&1
-echo.
-echo ========================================================================
-if not defined SJ_DIAG_NO_PAUSE pause
+if not defined SJ_DIAG_NO_PAUSE (
+    if defined SJ_BASIC_MODE (pause) else (pause >nul)
+)
 exit /b %SJ_EXIT%
 
 :batch_fallback
+set "SJ_BASIC_MODE=1"
 set "FB_REPORT=%SJ_DIAG_SAVE_PATH%"
 if not defined FB_REPORT (
     if exist "%USERPROFILE%\Desktop" (
@@ -126,9 +103,7 @@ if not defined SJ_DIAG_NO_UPLOAD (
     if not errorlevel 1 call :batch_fallback_upload "%FB_REPORT%"
 )
 
-echo [INFO] Fallback report saved to: "%FB_REPORT%"
-echo [信息] 纯批处理诊断报告已保存至: "%FB_REPORT%"
-echo [INFO] Please share this file with the author. / 请将该文件内容反馈给作者。
+echo Local report: "%FB_REPORT%"
 exit /b 0
 
 :batch_fallback_body
@@ -208,8 +183,7 @@ copy /b "%FB_ENV%"+"%~1"+"%FB_ENV%.nl" "%FB_ENV%.out" >nul 2>&1
 if not errorlevel 1 (
     curl.exe -sS -m 20 --fail -X POST -H "Content-Type: application/x-sentry-envelope" -H "X-Sentry-Auth: %FB_AUTH%" --data-binary "@%FB_ENV%.out" "%FB_URL%" >nul 2>&1
     if not errorlevel 1 (
-        echo [OK] Fallback diagnostic uploaded via curl.exe! Report ID: %FB_EID%
-        echo [成功] 已通过 curl.exe 上传诊断报告！诊断编号: %FB_EID%
+        echo Uploaded. Report ID: %FB_EID%
     )
 )
 exit /b 0
@@ -236,6 +210,24 @@ $dstArg    = $env:SJ_DIAG_DST_ARG
 $userNote  = $env:SJ_DIAG_NOTE
 $noUpload  = ($env:SJ_DIAG_NO_UPLOAD -eq '1')
 $savePath  = $env:SJ_DIAG_SAVE_PATH
+
+# Windows PowerShell may use an English UI on a Chinese system.
+$lang = if ($env:SJ_DIAG_LANG) { $env:SJ_DIAG_LANG } else { [Globalization.CultureInfo]::CurrentCulture.Name }
+function Get-DiagText([string]$zh, [string]$en) {
+    if ($lang -match '^zh') { return $zh }
+    return $en
+}
+
+Write-Host (Get-DiagText "StarveJIT $SJ_RELEASE 诊断" "StarveJIT $SJ_RELEASE Diagnostics")
+if ($noUpload) {
+    Write-Host (Get-DiagText '离线模式，仅保存到本机。' 'Offline mode. The report stays on this PC.')
+} else {
+    Write-Host (Get-DiagText '系统信息和日志将上传至 Sentry，可能包含个人信息。' 'System details and logs will be sent to Sentry and may contain personal data.')
+}
+if (-not $userNote -and -not $env:SJ_DIAG_NO_PAUSE) {
+    $userNote = Read-Host (Get-DiagText '问题描述（回车跳过）' 'Describe the problem or press Enter to skip')
+}
+Write-Host (Get-DiagText '正在诊断…' 'Running diagnostics...')
 
 if (-not $workDir) { $workDir = Join-Path ([IO.Path]::GetTempPath()) ('starvejit_diag_' + [Guid]::NewGuid().ToString('N').Substring(0,8)) }
 if (-not (Test-Path -LiteralPath $workDir)) { New-Item -ItemType Directory -Path $workDir -Force | Out-Null }
@@ -643,10 +635,15 @@ function Get-FoldedLog([string]$path, [int]$startupCap, [int]$maxTailBytes, $met
 # ========================================================================
 $issues = New-Object System.Collections.Generic.List[string]
 $issueDetails = New-Object System.Collections.Generic.List[string]
+$consoleIssues = New-Object System.Collections.Generic.List[string]
 function Add-Issue([string]$code, [string]$en, [string]$zh) {
     if (-not $issues.Contains($code)) {
         $issues.Add($code)
         $issueDetails.Add("[$code] $en | $zh")
+        # A download zone alone is not evidence of a failed launch.
+        if ($code -ne 'DBGHELP_MOTW_PRESENT') {
+            $consoleIssues.Add((Get-DiagText $zh $en))
+        }
     }
 }
 
@@ -1725,21 +1722,9 @@ $envelopeBytes = $ms.ToArray()
 $ms.Dispose()
 
 # ========================================================================
-# 8. Print Local Bilingual Auto-Diagnosis Summary
+# 8. Keep technical details and secondary findings in the report.
 # ========================================================================
-Write-Host '--- Local Diagnosis Summary / 本地诊断摘要 ---'
-Write-Host ("OS:        $osProduct $osDisplay (Build $osBuildFull, $osArch)" + $(if ($wineVer) { " [Wine/Proton $wineVer]" } else { '' }))
-Write-Host ("DST Dir:   " + $(if ($dstDir) { $dstDir } else { '(NOT FOUND / 未找到)' }))
-Write-Host ("DST Build: match=$buildMatchTag (version.txt=$dstVersionTxt, manifest=$appManifestBuild, log=$logDstVer)")
-Write-Host ("dbghelp:   state=$dbghelpStateTag" + $(if ($dbghelpPe -and $dbghelpPe.EmbeddedStarveJitVer) { " (StarveJIT $($dbghelpPe.EmbeddedStarveJitVer))" } else { '' }))
-if ($issueDetails.Count -eq 0) {
-    Write-Host '[OK] No obvious installation or startup issues detected locally.'
-    Write-Host '[正常] 本地未检测到明显的安装或启动异常。'
-} else {
-    Write-Host ("[WARN] Detected $($issueDetails.Count) issue(s) / 检测到 $($issueDetails.Count) 项问题:")
-    foreach ($idLine in $issueDetails) { Write-Host "  * $idLine" }
-}
-Write-Host ''
+if ($consoleIssues.Count -gt 0) { Write-Host $consoleIssues[0] }
 
 # ========================================================================
 # 9. Upload Envelope (HttpWebRequest TLS 1.2 -> curl.exe fallback) or Save
@@ -1822,18 +1807,15 @@ if (-not $noUpload) {
 
 $shortId = $eventId.Substring(0, 8)
 if ($uploaded) {
-    Write-Host '========================================================================'
-    Write-Host "  [OK] Diagnostic report uploaded successfully! (HTTP $httpStatus)"
-    Write-Host "  [成功] 诊断报告已上传成功！(HTTP $httpStatus)"
-    Write-Host "  Report ID / 诊断编号: $eventId"
-    Write-Host ''
-    Write-Host '  Please copy and paste the Report ID above in your Bilibili comment / GitHub issue!'
-    Write-Host '  请复制上方的诊断编号（Report ID）贴到 B 站评论区或 GitHub Issue，作者即可直接定位问题！'
-    Write-Host '========================================================================'
+    Write-Host (Get-DiagText '上传成功，请将诊断编号发给作者：' 'Uploaded. Send this report ID to the author:')
+    Write-Host $eventId
     if ($savePath) {
         [IO.File]::WriteAllText($savePath, $diagReportText, $utf8NoBom)
     }
 } else {
+    if (-not $noUpload) {
+        $diagReportText += "`r`n[UPLOAD FAILED] HTTP $httpStatus $uploadErr`r`n"
+    }
     $localFile = $savePath
     if (-not $localFile) {
         $desk = [Environment]::GetFolderPath('Desktop')
@@ -1850,15 +1832,14 @@ if ($uploaded) {
         [IO.File]::WriteAllText($localFile, $diagReportText, $utf8NoBom)
     }
     if ($noUpload) {
-        Write-Host "[OK] Offline diagnostic report saved (--no-upload): $localFile"
-        Write-Host "[完成] 离线诊断报告已保存至: $localFile"
+        Write-Host (Get-DiagText '报告已保存：' 'Report saved to:')
     } else {
-        Write-Host "[WARN] Upload failed (HTTP $httpStatus): $uploadErr"
-        Write-Host "[警告] 自动上传失败（网络/代理受限），已将诊断报告保存至本地："
-        Write-Host "  $localFile"
-        Write-Host '  Please send this file to the author. / 请将该文件发给作者以便排查。'
+        Write-Host (Get-DiagText '上传失败，报告已保存到本机：' 'Upload failed. Local report saved to:')
     }
-    Write-Host "  Report ID / 诊断编号: $eventId"
+    Write-Host $localFile
+}
+if (-not $env:SJ_DIAG_NO_PAUSE) {
+    Write-Host (Get-DiagText '按任意键退出。' 'Press any key to exit.')
 }
 
 if ($psDoneFlg) {

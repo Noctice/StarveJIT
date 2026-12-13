@@ -98,6 +98,11 @@ def native(path):
 
 @unittest.skipUnless(os.name == "nt", "Windows batch diagnostics")
 class TestDiagnose(unittest.TestCase):
+    def test_ascii_launcher(self):
+        script = (ROOT / "dst/starvejit-dst-win64-diagnose.bat").read_bytes()
+        launcher, marker, _ = script.partition(b"\n#__STARVEJIT_PS__")
+        self.assertTrue(marker and launcher.isascii())
+
     def test_offline_and_loopback(self):
         tmp = tempfile.TemporaryDirectory(prefix="SJ diagnosis ")
         self.addCleanup(tmp.cleanup)
@@ -128,16 +133,26 @@ class TestDiagnose(unittest.TestCase):
         report = root / "report.txt"
         args = ["cmd.exe", "/d", "/c", r"dst\starvejit-dst-win64-diagnose.bat", root,
                 "--no-pause", "--note", "诊断 test", "--out", report]
-        subprocess.run([*args, "--no-upload"], cwd=ROOT, env=env, capture_output=True,
-                       timeout=60, check=True)
+        offline = subprocess.run([*args, "--no-upload"], cwd=ROOT, env=dict(env, SJ_DIAG_LANG="en"),
+                                 capture_output=True, timeout=60, check=True)
         self.assertFalse(httpd.received)
+        self.assertEqual(offline.stderr, b"")
+        self.assertIn(b"Report saved to:", offline.stdout)
+        self.assertNotIn(b"report ID", offline.stdout)
+        self.assertNotIn("正在诊断".encode(), offline.stdout)
         self.assertTrue("DBGHELP_MOTW_PRESENT" in report.read_text(encoding="utf8"))
+        env["SJ_DIAG_LANG"] = "zh-CN"
         result = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, timeout=60, check=True)
+        self.assertEqual(result.stderr, b"")
+        self.assertIn("上传成功".encode(), result.stdout)
+        self.assertNotIn(b"Report ID", result.stdout)
+        self.assertNotIn(b"DBGHELP_MOTW", result.stdout)
+        self.assertLessEqual(len(result.stdout.splitlines()), 6)
         self.assertEqual(len(httpd.received), 1)
         path, _, body = httpd.received[0]
         self.assertEqual(path, "/api/1/envelope/")
         event, files = unpack(body)
-        self.assertTrue(event["event_id"].encode() in result.stdout)
+        self.assertEqual(result.stdout.splitlines()[-1], event["event_id"].encode())
         self.assertEqual(event["extra"]["user_note"], "诊断 test")
         self.assertEqual(event["contexts"]["diagnose"]["loaded_mod_count"], 4)
         self.assertEqual(event["contexts"]["versions"]["starvejit_log_companion"], "1.1.2")
@@ -145,6 +160,14 @@ class TestDiagnose(unittest.TestCase):
         self.assertTrue(b"intermediate log lines omitted" in files["client_log.txt"])
         for marker in (b"SECRET_URL", b"SECRET_CHAT", b"76561199999999999"):
             self.assertFalse(marker in body or marker in result.stdout)
+
+        report.unlink()
+        httpd.code = 503
+        failed = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, timeout=60, check=True)
+        self.assertTrue(report.is_file())
+        self.assertIn("上传失败".encode(), failed.stdout)
+        self.assertNotIn("诊断编号".encode(), failed.stdout)
+        self.assertNotRegex(failed.stdout, rb"(?m)^[0-9a-f]{32}\r?$")
 
 
 class TestReporter(unittest.TestCase):
