@@ -43,6 +43,8 @@ Tested builds (all default settings): Vanilla DST (Build 765779), HyperCore Serv
 
 ## Install & Uninstall
 
+Builds that include the [Windows crash reporter](docs/windows-crash-reporting.md) leave reporting off by default. Run `bin64\StarveJIT\StarveJITReporter.exe` to enable or disable it.
+
 ### Windows / Linux & Steam Deck (Client + Self-Hosted)
 
 - **Option 1 (Recommended)**: Subscribe and enable the [Steam Workshop companion mod](https://steamcommunity.com/sharedfiles/filedetails/?id=3853257361), then click **StarveJIT** next to the game build number and select **Open Downloads** to get `StarveJIT-*-win64-dst.zip` (or grab it directly from [Releases](https://github.com/f1sherb0y/StarveJIT/releases/latest)). Extract and run:

@@ -71,6 +71,8 @@ fi
 
 # Bundled Win64 proxy DLL + native Windows & Proton installers
 cp -f "$WIN64_DLL" "$OUT_DIR/bin64/dbghelp.dll"
+source "$SCRIPT_DIR/stage_reporter.sh"
+stage_reporter "$OUT_DIR/bin64" "$(awk -F'"' '/^version = / {print $2; exit}' "$OUT_DIR/modinfo.lua")"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install.bat" "$OUT_DIR/install_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall.bat" "$OUT_DIR/uninstall_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install" "$OUT_DIR/install_proton.sh"
@@ -90,6 +92,9 @@ chmod +x "$OUT_DIR/linux64/starvejit-dst-launch"
         bin64/dbghelp.dll \
         linux64/libstarvejit.so \
         linux64/libstarvejit_dst.so > SHA256SUMS.txt
+    if [[ -d bin64/StarveJIT ]]; then
+        sha256sum bin64/StarveJIT/* >> SHA256SUMS.txt
+    fi
 )
 
 echo "[package_workshop] Workshop mod staged at $OUT_DIR:"

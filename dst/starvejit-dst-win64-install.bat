@@ -162,6 +162,18 @@ if errorlevel 1 (
     goto :fail
 )
 
+rem Optional reporter, disabled until the user explicitly opts in.
+for %%D in ("%PROXY_DLL%") do set "SJ_REPORT_SRC=%%~dpDStarveJIT"
+set "SJ_REPORT_DEST=%BIN64_DIR%\StarveJIT"
+if exist "!SJ_REPORT_SRC!\reporter.version" (
+    if not exist "!SJ_REPORT_DEST!\" mkdir "!SJ_REPORT_DEST!"
+    for %%F in (StarveJITReporter.exe LICENSE-sentry.txt reporter.version dsn.txt) do (
+        copy /y "!SJ_REPORT_SRC!\%%F" "!SJ_REPORT_DEST!\%%F" >nul
+        if errorlevel 1 goto :fail
+    )
+    echo [INFO] Optional crash reporting: bin64\StarveJIT\StarveJITReporter.exe
+    echo [信息] 如需开启或关闭故障上报，运行 bin64\StarveJIT\StarveJITReporter.exe
+)
 echo [OK] Installed StarveJIT successfully!
 echo [成功] StarveJIT 安装完成！
 echo.

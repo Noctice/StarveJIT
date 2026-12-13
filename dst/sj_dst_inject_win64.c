@@ -51,6 +51,7 @@
 #include "sj_dst_opt_win64.h"
 #include "sj_dst_opt_win64_server.h"
 #include "dbghelp_proxy.h"
+#include "sj_reporter_win64.h"
 
 /* --- Lazy-forwarding proxy for real system32\dbghelp.dll ----------------- */
 
@@ -255,6 +256,7 @@ static lua_State *sj_dst_newstate(lua_Alloc f, void *ud)
 {
   lua_State *L = NULL;
   const char *jit_env = getenv("STARVEJIT_DST_JIT");
+  sj_report_start(g_profile->is_client, !jit_env || strcmp(jit_env, "0") != 0);
 
   if (g_dst_debug)
     sj_log("sj_dst_newstate(f=%p, ud=%p)", (void *)f, ud);

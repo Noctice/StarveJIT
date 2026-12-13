@@ -39,7 +39,7 @@ $(WIN64_DIR):
 $(WIN64_DIR)/sj_dst_bindings_win64.o: sj_dst_bindings.c sj_dst_bindings.h | $(WIN64_DIR)
 	$(WIN64_CC) $(WIN64_CFLAGS) -c -o $@ $<
 
-$(WIN64_DIR)/sj_dst_inject_win64.o: sj_dst_inject_win64.c sj_dst_bindings.h sj_dst_opt_win64.h sj_dst_opt_win64_server.h dbghelp_proxy.h | $(WIN64_DIR)
+$(WIN64_DIR)/sj_dst_inject_win64.o: sj_dst_inject_win64.c sj_dst_bindings.h sj_dst_opt_win64.h sj_dst_opt_win64_server.h dbghelp_proxy.h sj_reporter_win64.h | $(WIN64_DIR)
 	$(WIN64_CC) $(WIN64_CFLAGS) -c -o $@ $<
 
 $(WIN64_DIR)/sj_dst_opt_win64.o: sj_dst_opt_win64.c sj_dst_opt_win64.h | $(WIN64_DIR)
@@ -60,7 +60,7 @@ $(WIN64_DLL): $(WIN64_DIR)/sj_dst_inject_win64.o $(WIN64_DIR)/sj_dst_opt_win64.o
 		$(WIN64_DIR)/dbghelp_proxy_win64.o \
 		dbghelp.def \
 		$(WIN64_LIB_A) \
-		-static-libgcc -Wl,--enable-stdcall-fixup -lm
+		-static-libgcc -Wl,--enable-stdcall-fixup,--build-id -lshell32 -lm
 
 clean:
 	rm -f sj_dst_bindings.o sj_dst_inject.o sj_dst_opt_linux.o libstarvejit_dst_bindings.a libstarvejit_dst.so

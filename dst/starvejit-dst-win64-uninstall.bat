@@ -135,6 +135,17 @@ if exist "%TARGET_DLL%" (
     echo [信息] 目标目录中未安装 StarveJIT。
 )
 
+set "SJ_REPORT_DEST=%DST_DIR%\bin64\StarveJIT"
+if exist "!SJ_REPORT_DEST!\reporter.version" (
+    for %%F in (StarveJITReporter.exe LICENSE-sentry.txt dsn.txt reporter.version) do (
+        if exist "!SJ_REPORT_DEST!\%%F" (
+            del /f /q "!SJ_REPORT_DEST!\%%F"
+            if errorlevel 1 goto :fail
+        )
+    )
+    rd "!SJ_REPORT_DEST!" 2>nul
+)
+
 if exist "%TARGET_DLL%.bak" (
     move /y "%TARGET_DLL%.bak" "%TARGET_DLL%" >nul
     echo [INFO] Restored backup dbghelp.dll.bak -^> dbghelp.dll

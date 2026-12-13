@@ -43,6 +43,8 @@
 
 ## 安装与卸载
 
+包含 [Windows 故障上报程序](docs/windows-crash-reporting.md) 的构建默认关闭上报。运行 `bin64\StarveJIT\StarveJITReporter.exe` 可选择开启或关闭。安装程序和游戏启动时不会要求你授权上报。
+
 ### Windows / Linux & Steam Deck（客户端 + 自建房）
 
 - **方式一（推荐）**：订阅并启用 [Steam 创意工坊伴生模组](https://steamcommunity.com/sharedfiles/filedetails/?id=3853257361)，在主菜单点击右下角版本号旁的 **StarveJIT** 文字，选择「打开下载页」，下载 `StarveJIT-*-win64-dst.zip`（或直接从 [Releases](https://github.com/f1sherb0y/StarveJIT/releases/latest) 下载），解压后运行：

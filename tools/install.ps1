@@ -213,12 +213,23 @@ if (-not $targets -or $targets.Count -eq 0) {
     exit 1
 }
 
+$reportFiles = @('StarveJITReporter.exe','LICENSE-sentry.txt','dsn.txt','reporter.version')
 if ($Uninstall) {
     foreach ($t in $targets) {
         $dstDll = Join-Path $t "bin64\dbghelp.dll"
         if (Test-Path -LiteralPath $dstDll) {
             Remove-Item -Force -LiteralPath $dstDll
             Write-Host "[OK] Removed $dstDll" -ForegroundColor Green
+        }
+        $reportDir = Join-Path $t "bin64\StarveJIT"
+        if (Test-Path -LiteralPath (Join-Path $reportDir 'reporter.version')) {
+            foreach ($file in $reportFiles) {
+                $path = Join-Path $reportDir $file
+                if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+            }
+            if (-not (Get-ChildItem -LiteralPath $reportDir -Force)) {
+                Remove-Item -LiteralPath $reportDir
+            }
         }
         $bak = "$dstDll.bak"
         if (Test-Path -LiteralPath $bak) {
@@ -273,6 +284,15 @@ try {
             }
         }
         Copy-Item -Force -LiteralPath $srcDll -Destination $dstDll
+        $reportSrc = Join-Path (Split-Path -Parent $srcDll) 'StarveJIT'
+        if (Test-Path -LiteralPath (Join-Path $reportSrc 'reporter.version')) {
+            $reportDir = Join-Path $bin64 'StarveJIT'
+            New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+            foreach ($file in $reportFiles) {
+                Copy-Item -LiteralPath (Join-Path $reportSrc $file) -Destination $reportDir -Force
+            }
+            Write-Host "[INFO] Optional crash reporting settings: $reportDir\StarveJITReporter.exe"
+        }
         Write-Host "[OK] Installed StarveJIT -> $dstDll" -ForegroundColor Green
     }
 
