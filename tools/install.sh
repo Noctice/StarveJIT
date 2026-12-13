@@ -28,12 +28,18 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 SERVER_INSTALL_DIR="${STARVEJIT_SERVER_DIR:-$HOME/.local/share/StarveJIT}"
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-    curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/dst/starvejit-dst-win64-uninstall" -o "$TMP_DIR/uninstall_proton.sh"
-    chmod +x "$TMP_DIR/uninstall_proton.sh"
-    "$TMP_DIR/uninstall_proton.sh" || true
-    if [[ -d "$SERVER_INSTALL_DIR" ]]; then
-        rm -rf "$SERVER_INSTALL_DIR"
-        echo "[OK] Removed Linux Dedicated Server StarveJIT directory: $SERVER_INSTALL_DIR"
+    if [[ "$MODE" != server ]]; then
+        curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/dst/starvejit-dst-win64-uninstall" -o "$TMP_DIR/uninstall_proton.sh"
+        bash "$TMP_DIR/uninstall_proton.sh" || true
+    fi
+    if [[ "$MODE" != proton && -d "$SERVER_INSTALL_DIR" ]]; then
+        rm -f "$SERVER_INSTALL_DIR"/{libstarvejit.so,libstarvejit_dst.so,starvejit-dst-launch}
+        if [[ -f "$SERVER_INSTALL_DIR/StarveJIT/reporter.version" ]]; then
+            rm -f "$SERVER_INSTALL_DIR"/StarveJIT/{starvejit-reporter,dsn.txt,reporter.version}
+            rmdir "$SERVER_INSTALL_DIR/StarveJIT" 2>/dev/null || true
+        fi
+        rmdir "$SERVER_INSTALL_DIR" 2>/dev/null || true
+        echo "[OK] Removed Linux Dedicated Server StarveJIT files from $SERVER_INSTALL_DIR"
     fi
     exit 0
 fi
@@ -133,13 +139,19 @@ fi
 if [[ ("$MODE" == "auto" || "$MODE" == "server") && -n "$DST_SERVER_DIR" ]]; then
     mkdir -p "$SERVER_INSTALL_DIR"
     if [[ -n "$LOCAL_WS_DIR" && -f "$LOCAL_WS_DIR/linux64/libstarvejit_dst.so" ]]; then
+        SRC_LDIR="$LOCAL_WS_DIR/linux64"
         echo "[INFO] Installing Linux Dedicated Server libraries from local Workshop folder: $LOCAL_WS_DIR"
-        cp -f "$LOCAL_WS_DIR/linux64/"* "$SERVER_INSTALL_DIR/"
     else
         fetch_release_asset "-linux-x64-dst-server.tar.gz" "$TMP_DIR/linux_srv.tar.gz"
         tar -xzf "$TMP_DIR/linux_srv.tar.gz" -C "$TMP_DIR"
         SRC_LDIR="$(find "$TMP_DIR" -maxdepth 2 -name 'libstarvejit_dst.so' -exec dirname {} \; | head -n1)"
-        cp -f "$SRC_LDIR/"* "$SERVER_INSTALL_DIR/"
+    fi
+    cp -f "$SRC_LDIR"/{libstarvejit.so,libstarvejit_dst.so,starvejit-dst-launch} "$SERVER_INSTALL_DIR/"
+    if [[ -f "$SRC_LDIR/StarveJIT/reporter.version" ]]; then
+        mkdir -p "$SERVER_INSTALL_DIR/StarveJIT"
+        cp -f "$SRC_LDIR"/StarveJIT/{starvejit-reporter,reporter.version,dsn.txt} "$SERVER_INSTALL_DIR/StarveJIT/"
+        chmod +x "$SERVER_INSTALL_DIR/StarveJIT/starvejit-reporter"
+        echo "Logs, Lua locals, telemetry and stacks are reported by default. Disable via STARVEJIT_REPORTS=0 or $SERVER_INSTALL_DIR/StarveJIT/starvejit-reporter --disable"
     fi
     chmod +x "$SERVER_INSTALL_DIR/starvejit-dst-launch"
     echo "[OK] Installed Linux Dedicated Server StarveJIT -> $SERVER_INSTALL_DIR"

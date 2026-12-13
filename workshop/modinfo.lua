@@ -35,18 +35,22 @@ icon = "modicon.tex"
 description = T([[
 StarveJIT v1.1.2 — Performance engine for Don't Starve Together (Build 765779, 64-bit).
 
+Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, mods, hardware, telemetry and Windows/Proton minidumps or Linux stacks on faults. These may include chat, personal data and memory fragments. Set STARVEJIT_REPORTS=0 to disable. On Proton use STARVEJIT_REPORTS=0 %command% in Steam Launch Options.
+
 - Reduces late-game and heavy-modpack stutters and frame drops
 - Compatible with encrypted/obfuscated mods and large content mods; full save parity with Vanilla
 - Single install accelerates both the Client and Self-Hosted worlds (Master + Caves); safely falls back to Vanilla after game updates
 
 Setup:
 1. Enable this mod in Client Mods and click the "StarveJIT" text at the bottom-right of the Main Menu -> "Open Downloads"
-2. Download StarveJIT-*-win64-dst.zip, extract it, and run install_windows.bat (Linux / Steam Deck: ./install_proton.sh; or copy dbghelp.dll into <DST>/bin64/)
+2. Download StarveJIT-*-win64-dst.zip, extract it, and run install_windows.bat (Linux / Steam Deck: ./install_proton.sh; or copy dbghelp.dll and the StarveJIT/ folder into <DST>/bin64/)
 3. Restart 64-bit Don't Starve Together
 
 Source: https://github.com/f1sherb0y/StarveJIT
 ]], [[
 StarveJIT v1.1.2 —— 《饥荒联机版》（Build 765779，64位）性能优化引擎。
+
+故障上报默认开启。游戏或专服发生故障时，向 Sentry 发送未经隐私过滤的日志、Lua 局部变量、模组、硬件、运行数据，以及 Windows / Proton 小型转储或 Linux 调用栈。可能包含聊天、个人信息和内存片段。关闭可设置 STARVEJIT_REPORTS=0，Proton 启动选项使用 STARVEJIT_REPORTS=0 %command%。
 
 - 显著降低大后期与多模组场景下的卡顿与掉帧
 - 兼容加密与混淆模组及大型内容模组，世界生成与存档和原版一致
@@ -54,12 +58,14 @@ StarveJIT v1.1.2 —— 《饥荒联机版》（Build 765779，64位）性能优
 
 安装步骤：
 1. 在客户端模组中启用本模组，点击主菜单右下角「StarveJIT」文字 →「打开下载页」
-2. 下载 StarveJIT-*-win64-dst.zip，解压后运行 install_windows.bat（Linux / Steam Deck 运行 ./install_proton.sh；或手动将 dbghelp.dll 复制到游戏 bin64/ 目录）
+2. 下载 StarveJIT-*-win64-dst.zip，解压后运行 install_windows.bat（Linux / Steam Deck 运行 ./install_proton.sh；或手动将 dbghelp.dll 和 StarveJIT/ 文件夹复制到游戏 bin64/ 目录）
 3. 重启 64 位游戏即可生效
 
 开源地址：https://github.com/f1sherb0y/StarveJIT
 ]], [[
 StarveJIT v1.1.2 —— 《饑荒聯機版》（Build 765779，64位元）效能最佳化引擎。
+
+故障上報預設開啟。故障時向 Sentry 傳送未過濾的日誌、Lua 區域變數、模組、硬體、執行資料，以及 Windows / Proton 小型傾印或 Linux 呼叫堆疊，可能包含個人資訊。設定 STARVEJIT_REPORTS=0 關閉。Proton 啟動選項設為 STARVEJIT_REPORTS=0 %command%。
 
 - 顯著降低大後期與多模組場景下的卡頓與掉幀
 - 相容加密與混淆模組及大型內容模組，世界生成與存檔和原版一致
@@ -67,12 +73,14 @@ StarveJIT v1.1.2 —— 《饑荒聯機版》（Build 765779，64位元）效能
 
 安裝步驟：
 1. 於用戶端模組中啟用本模組，點擊主選單右下角「StarveJIT」文字 →「開啟下載頁」
-2. 下載 StarveJIT-*-win64-dst.zip，解壓縮後執行 install_windows.bat（Linux / Steam Deck 執行 ./install_proton.sh；或手動將 dbghelp.dll 複製到遊戲 bin64/ 目錄）
+2. 下載 StarveJIT-*-win64-dst.zip，解壓縮後執行 install_windows.bat（Linux / Steam Deck 執行 ./install_proton.sh；或手動將 dbghelp.dll 和 StarveJIT/ 資料夾複製到遊戲 bin64/ 目錄）
 3. 重啟 64 位元遊戲即可生效
 
 開源位址：https://github.com/f1sherb0y/StarveJIT
 ]], [[
 StarveJIT v1.1.2 — Don't Starve Together (Build 765779, 64-bit) 성능 최적화 엔진.
+
+오류 보고는 기본적으로 활성화됩니다. 오류 발생 시 필터링하지 않은 로그, Lua 지역 변수, 모드, 하드웨어, 실행 정보 및 Windows / Proton 미니덤프 또는 Linux 호출 스택을 Sentry에 보냅니다. 개인정보가 포함될 수 있습니다. 끄려면 STARVEJIT_REPORTS=0을 설정하세요. Proton 시작 옵션은 STARVEJIT_REPORTS=0 %command%입니다.
 
 - 후반부 및 대형 모드팩 환경의 끊김과 프레임 저하를 줄여 줍니다
 - 암호화/난독화 모드 및 대형 콘텐츠 모드와 호환되며 원판과 동일한 세이브 형식을 유지합니다
@@ -80,7 +88,7 @@ StarveJIT v1.1.2 — Don't Starve Together (Build 765779, 64-bit) 성능 최적�
 
 설치 방법:
 1. 클라이언트 모드에서 활성화 후 메인 메뉴 오른쪽 아래 "StarveJIT" 문구 클릭 → "다운로드 페이지"
-2. StarveJIT-*-win64-dst.zip을 받아 압축 해제 후 install_windows.bat 실행 (Linux / Steam Deck: ./install_proton.sh, 또는 dbghelp.dll을 게임 bin64/ 폴더에 직접 복사)
+2. StarveJIT-*-win64-dst.zip을 받아 압축 해제 후 install_windows.bat 실행 (Linux / Steam Deck: ./install_proton.sh, 또는 dbghelp.dll과 StarveJIT/ 폴더를 게임 bin64/ 폴더에 직접 복사)
 3. 64비트 DST 재시작
 
 소스 코드: https://github.com/f1sherb0y/StarveJIT

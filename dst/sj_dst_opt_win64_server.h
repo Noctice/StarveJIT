@@ -120,18 +120,32 @@ struct lua_State;
 
 typedef void (*sj_dst_opt_srv_log_fn)(const char *fmt, ...);
 
-/* Expected PE TimeDateStamp of dontstarve_dedicated_server_nullrenderer_x64.exe
-   (DST Build 765779). */
+/* Expected PE TimeDateStamp values for DST Build 765779 (Win64). */
 #define SJ_DST_WIN64_SRV_TIMESTAMP_765779 0x6b0f53a4U
+#define SJ_DST_WIN64_CLI_TIMESTAMP_765779 0x6b0f537aU
 
-/* Install verified Win64 DST Dedicated Server C++ engine optimizations.
+typedef void (*sj_dst_opt_sim_gc_cb_fn)(void *sim, struct lua_State *L);
+
+/* Install verified unified Win64 DST Engine C++ optimizations (supports BOTH
+   dontstarve_dedicated_server_nullrenderer_x64.exe and dontstarve_steam_x64.exe).
    If L_or_null is non-NULL, also registers Win64 Direct-Bridge C++ leaf
-   intrinsics on that Lua state. Safe to call with L_or_null == NULL during
-   DllMain and call sj_dst_opt_win64_server_register_direct(L) later inside
-   sj_dst_newstate(). */
+   intrinsics on that Lua state. */
+void sj_dst_opt_win64_engine_init(uintptr_t exe_base, uint32_t timestamp,
+                                  int is_client, struct lua_State *L_or_null,
+                                  sj_dst_opt_srv_log_fn log_fn);
+
+/* Backwards-compatible server/auto-profile wrapper around sj_dst_opt_win64_engine_init. */
 void sj_dst_opt_win64_server_init(uintptr_t exe_base, uint32_t timestamp,
                                   struct lua_State *L_or_null,
                                   sj_dst_opt_srv_log_fn log_fn);
+
+/* Client-only coordination hooks used by sj_dst_opt_win64.c (Opt 3 / Opt 2):
+   - Register per-frame cSimulation::UpdateGC callback (tracks g_pace_sim).
+   - Notify unified Opt 2/23 visibility hook after ~ReplicaManager3 finishes.
+   - Query whether Opt 31 already verified & detoured RM3 deref helpers. */
+void sj_dst_opt_win64_server_set_sim_gc_cb(sj_dst_opt_sim_gc_cb_fn cb);
+void sj_dst_opt_win64_server_on_rm3_dtor(void);
+int  sj_dst_opt_win64_server_rm3_deref_hooks_active(void);
 
 /* Register verified Win64 Direct-Bridge C++ leaf intrinsics on a newly created
    Lua state (no-op if disabled or server binary was not verified).

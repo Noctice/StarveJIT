@@ -80,6 +80,12 @@ BIN64_DIR="$DST_DIR/bin64"
 TARGET_DLL="$BIN64_DIR/dbghelp.dll"
 USER_REG="${COMPAT_DIR:+$COMPAT_DIR/pfx/user.reg}"
 
+REPORT_DEST="$BIN64_DIR/StarveJIT"
+if [[ -f "$REPORT_DEST/reporter.version" ]]; then
+    rm -f "$REPORT_DEST"/{StarveJITReporter.exe,dsn.txt,reporter.version}
+    rmdir "$REPORT_DEST" 2>/dev/null || true
+fi
+
 if [ -f "$TARGET_DLL" ]; then
     rm -f "$TARGET_DLL"
     echo "Removed $TARGET_DLL"

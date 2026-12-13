@@ -213,7 +213,7 @@ if (-not $targets -or $targets.Count -eq 0) {
     exit 1
 }
 
-$reportFiles = @('StarveJITReporter.exe','LICENSE-sentry.txt','dsn.txt','reporter.version')
+$reportFiles = @('StarveJITReporter.exe','dsn.txt','reporter.version')
 if ($Uninstall) {
     foreach ($t in $targets) {
         $dstDll = Join-Path $t "bin64\dbghelp.dll"
@@ -291,7 +291,7 @@ try {
             foreach ($file in $reportFiles) {
                 Copy-Item -LiteralPath (Join-Path $reportSrc $file) -Destination $reportDir -Force
             }
-            Write-Host "[INFO] Optional crash reporting settings: $reportDir\StarveJITReporter.exe"
+            Write-Host "[INFO] Crash reports include logs, Lua locals, telemetry and minidumps by default. Disable with $reportDir\StarveJITReporter.exe --disable or STARVEJIT_REPORTS=0"
         }
         Write-Host "[OK] Installed StarveJIT -> $dstDll" -ForegroundColor Green
     }

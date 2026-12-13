@@ -1,159 +1,510 @@
 #include "report.hpp"
+
 #include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <string_view>
+#include <cstdio>
 #include <regex>
+#include <sstream>
 
 using namespace std;
 
+static string trim(string s)
+{
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+// Keep the source, message and locals untouched. Only the grouping key
+// removes run-specific values. A long Lua string must not exhaust the regex stack.
+string normalize_for_fingerprint(const string &text)
+{
+    auto word = [](unsigned char c) { return isalnum(c) || c == '_'; };
+    string out;
+    for (size_t i = 0; i < text.size();) {
+        if (text[i] == '0' && i+2 < text.size() && (text[i+1] == 'x' || text[i+1] == 'X') &&
+            isxdigit(static_cast<unsigned char>(text[i+2]))) {
+            i += 2;
+            while (i < text.size() && isxdigit(static_cast<unsigned char>(text[i]))) ++i;
+            out += "0x*";
+        } else if (text[i] >= '0' && text[i] <= '9') {
+            size_t start = i++;
+            while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
+            if (i-start >= 5 && (!start || !word(text[start-1])) && (i == text.size() || !word(text[i]))
+                && !(start >= 9 && text.compare(start-9,9,"workshop-") == 0)) out += "<id>";
+            else out.append(text,start,i-start);
+        } else out += text[i++];
+    }
+    return out;
+}
+
+bool TelemetrySnapshot::classify_code_addr(uint64_t addr, string &region,
+                                           string &label, string &range_desc,
+                                           uint64_t &rel_off) const
+{
+    if (!valid || !addr) return false;
+    for (const auto &r : ranges) {
+        if (addr >= r.base && addr - r.base < r.size) {
+            rel_off = addr - r.base;
+            char buf[96];
+            snprintf(buf, sizeof(buf), "0x%llx+0x%llx (size=0x%llx)",
+                     static_cast<unsigned long long>(r.base),
+                     static_cast<unsigned long long>(rel_off),
+                     static_cast<unsigned long long>(r.size));
+            range_desc = buf;
+            switch (r.kind) {
+            case SJ_RANGE_TRACE_MCODE:
+                region = "jit_trace_mcode";
+                label = "JIT:trace_mcode";
+                return true;
+            case SJ_RANGE_MJIT_ARENA:
+                region = "jit_mjit";
+                label = "JIT:mjit";
+                return true;
+            case SJ_RANGE_ESTUB:
+                region = "jit_estub";
+                label = "JIT:estub";
+                return true;
+            case SJ_RANGE_TRAMPOLINE:
+                region = "trampoline";
+                label = "StarveJIT:trampoline";
+                return true;
+            default:
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
 string LuaFault::reason() const
 {
-    string result = category.empty() ? "Lua runtime error" : category;
-    if (!frames.empty()) {
-        result += " at " + frames.front().location();
-        // A shared game call site can be reached by several different mods.
-        if (frames.front().file.find("scripts/") == 0) {
+    return message.empty() ? "Lua runtime error" : message;
+}
+
+string LuaFault::fingerprint_key() const
+{
+    string key = normalize_for_fingerprint(message.empty() ? "Lua runtime error" : message);
+    auto first = find_if(frames.begin(), frames.end(), [](const Frame &f) {
+        return f.file != "[C]" && f.file != "(tail call)";
+    });
+    if (first != frames.end()) {
+        key += " @ " + first->location();
+        // If the crash site is in vanilla scripts/, include the first mod caller so
+        // different mods triggering the same vanilla helper stay distinct.
+        if (first->file.find("scripts/") == 0) {
             for (const auto &f : frames) {
-                if (f.file.find("workshop-") == 0) {
-                    result += " via " + f.location();
+                if (f.file.find("scripts/") != 0 && f.file != "[C]" && f.file != "(tail call)") {
+                    key += " via " + f.location();
                     break;
                 }
             }
         }
     }
-    return result;
+    return key;
 }
 
-void Diagnostics::record(const string &message)
+string FoldedLog::format_entry(const FoldedLine &e)
 {
-    if (!history.empty() && history.back().message == message) {
-        ++history.back().count;
+    string out;
+    if (!e.first_stamp.empty()) {
+        out += "[";
+        out += e.first_stamp;
+        out += "]: ";
+    }
+    out += e.body;
+    if (e.count > 1) {
+        out += "  [x" + to_string(e.count);
+        if (!e.last_stamp.empty() && e.last_stamp != e.first_stamp)
+            out += ", last " + e.last_stamp;
+        out += "]";
+    }
+    return out;
+}
+
+void FoldedLog::append_entry(deque<FoldedLine> &buf, size_t &bytes,
+                             const string &stamp, const string &body,
+                             bool bounded)
+{
+    // Collapse immediate consecutive repeats.
+    if (!buf.empty() && buf.back().body == body) {
+        ++buf.back().count;
+        if (!stamp.empty()) buf.back().last_stamp = stamp;
         return;
     }
-    if (history.size() == 64) history.erase(history.begin());
-    history.push_back({stamp, message, 1});
+
+    // Collapse repeating 2-line or 3-line cycles (common in DST per-tick mod spam).
+    // If buf ends with [A, B, A] and incoming is B -> fold into [A, B] incrementing their counts.
+    for (size_t period : {size_t(2), size_t(3)}) {
+        if (buf.size() >= period * 2 - 1) {
+            bool match = true;
+            // Candidate second repetition spans indices [n - period + 1 .. n - 1] + incoming `body`.
+            const size_t n = buf.size();
+            const size_t base1 = n - (period * 2 - 1);
+            const size_t base2 = n - (period - 1);
+            for (size_t k = 0; k + 1 < period; ++k) {
+                if (buf[base1 + k].body != buf[base2 + k].body) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match && buf[base1 + period - 1].body == body) {
+                // Fold the partial second repetition back into the first repetition.
+                for (size_t k = 0; k < period; ++k) {
+                    unsigned add = (k + 1 < period) ? buf[base2 + k].count : 1u;
+                    buf[base1 + k].count += add;
+                    if (k + 1 < period && !buf[base2 + k].last_stamp.empty())
+                        buf[base1 + k].last_stamp = buf[base2 + k].last_stamp;
+                    else if (k + 1 == period && !stamp.empty())
+                        buf[base1 + k].last_stamp = stamp;
+                }
+                for (size_t k = 0; k + 1 < period; ++k) {
+                    bytes -= buf.back().body.size() + 32;
+                    buf.pop_back();
+                }
+                return;
+            }
+        }
+    }
+
+    FoldedLine e{stamp, stamp, body, 1};
+    bytes += body.size() + 32;
+    buf.push_back(move(e));
+
+    if (bounded) {
+        while ((bytes > kMaxTailBytes || buf.size() > kMaxTailLines) && buf.size() > 1) {
+            bytes -= buf.front().body.size() + 32;
+            omitted_lines_ += buf.front().count;
+            buf.pop_front();
+        }
+    }
+}
+
+void FoldedLog::push(const string &stamp, const string &raw_body)
+{
+    string body = raw_body;
+    if (body.size() > kMaxTailBytes-64) body.resize(kMaxTailBytes-64);
+    if (!split_) {
+        append_entry(startup_, startup_bytes_, stamp, body, false);
+        // A three-line cycle can still merge with the last five entries.
+        // Keep that lookahead so line 80 does not split a spam burst.
+        if (startup_.size() >= kStartupCap+5) {
+            while (startup_.size()>kStartupCap) {
+                size_t bytes=startup_.back().body.size()+32;
+                startup_bytes_-=bytes;
+                tail_bytes_+=bytes;
+                tail_.push_front(move(startup_.back()));
+                startup_.pop_back();
+            }
+            split_ = true;
+        }
+    } else {
+        append_entry(tail_, tail_bytes_, stamp, body, true);
+    }
+}
+
+void FoldedLog::reset()
+{
+    startup_.clear();
+    tail_.clear();
+    startup_bytes_ = 0;
+    tail_bytes_ = 0;
+    omitted_lines_ = 0;
+    split_ = false;
+}
+
+string FoldedLog::render(size_t limit) const
+{
+    string header, recent;
+    size_t n=0;
+    for (const auto &entry : startup_)
+        (n++ < kStartupCap ? header : recent) += format_entry(entry) + "\n";
+    for (const auto &entry : tail_) recent += format_entry(entry) + "\n";
+    if (recent.size()>kMaxTailBytes) recent.erase(0,recent.size()-kMaxTailBytes);
+    if (omitted_lines_) header += "\n--- [ " + to_string(omitted_lines_) +
+        " intermediate log lines omitted ] ---\n\n";
+    string text = header + recent;
+    if (limit && text.size()>limit) {
+        size_t start = text.size()-limit;
+        auto nl = text.find('\n', start);
+        text.erase(0, nl == string::npos || nl+1==text.size() ? start : nl+1);
+    }
+    return text;
 }
 
 void Diagnostics::finish_trace()
 {
-    if (collecting) {
-        auto key = current.reason();
-        auto found = find_if(pending.begin(), pending.end(), [&](const LuaFault &other) {
-            return other.reason() == key;
-        });
-        if (found != pending.end()) {
-            ++found->occurrences;
-            if (current.frames.size() > found->frames.size())
-                found->frames = move(current.frames);
-        } else if (pending.size() < 8) {
-            pending.push_back(move(current));
+    if (collecting || (header_pending && !current.frames.empty())) {
+        if (!current.frames.empty() || !current.message.empty()) {
+            const auto key = current.fingerprint_key();
+            if (sent_lua_keys.count(key)) {
+                current = {};
+                collecting = header_pending = false;
+                return;
+            }
+            auto found = find_if(pending.begin(), pending.end(), [&](const LuaFault &other) {
+                return other.fingerprint_key() == key;
+            });
+            if (found != pending.end()) {
+                ++found->occurrences;
+                if (current.frames.size() > found->frames.size())
+                    found->frames = move(current.frames);
+                if (found->message.empty() && !current.message.empty())
+                    found->message = move(current.message);
+            } else if (pending.size() < 12) {
+                pending.push_back(move(current));
+            }
         }
     }
     current = {};
     collecting = false;
+    header_pending = false;
 }
 
-static bool public_label(const string &value)
+// Recognize quoted chunks and paths with spaces, drive letters or UTF-8.
+// Leave the message/function text outside the location parser.
+static bool location(string_view &text, Frame &frame, bool traceback)
 {
-    // Ignore control characters, account IDs and path-like or credential-like labels.
-    static const regex private_text(R"([\\/:=@\x00-\x1f]|[0-9]{13}|KU_|OU_|sntry|password|token|secret)",
-                                    regex::icase);
-    return !regex_search(value, private_text);
+    auto start = text.find_first_not_of(" \t");
+    if (start == string_view::npos) return false;
+    text.remove_prefix(start);
+    if (text.substr(0,9) == "[string \"") {
+        auto end = text.find("\"]:",9);
+        if (end == string_view::npos) return false;
+        frame.file = text.substr(9,end-9);
+        text.remove_prefix(end+2);
+    } else if (traceback && (text.substr(0,4) == "=[C]" || text.substr(0,12) == "=(tail call)")) {
+        size_t len = text[1] == '[' ? 4 : 12;
+        frame.file = text.substr(1,len-1);
+        text.remove_prefix(len);
+        if (text.substr(0,4) == " in ") return true;
+    } else {
+        auto end = text.find(".lua:");
+        if (end != string_view::npos) end += 4;
+        else if (traceback) end = text.find(':');
+        if (end == string_view::npos || !end) return false;
+        auto file = text.substr(0,end);
+        // A log line mentioning an error elsewhere isn't an error header.
+        if (!traceback && file.find(": ") != string_view::npos) return false;
+        frame.file = file;
+        text.remove_prefix(end);
+    }
+    if (text.empty() || text.front() != ':') return false;
+    text.remove_prefix(1);
+    auto parsed = from_chars(text.data(), text.data()+text.size(), frame.line);
+    if (parsed.ec != errc()) return false;
+    text.remove_prefix(size_t(parsed.ptr - text.data()));
+    return true;
+}
+
+static bool parse_lua_error_header(string_view body, Frame &frame, string &msg)
+{
+    if (!location(body,frame,false) || body.empty() || body.front() != ':') return false;
+    body.remove_prefix(1);
+    if (!body.empty() && body.front() == ' ') body.remove_prefix(1);
+    msg = body;
+    return !msg.empty();
+}
+
+static bool parse_traceback_frame(string_view body, Frame &frame)
+{
+    if (!location(body,frame,true)) return false;
+    if (body.empty()) return true;
+    if (body.front() == ':') body.remove_prefix(1);
+    string desc = trim(string(body));
+    if (desc.compare(0,3,"in ")) return false;
+    desc = trim(desc.substr(3));
+    if (!desc.empty() && desc.front() == '(') {
+        auto end = desc.find(')');
+        if (end == string::npos) return false;
+        frame.scope = desc.substr(1,end-1);
+        desc = trim(desc.substr(end+1));
+    }
+    auto range = desc.rfind(" <");
+    if (range != string::npos && desc.back() == '>' &&
+        desc.find_first_not_of("0123456789->",range+2) == string::npos) desc.resize(range);
+    for (string suffix : {" (Lua)"," (C)"," (main)"," (tail call)"}) {
+        if (desc.size() >= suffix.size() && desc.compare(desc.size()-suffix.size(),suffix.size(),suffix) == 0) {
+            desc.resize(desc.size()-suffix.size());
+            break;
+        }
+    }
+    frame.function = trim(desc);
+    if (frame.function == "(tail call)" && frame.scope.empty()) frame.scope = "tail call";
+    return true;
 }
 
 void Diagnostics::parse(const string &line)
 {
-    if (line.empty() || line.size() > 1024) return;
-    static const regex prefix(R"(^\[([0-9]{2,4}:[0-9]{2}:[0-9]{2})\]:\s*)");
-    static const regex version(R"(^Version: ([0-9]{4,9})\s*$)");
-    static const regex app(R"(^Steam AppBuildID: ([0-9]{1,12})\s*$)");
-    static const regex mod(R"(^Loading mod: (workshop-[0-9]{6,12}|[a-zA-Z0-9_-]{1,64}) \((.{0,180})\) Version:\s*(.{0,64})$)");
-    static const regex mod_version(R"(^\s*([vV]?[0-9]{1,6}(?:[.-][0-9]{1,6}){0,5}(?:-(?:beta|dev|rc)[0-9]{0,4})?)\s*$)");
-    static const regex active(R"(^\[StarveJIT\] Active: StarveJIT ([0-9.]{1,24}) \([^)]*JIT=(ON|OFF))");
-    static const regex companion_ver(R"(companion=([0-9.]{1,24})\))");
-    static const regex assertion_site(R"(([a-zA-Z0-9_]{1,60}\.(?:cpp|c|h))\(([0-9]{1,7})\))");
-    static const regex asset(R"(^(?:AnimationFile::LoadFile Failed to open |Error: Could not find file: |Could not load atlas )((?:anim|images|sound|minimap|bigportraits)/[a-zA-Z0-9_/-]{1,140}\.(?:zip|xml|tex|fsb|fev))\s*$)");
-    static const regex frame(R"(^\s*(?:\[string ")?(?:\.\./mods/)?((?:scripts/|workshop-[0-9]{6,12}/|[a-zA-Z0-9_-]{1,64}/(?:scripts/|(?=modmain\.lua)))[a-zA-Z0-9_/-]{1,128}\.lua)(?:"\])?:([0-9]{1,7})[: ])");
-    static const regex function_name(R"(in \([a-zA-Z]*\) ([a-zA-Z_][A-Za-z0-9_]{0,63}) \((?:Lua|main|C)\))");
+    if (line.empty()) { log.push("", ""); return; }
+    static const regex prefix(R"(^\[([0-9]{2,4}:[0-9]{2}:[0-9]{2})\]: ?)");
+    static const regex version(R"(^Version: ([0-9]{4,9})\s{0,32}$)");
+    static const regex app(R"(^Steam AppBuildID: ([0-9]{1,12})\s{0,32}$)");
+    static const regex active(R"(^\[StarveJIT\] Active: StarveJIT ([0-9.a-zA-Z_-]{1,32}) \([^)]{0,256}JIT=(ON|OFF))");
+    static const regex companion_ver(R"(companion=([0-9.a-zA-Z_-]{1,32})\))");
+    static const regex assertion_site_re(R"(([a-zA-Z0-9_./\\-]{1,160}\.(?:cpp|cc|c|h|hpp))\(([0-9]{1,7})\))");
+
+
     smatch m;
-    bool stamped = regex_search(line, m, prefix);
-    if (stamped) stamp = m[1];
-    string body = stamped ? m.suffix().str() : line;
+    const bool stamped = regex_search(line, m, prefix);
+    if (stamped) stamp = m[1].str();
+    const string body = stamped ? m.suffix().str() : line;
+
+    const auto version_at = body.rfind(") Version:");
+    const auto name_at = body.find(" (", 13);
+
+    // Record every real log line into the repeat-folded real log tail.
+    log.push(stamped ? stamp : "", body);
+
     if (body.find("LUA ERROR stack traceback:") == 0) {
         if (collecting) finish_trace();
         collecting = true;
+        first_frame_seen = false;
+        if (!header_pending && current.message.empty() && !prev_stamped_body.empty() && !prev_was_lifecycle) {
+            current.message = prev_stamped_body;
+        }
+        header_pending = false;
         return;
     }
-    if (stamped) finish_trace();
-    if (stamped || collecting) {
-        replace(body.begin(), body.end(), '\\', '/');
-        if (regex_search(body, m, frame)) {
-            Frame f{m[1], stoi(m[2]), {}};
-            if (!stamped && regex_search(body, m, function_name) && public_label(m[1]))
-                f.function = m[1];
-            if (stamped) {
-                for (auto category : {"attempt to index", "attempt to call", "attempt to perform arithmetic",
-                                      "attempt to compare", "attempt to concatenate", "stack overflow",
-                                      "not enough memory", "is not declared", "bad argument", "assertion failed"}) {
-                    if (body.find(category) != string::npos) {
-                        current.category = category;
-                        break;
-                    }
-                }
+
+    if (stamped && collecting) {
+        finish_trace();
+    }
+
+    if (collecting) {
+        // Check local variable lines printed indented under a stack frame:
+        //   "    inst = 100042 - wilson (valid:true)"
+        if (!body.empty() && (body[0] == ' ' || body[0] == '\t') && !current.frames.empty()) {
+            auto first = body.find_first_not_of(" \t");
+            string t = first == string::npos ? "" : body.substr(first);
+            auto eq = t.find(" = ");
+            if (eq != string::npos && eq > 0) {
+                auto &vars = current.frames.back().vars;
+                vars.emplace_back(t.substr(0, eq), t.substr(eq+3));
+                return;
             }
-            // The first real frame is usually an echo of the error header.
-            if (!current.frames.empty() && current.frames.back().location() == f.location()) {
+        }
+        Frame f;
+        if (parse_traceback_frame(body, f)) {
+            if (current.frames.size()==1 && !first_frame_seen && current.frames.back().location() == f.location()) {
                 if (current.frames.back().function.empty()) current.frames.back().function = f.function;
-            } else if (current.frames.size() < 48) {
+                if (current.frames.back().scope.empty()) current.frames.back().scope = f.scope;
+            } else {
                 current.frames.push_back(move(f));
             }
+            first_frame_seen = true;
+            return;
+        }
+        return;
+    }
+
+    if (!stamped) return;
+
+    // If a previous stamped line looked like a Lua error header without a following
+    // traceback, commit it now before parsing the next stamped line.
+    if (header_pending) {
+        finish_trace();
+    }
+
+    // Check if this stamped line is a Lua error header (usually immediately before traceback).
+    {
+        Frame f;
+        string msg;
+        if (parse_lua_error_header(body, f, msg)) {
+            current = {};
+            current.message = move(msg);
+            current.frames.push_back(move(f));
+            header_pending = true;
+            prev_stamped_body = body;
+            prev_was_lifecycle = false;
             return;
         }
     }
-    if (!stamped) return;
+
+    prev_stamped_body = body;
+    prev_was_lifecycle = false;
+
     if (regex_match(body, m, version)) {
-        build = m[1];
+        build = m[1].str();
         mods.clear();
         companion = "unknown";
+        prev_was_lifecycle = true;
     } else if (regex_match(body, m, app)) {
-        steam_build = m[1];
-    } else if (regex_match(body, m, mod)) {
-        string id = m[1], name = m[2], field = m[3];
-        bool workshop = id.find("workshop-") == 0;
-        if (!workshop && !public_label(id)) return;
-        auto value = regex_match(field, m, mod_version) ? m[1].str() : "unknown";
+        steam_build = m[1].str();
+        prev_was_lifecycle = true;
+    } else if (!body.compare(0,13,"Loading mod: ") && name_at != string::npos &&
+               version_at != string::npos && version_at >= name_at+2) {
+        string id = trim(body.substr(13,name_at-13));
+        string name = trim(body.substr(name_at+2,version_at-name_at-2));
+        string ver = trim(body.substr(version_at+10));
+        if (ver.empty()) ver = "unknown";
+        prev_was_lifecycle = true;
         if (id == "workshop-3853257361" || name == "StarveJIT") {
-            companion = value;
+            companion = ver;
             return;
         }
-        if (mods.size() < 256 || mods.count(id))
-            mods[id] = {value, workshop && public_label(name) ? name : ""};
+        if (mods.size() < 512 || mods.count(id)) {
+            mods[id] = {ver, name};
+        }
     } else if (regex_search(body, m, active)) {
-        engine = m[1];
-        jit = m[2];
-        if (regex_search(body, m, companion_ver)) companion = m[1];
+        engine = m[1].str();
+        jit = m[2].str();
+        if (regex_search(body, m, companion_ver)) companion = m[1].str();
+        prev_was_lifecycle = true;
     } else if (body.find("Threaded Renderer: ") == 0) {
         threaded_renderer = body.find("ENABLED") != string::npos ? "on" : "off";
-    } else if (body.find("GL_RENDERER: ") == 0 && body.size() <= 180 && public_label(body.substr(13))) {
-        renderer = body.substr(13);
+        prev_was_lifecycle = true;
+    } else if (body.find("GL_RENDERER: ") == 0) {
+        gl_renderer = trim(body.substr(13));
+        prev_was_lifecycle = true;
     } else if (body.find("Assert failure") == 0) {
-        assertion = regex_search(body, m, assertion_site)
-            ? m[1].str() + ":" + m[2].str() : "unknown site";
-    } else if (body.find(".dmp written") != string::npos) {
+        // Keep the full verbatim assertion message (trimming trailing ": Trace follows...").
+        string full = body;
+        auto tail_pos = full.find(": Trace follows");
+        if (tail_pos != string::npos) full.resize(tail_pos);
+        assertion = trim(full);
+        if (regex_search(body, m, assertion_site_re)) {
+            string path = m[1].str();
+            auto slash = path.find_last_of("/\\");
+            string leaf = slash == string::npos ? path : path.substr(slash + 1);
+            assertion_site = leaf + ":" + m[2].str();
+        } else {
+            assertion_site = "unknown";
+        }
+    } else if (auto end = body.rfind(".dmp written"); end != string::npos) {
         dump_written = true;
-    } else if (regex_match(body, m, asset)) {
-        last_asset = m[1];
-        record("Missing asset " + last_asset);
+        // DST logs either a basename or a path, sometimes after a label.
+        // Keep drive letters and spaces intact.
+        auto label = body.rfind(": ",end);
+        size_t start = label == string::npos ? 0 : label+2;
+        dump_path = trim(body.substr(start,end+4-start));
     } else {
-        if (body.find("Reset() returning") == 0) ready = true;
+        for (string_view prefix : {"AnimationFile::LoadFile Failed to open ",
+                                   "Error: Could not find file: ", "Could not load atlas "}) {
+            if (body.compare(0,prefix.size(),prefix)==0) {
+                last_asset = trim(body.substr(prefix.size()));
+                return;
+            }
+        }
+        if (body.find("Reset() returning") == 0 || body.find("LOAD BE: done") == 0 ||
+            body.find("Online Server Started on port:") == 0 || body.find("Lan Server Started on port:") == 0 ||
+            body.find("Sim unpaused") == 0) ready = true;
         if (body.find("Online Server Started on port:") == 0 ||
             body.find("Lan Server Started on port:") == 0)
             session = role == "client" ? "self-hosted" : "dedicated";
         if (body.find("[Connect] Init client connection") == 0) {
             session = "joining";
             phase = "Connecting";
-            record(phase);
+            prev_was_lifecycle = true;
         }
         if (body.find("Load FE") == 0 && role == "client") session = "menu";
         if (body.find("Shutting down") == 0) shutting_down = true;
+        if (body.find("Sim paused") == 0) paused = true;
+        if (body.find("Sim unpaused") == 0) paused = false;
         for (auto step : {"Starting Up", "LOADING LUA SUCCESS", "LOADING LUA", "Load FE: done", "Load FE",
                           "Loading world", "LOAD BE: done", "LOAD BE", "Reset() returning",
                           "Starting Dedicated Server Game", "Begin Session", "Loading Nav Grid",
@@ -162,7 +513,7 @@ void Diagnostics::parse(const string &line)
                           "Sim paused", "Sim unpaused", "Shutting down"}) {
             if (body.find(step) == 0) {
                 phase = step;
-                record(phase);
+                prev_was_lifecycle = true;
                 break;
             }
         }

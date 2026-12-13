@@ -32,7 +32,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -z "$PGO_DIR" && -d "$ROOT_DIR/pgo_out" && -f "$ROOT_DIR/pgo_out/libstarvejit_dst.so" ]]; then
+if [[ -z "$PGO_DIR" && -s "$ROOT_DIR/pgo_out/StarveJIT/reporter.version" && -f "$ROOT_DIR/pgo_out/libstarvejit_dst.so" ]]; then
     PGO_DIR="$ROOT_DIR/pgo_out"
 fi
 
@@ -42,6 +42,7 @@ fi
 
 # Resolve Linux binaries (prefer PGO+LTO artifacts when present)
 if [[ -n "$PGO_DIR" ]]; then
+    SJ_REPORTER_LINUX_DIR="${SJ_REPORTER_LINUX_DIR:-$PGO_DIR/StarveJIT}"
     LINUX_VM_SO="$PGO_DIR/libstarvejit.so"
     LINUX_DST_SO="$PGO_DIR/libstarvejit_dst.so"
     LINUX_BIN="$PGO_DIR/starvejit"
@@ -76,7 +77,7 @@ W_DIR="$STAGE_DIR/$W_NAME"
 mkdir -p "$W_DIR"
 cp -f "$WIN64_DLL" "$W_DIR/dbghelp.dll"
 source "$SCRIPT_DIR/stage_reporter.sh"
-stage_reporter "$W_DIR" "${VERSION#v}"
+stage_reporter "$W_DIR" "${VERSION#v}" win64
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install.bat" "$W_DIR/install_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall.bat" "$W_DIR/uninstall_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install" "$W_DIR/install_proton.sh"
@@ -91,8 +92,8 @@ StarveJIT ${VERSION} — Windows & Proton Installation Guide / 安装说明
 
 1. Windows 客户端 / 自建房 / 专用服：
    - 安装：双击运行 install_windows.bat（支持自动识别自定义 Steam 库，未找到时可弹窗选择或拖入游戏目录）
-   - 卸载：双击运行 uninstall_windows.bat（或删除游戏目录下的 bin64\\dbghelp.dll）
-   - 手动方式：将本目录中的 dbghelp.dll 复制到游戏根目录的 bin64\\ 文件夹
+   - 卸载：双击运行 uninstall_windows.bat
+   - 手动方式：将本目录中的 dbghelp.dll 和整个 StarveJIT/ 目录复制到游戏根目录的 bin64\\ 文件夹
 
 2. Linux / Steam Deck (Proton) 客户端：
    - 安装：终端运行 ./install_proton.sh
@@ -105,8 +106,8 @@ This archive targets Don't Starve Together (Build 765779, 64-bit):
 
 1. Windows Client / Self-Hosted / Dedicated Server:
    - Install:   Double-click install_windows.bat (auto-detects custom Steam libraries or prompts for the DST folder)
-   - Uninstall: Double-click uninstall_windows.bat (or delete <DST>\\bin64\\dbghelp.dll)
-   - Manual:    Copy dbghelp.dll from this folder into <DST>\\bin64\\
+   - Uninstall: Double-click uninstall_windows.bat
+   - Manual:    Copy dbghelp.dll and the StarveJIT/ folder from this folder into <DST>\\bin64\\
 
 2. Linux / Steam Deck (Proton):
    - Install:   ./install_proton.sh
@@ -114,6 +115,14 @@ This archive targets Don't Starve Together (Build 765779, 64-bit):
 
 GitHub: https://github.com/f1sherb0y/StarveJIT
 License: MIT
+EOF
+cat >> "$W_DIR/README.txt" <<EOF
+
+默认开启故障上报，包含真实日志、Lua 局部变量、运行数据及崩溃现场，可能包含个人信息。
+Crash reporting is enabled by default. Logs, Lua locals, runtime data and Windows minidumps can contain private information.
+关闭 / Disable: bin64/StarveJIT/StarveJITReporter.exe --disable
+仅本进程关闭 / Disable for this process: STARVEJIT_REPORTS=0
+https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
 EOF
 cp -f "$ROOT_DIR/LICENSE" "$W_DIR/LICENSE"
 
@@ -133,6 +142,7 @@ PY
 L_NAME="StarveJIT-${VERSION}-linux-x64-dst-server"
 L_DIR="$STAGE_DIR/$L_NAME"
 mkdir -p "$L_DIR"
+stage_reporter "$L_DIR" "${VERSION#v}" linux
 cp -f "$LINUX_VM_SO" "$L_DIR/libstarvejit.so"
 cp -f "$LINUX_DST_SO" "$L_DIR/libstarvejit_dst.so"
 cp -f "$ROOT_DIR/dst/starvejit-dst-launch" "$L_DIR/starvejit-dst-launch"
@@ -157,6 +167,14 @@ Linux x86-64 Don't Starve Together Dedicated Server (Build 765779, 64-bit):
 
 GitHub: https://github.com/f1sherb0y/StarveJIT
 License: MIT
+EOF
+cat >> "$L_DIR/README.txt" <<EOF
+
+默认开启故障上报，包含真实日志、Lua 局部变量、运行数据及崩溃现场，可能包含个人信息。
+Crash reporting is enabled by default. Logs, Lua locals, runtime data and Linux backtraces and hang stacks can contain private information.
+关闭 / Disable: StarveJIT/starvejit-reporter --disable
+仅本进程关闭 / Disable for this process: STARVEJIT_REPORTS=0
+https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
 EOF
 cp -f "$ROOT_DIR/LICENSE" "$L_DIR/LICENSE"
 tar -C "$STAGE_DIR" -czf "$OUT_DIR/${L_NAME}.tar.gz" "$L_NAME"

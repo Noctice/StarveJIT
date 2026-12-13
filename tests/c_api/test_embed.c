@@ -11,6 +11,47 @@
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
+#include "luajit.h"
+#include "../../dst/sj_telemetry.h"
+
+static SJSharedTelemetry telemetry;
+
+static void track_range(uint64_t base, uint64_t size, uint32_t kind)
+{
+  sj_telemetry_add_range(&telemetry, base, size, kind);
+}
+
+static void test_runtime_snapshot(void)
+{
+  SJRuntimeSnapshot s;
+  lua_State *L;
+  uint32_t i;
+  starvejit_set_code_range_hook(track_range);
+  L = luaL_newstate();
+  assert(L);
+  luaL_openlibs(L);
+  assert(!starvejit_get_runtime_snapshot(NULL, &s));
+  assert(!starvejit_get_runtime_snapshot(L, NULL));
+  assert(starvejit_get_runtime_snapshot(L, &s) && s.gc_total_bytes);
+  assert(luaL_dostring(L, "local n=0 for i=1,10000 do n=n+i end return n") == 0);
+  assert(starvejit_get_runtime_snapshot(L, &s));
+  assert(s.traces_compiled && s.live_traces && s.last_trace_no);
+  assert(s.mcode_total_bytes > s.mcode_free_bytes);
+  assert(s.num_code_ranges && s.num_code_ranges == telemetry.num_ranges);
+  for (i=0; i<s.num_code_ranges; ++i) {
+    uint32_t j;
+    const SJCodeRange *range = &s.code_ranges[i];
+    for (j=0; j<telemetry.num_ranges; ++j) {
+      const SJTelemetryRange *seen = &telemetry.ranges[j];
+      if (seen->base == range->base && seen->size == range->size && seen->kind == range->kind)
+        break;
+    }
+    assert(j < telemetry.num_ranges);
+  }
+  lua_close(L);
+  assert(telemetry.num_ranges == 0);
+  starvejit_set_code_range_hook(NULL);
+}
 
 typedef struct DumpAcc {
   char *buf;
@@ -55,7 +96,9 @@ static int c_add(lua_State *L)
 
 int main(int argc, char **argv)
 {
-  lua_State *L = luaL_newstate();
+  lua_State *L;
+  test_runtime_snapshot();
+  L = luaL_newstate();
   DumpAcc acc;
   assert(L != NULL);
   luaL_openlibs(L);

@@ -121,7 +121,7 @@ SRC_WORK="$WORK_DIR/src"
 mkdir -p "$SRC_WORK"
 if [[ -d "$REPO_DIR/.git" ]]; then
   # Copy tracked working-tree state (including uncommitted local edits) cleanly.
-  tar -C "$REPO_DIR" --exclude='.git' --exclude='pgo_out' --exclude='*.o' --exclude='*.gcda' -cf - . \
+  tar -C "$REPO_DIR" --exclude='.git' --exclude='./build' --exclude='./dist' --exclude='pgo_out' --exclude='*.o' --exclude='*.gcda' -cf - . \
     | tar -C "$SRC_WORK" -xf -
 else
   cp -a "$REPO_DIR/." "$SRC_WORK/"
@@ -348,6 +348,7 @@ for attempt in range(1, 4):
     env = os.environ.copy()
     env["LD_PRELOAD"] = f"{src_work}/lib/libstarvejit_dst.so"
     env["LD_LIBRARY_PATH"] = f"{src_work}/lib:" + env.get("LD_LIBRARY_PATH", "")
+    env["STARVEJIT_REPORTS"] = "0"
     env["STARVEJIT_MJIT"] = "1"
     cmd = [
         "taskset", "-c", cpus,
@@ -432,5 +433,7 @@ cp -f "$SRC_WORK/lib/libstarvejit.so" "$OUT_DIR/libstarvejit.so"
 cp -f "$SRC_WORK/lib/libstarvejit_dst.so" "$OUT_DIR/libstarvejit_dst.so"
 cp -f "$SRC_WORK/lib/libstarvejit_dst_bindings.a" "$OUT_DIR/libstarvejit_dst_bindings.a"
 
+mkdir -p "$OUT_DIR/StarveJIT"
+cp -f "$SRC_WORK"/lib/StarveJIT/{starvejit-reporter,dsn.txt,reporter.version} "$OUT_DIR/StarveJIT/"
 echo "[build_pgo] SUCCESS ($MODE): artifacts installed in $OUT_DIR"
 ls -lh "$OUT_DIR/starvejit" "$OUT_DIR/libstarvejit.a" "$OUT_DIR/libstarvejit.so" "$OUT_DIR/libstarvejit_dst.so"

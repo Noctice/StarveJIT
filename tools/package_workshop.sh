@@ -28,11 +28,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -z "$PGO_DIR" && -d "$ROOT_DIR/pgo_out" && -f "$ROOT_DIR/pgo_out/libstarvejit_dst.so" ]]; then
+if [[ -z "$PGO_DIR" && -s "$ROOT_DIR/pgo_out/StarveJIT/reporter.version" && -f "$ROOT_DIR/pgo_out/libstarvejit_dst.so" ]]; then
     PGO_DIR="$ROOT_DIR/pgo_out"
 fi
 
 if [[ -n "$PGO_DIR" ]]; then
+    SJ_REPORTER_LINUX_DIR="${SJ_REPORTER_LINUX_DIR:-$PGO_DIR/StarveJIT}"
     LINUX_VM_SO="$PGO_DIR/libstarvejit.so"
     LINUX_DST_SO="$PGO_DIR/libstarvejit_dst.so"
     echo "[package_workshop] Using Linux PGO/LTO binaries from $PGO_DIR"
@@ -72,7 +73,9 @@ fi
 # Bundled Win64 proxy DLL + native Windows & Proton installers
 cp -f "$WIN64_DLL" "$OUT_DIR/bin64/dbghelp.dll"
 source "$SCRIPT_DIR/stage_reporter.sh"
-stage_reporter "$OUT_DIR/bin64" "$(awk -F'"' '/^version = / {print $2; exit}' "$OUT_DIR/modinfo.lua")"
+version="$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/workshop/modinfo.lua")"
+stage_reporter "$OUT_DIR/bin64" "$version" win64
+stage_reporter "$OUT_DIR/linux64" "$version" linux
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install.bat" "$OUT_DIR/install_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall.bat" "$OUT_DIR/uninstall_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install" "$OUT_DIR/install_proton.sh"
@@ -93,7 +96,7 @@ chmod +x "$OUT_DIR/linux64/starvejit-dst-launch"
         linux64/libstarvejit.so \
         linux64/libstarvejit_dst.so > SHA256SUMS.txt
     if [[ -d bin64/StarveJIT ]]; then
-        sha256sum bin64/StarveJIT/* >> SHA256SUMS.txt
+        sha256sum bin64/StarveJIT/* linux64/StarveJIT/* >> SHA256SUMS.txt
     fi
 )
 

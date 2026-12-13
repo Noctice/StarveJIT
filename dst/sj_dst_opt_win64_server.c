@@ -1,13 +1,15 @@
 /*
-** StarveJIT Win64 DST Dedicated Server C++ Engine Optimizations
-** (dontstarve_dedicated_server_nullrenderer_x64.exe — Build 765779, PE64/MSVC)
+** StarveJIT Win64 DST Unified C++ Engine Optimizations
+** (dontstarve_dedicated_server_nullrenderer_x64.exe & dontstarve_steam_x64.exe
+**  — Build 765779, PE64/MSVC)
 **
-** Verified against Build 765779 (TimeDateStamp 0x6b0f53a4, SizeOfImage
-** 0x006d4000, EntryPoint 0x0043a0ac, ImageBase 0x140000000).
+** Dual-profile engine verified against Build 765779:
+**   Server: TimeDateStamp 0x6b0f53a4, SizeOfImage 0x006d4000, Entry 0x0043a0ac
+**   Client: TimeDateStamp 0x6b0f537a, SizeOfImage 0x00773000, Entry 0x004acb7c
 **
 ** Every target RVA, prologue byte sequence, vtable slot, and .data function
-** pointer is verified byte-for-byte before modifying a single byte. Any
-** mismatch logs a warning and cleanly skips that optimization without crashing.
+** pointer is verified before modifying a single byte. Any mismatch logs a
+** warning and cleanly skips that optimization without crashing.
 */
 
 #define WIN32_LEAN_AND_MEAN
@@ -29,6 +31,7 @@
 #include "sj_dst_guid.h"
 #include "lj_gc.h"
 #include "sj_dst_opt_win64_server.h"
+#include "sj_dst_win64_rvas.h"
 
 #ifdef STARVEJIT_WIN64_SRV_UNIT_TEST
 #define SJ_SRV_API
@@ -239,727 +242,51 @@ _Static_assert(offsetof(SjMsvcBankEntry, anim_end) == 0x20, "BankEntry::anim_end
 _Static_assert(sizeof(SjMsvcHashedString) == 16, "MSVC HashedString must be 16B");
 
 /* =========================================================================
-** Build 765779 Win64 Dedicated Server Verified RVAs
+** Dual-Profile RVA Table & Shared State / Safe Win64 Patching Infrastructure
 ** ========================================================================= */
 
-/* Opt 1: Bullet Physics 5-layer fix */
-#define SRV_RVA_BT_CACHE_VTABLE       0x4ba770UL
-#define SRV_RVA_BT_CACHE_DTOR         0x396d90UL
-#define SRV_RVA_BT_CACHE_ADD          0x396c10UL
-#define SRV_RVA_BT_CACHE_REMOVE       0x396040UL
-#define SRV_RVA_BT_CACHE_RM_CONTAIN   0x395f40UL
-#define SRV_RVA_BT_CACHE_CLEAN_PAIR   0x395ea0UL
-#define SRV_RVA_BT_CACHE_CLEAN_PROXY  0x396350UL
-#define SRV_RVA_BT_CACHE_FIND_PAIR    0x395f70UL
-#define SRV_RVA_BT_G_OVERLAPPING      0x5f6930UL
-#define SRV_RVA_BT_DBVT_CTOR_DEFER    0x38fdc4UL
-#define SRV_RVA_BT_DBVT_RESET_DEFER   0x38fcf9UL
-#define SRV_RVA_PHYS_DESER_TYPO       0x09c4fbUL
-#define SRV_RVA_BT_DDW_VTABLE         0x4b9470UL
-#define SRV_RVA_BT_STEP_SIM           0x376280UL
-#define SRV_RVA_BT_ALIGNED_ALLOC_PTR  0x563248UL
-#define SRV_RVA_BT_ALIGNED_FREE_PTR   0x563250UL
-#define SRV_RVA_BT_ALIGNED_ALLOC_DEF  0x370780UL
-#define SRV_RVA_BT_ALIGNED_FREE_DEF   0x370730UL
-
-/* Opt 2: Per-frame JIT budget reset */
-#define SRV_RVA_SIM_UPDATE_GC         0x0f3f60UL
-
-/* Opt 3: SSE2 Matrix4x4 */
-#define SRV_RVA_MAT4_MUL              0x00bc80UL
-#define SRV_RVA_MAT4_TRANSPOSE        0x31a460UL
-
-/* Opt 4: Inline ASCII Klei StringHash */
-#define SRV_RVA_STRING_HASH           0x362540UL
-
-/* Opt 5: cEntityManager::PostUpdateComponents */
-#define SRV_RVA_ENTMGR_POSTUPDATE     0x10e160UL
-#define SRV_RVA_COMP_POSTUPDATE_NOOP  0x3bc890UL
-
-/* Opt 6: cEntityManager::GetEntityByGUID */
-#define SRV_RVA_ENTMGR_GET_BY_GUID    0x10f250UL
-
-/* Opt 7 & 8: SpatialHash & SimProxy::FindEntities */
-#define SRV_RVA_SPATIAL_QUERY_CACHED  0x1136a0UL
-#define SRV_RVA_SPATIAL_QUERY_RAW     0x1133c0UL
-#define SRV_RVA_SPATIAL_CELL_CIRCLE   0x10c8f0UL
-#define SRV_RVA_SPATIAL_VIS_CACHED    0x112e00UL
-#define SRV_RVA_SPATIAL_VIS_RAW       0x112cd0UL
-#define SRV_RVA_SIM_FIND_ENTITIES     0x1268a0UL
-#define SRV_RVA_ENTMGR_FIND_ENTITIES  0x115a60UL
-#define SRV_RVA_TAGSET_CTOR           0x36be70UL
-#define SRV_RVA_TAGSET_DTOR           0x36be90UL
-#define SRV_RVA_TAGSET_HAS_TAG        0x36c4b0UL
-#define SRV_RVA_TAGSET_ADD_TAG        0x36c130UL
-#define SRV_RVA_PARSE_TAG_TABLE       0x11e8e0UL
-#define SRV_RVA_VEC_RESERVE           0x147180UL
-#define SRV_RVA_VEC_INSERT_N          0x1f0930UL
-#define SRV_RVA_KLEI_FREE             0x145290UL
-
-/* Opt 9 & 10: Luna<T>::thunk, tags, and Direct-Bridge reg/helper RVAs */
-#define SRV_RVA_LUNA_THUNK_ENTITY     0x119b70UL
-#define SRV_RVA_LUNA_THUNK_TRANSFORM  0x080f50UL
-#define SRV_RVA_LUNA_THUNK_PHYSICS    0x0761f0UL
-#define SRV_RVA_LUNA_THUNK_ANIMSTATE  0x078150UL
-#define SRV_RVA_LUNA_THUNK_NETWORK    0x07f8f0UL
-#define SRV_RVA_LUNA_THUNK_MAP        0x06e360UL
-#define SRV_RVA_LUNA_THUNK_SIM        0x123850UL
-#define SRV_RVA_LUNA_THUNK_SOUND      0x07c4e0UL
-#define SRV_RVA_LUNA_THUNK_LIGHT      0x075390UL
-#define SRV_RVA_LUNA_THUNK_LIGHTW     0x069b50UL
-#define SRV_RVA_LUNA_THUNK_DYNSHAD    0x0685d0UL
-#define SRV_RVA_LUNA_THUNK_MINIMAP    0x0668a0UL
-#define SRV_RVA_LUNA_THUNK_FOLLOWER   0x060710UL
-#define SRV_RVA_LUNA_THUNK_NETPROXY   0x1c89c0UL
-#define SRV_RVA_LUNA_THUNK_PATHFINDER 0x06cd60UL
-#define SRV_RVA_LUNA_THUNK_GCREEP     0x04d6a0UL
-#define SRV_RVA_LUNA_THUNK_GCREEPENT  0x04d970UL
-#define SRV_RVA_LUNA_THUNK_ROADMGR    0x050630UL
-
-#define SRV_RVA_LUNA_TAG_ENTITY       0x51a618UL
-#define SRV_RVA_LUNA_TAG_TRANSFORM    0x519368UL
-#define SRV_RVA_LUNA_TAG_PHYSICS      0x517f08UL
-#define SRV_RVA_LUNA_TAG_ANIMSTATE    0x5183a8UL
-#define SRV_RVA_LUNA_TAG_NETWORK      0x519168UL
-#define SRV_RVA_LUNA_TAG_MAP          0x517288UL
-#define SRV_RVA_LUNA_TAG_SIM          0x51ab78UL
-#define SRV_RVA_LUNA_TAG_SOUND        0x518e40UL
-#define SRV_RVA_LUNA_TAG_LIGHT        0x517d70UL
-#define SRV_RVA_LUNA_TAG_LIGHTW       0x516df0UL
-#define SRV_RVA_LUNA_TAG_DYNSHAD      0x516d88UL
-#define SRV_RVA_LUNA_TAG_MINIMAP      0x516ba8UL
-#define SRV_RVA_LUNA_TAG_FOLLOWER     0x5162d0UL
-#define SRV_RVA_LUNA_TAG_NETPROXY     0x51e4b8UL
-#define SRV_RVA_LUNA_TAG_PATHFINDER   0x517110UL
-#define SRV_RVA_LUNA_TAG_GCREEP       0x514f40UL
-#define SRV_RVA_LUNA_TAG_GCREEPENT    0x514f48UL
-#define SRV_RVA_LUNA_TAG_ROADMGR      0x515160UL
-
-/* NetVar Luna<T> thunks, tags, and method reg entries (all 15 net_* classes) */
-#define SRV_RVA_NV_THUNK_FLOAT        0x105e90UL
-#define SRV_RVA_NV_THUNK_BYTE         0x106020UL
-#define SRV_RVA_NV_THUNK_SHORTINT     0x1061b0UL
-#define SRV_RVA_NV_THUNK_USHORTINT    0x106340UL
-#define SRV_RVA_NV_THUNK_INT          0x1064d0UL
-#define SRV_RVA_NV_THUNK_UINT         0x106660UL
-#define SRV_RVA_NV_THUNK_BOOL         0x105850UL
-#define SRV_RVA_NV_THUNK_HASH         0x1059e0UL
-#define SRV_RVA_NV_THUNK_STRING       0x105b70UL
-#define SRV_RVA_NV_THUNK_ENTITY       0x105d00UL
-#define SRV_RVA_NV_THUNK_BYTEARR      0x1067f0UL
-#define SRV_RVA_NV_THUNK_TINYBYTE     0x106980UL
-#define SRV_RVA_NV_THUNK_SMALLBYTE    0x106b10UL
-#define SRV_RVA_NV_THUNK_SMBYTEARR    0x106ca0UL
-#define SRV_RVA_NV_THUNK_USHORTARR    0x106e30UL
-
-#define SRV_RVA_NV_TAG_FLOAT          0x519f00UL
-#define SRV_RVA_NV_TAG_BYTE           0x519f70UL
-#define SRV_RVA_NV_TAG_SHORTINT       0x519fe0UL
-#define SRV_RVA_NV_TAG_USHORTINT      0x51a050UL
-#define SRV_RVA_NV_TAG_INT            0x51a0c0UL
-#define SRV_RVA_NV_TAG_UINT           0x51a130UL
-#define SRV_RVA_NV_TAG_BOOL           0x51a1a0UL
-#define SRV_RVA_NV_TAG_HASH           0x51a210UL
-#define SRV_RVA_NV_TAG_STRING         0x51a280UL
-#define SRV_RVA_NV_TAG_ENTITY         0x51a2f0UL
-#define SRV_RVA_NV_TAG_BYTEARR        0x51a360UL
-#define SRV_RVA_NV_TAG_TINYBYTE       0x51a3d0UL
-#define SRV_RVA_NV_TAG_SMALLBYTE      0x51a440UL
-#define SRV_RVA_NV_TAG_SMBYTEARR      0x51a4b0UL
-#define SRV_RVA_NV_TAG_USHORTARR      0x51a520UL
-
-/* For every net_* class: tab+0x00=set_local, tab+0x18=set, tab+0x30=value */
-#define SRV_RVA_NV_TAB_FLOAT          0x519f10UL
-#define SRV_RVA_NV_TAB_BYTE           0x519f80UL
-#define SRV_RVA_NV_TAB_SHORTINT       0x519ff0UL
-#define SRV_RVA_NV_TAB_USHORTINT      0x51a060UL
-#define SRV_RVA_NV_TAB_INT            0x51a0d0UL
-#define SRV_RVA_NV_TAB_UINT           0x51a140UL
-#define SRV_RVA_NV_TAB_BOOL           0x51a1b0UL
-#define SRV_RVA_NV_TAB_HASH           0x51a220UL
-#define SRV_RVA_NV_TAB_STRING         0x51a290UL
-#define SRV_RVA_NV_TAB_TINYBYTE       0x51a3e0UL
-#define SRV_RVA_NV_TAB_SMALLBYTE      0x51a450UL
-
-/* Concrete NetVar vtables (verified in new_T @ 0x108560..0x109ff0) */
-#define SRV_RVA_NV_VTBL_FLOAT         0x45b9c0UL
-#define SRV_RVA_NV_VTBL_BYTE          0x45ba10UL
-#define SRV_RVA_NV_VTBL_SHORTINT      0x45ba60UL
-#define SRV_RVA_NV_VTBL_USHORTINT     0x45bab0UL
-#define SRV_RVA_NV_VTBL_INT           0x45bb00UL
-#define SRV_RVA_NV_VTBL_UINT          0x45bb50UL
-#define SRV_RVA_NV_VTBL_BOOL          0x45bba0UL
-#define SRV_RVA_NV_VTBL_HASH          0x45bbf0UL
-#define SRV_RVA_NV_VTBL_STRING        0x45bc40UL
-#define SRV_RVA_NV_VTBL_TINYBYTE      0x45bce0UL
-#define SRV_RVA_NV_VTBL_SMALLBYTE     0x45bd30UL
-
-#define SRV_RVA_NV_SET_LOCAL_THUNK    0x1056a0UL
-#define SRV_RVA_NV_SET_THUNK          0x1056c0UL
-#define SRV_RVA_NV_MARK_DIRTY         0x103230UL
-
-/* Direct-Bridge verified method registration entry RVAs (upvalue[0] LUD) */
-/* Entity (15) */
-#define SRV_RVA_REG_ENT_GET_GUID      0x51a620UL
-#define SRV_RVA_REG_ENT_SET_AABB      0x51a680UL
-#define SRV_RVA_REG_ENT_SET_PREFAB    0x51a698UL
-#define SRV_RVA_REG_ENT_IS_VALID      0x51a6c8UL
-#define SRV_RVA_REG_ENT_ADD_TAG       0x51a6e0UL
-#define SRV_RVA_REG_ENT_REMOVE_TAG    0x51a6f8UL
-#define SRV_RVA_REG_ENT_IS_AWAKE      0x51a710UL
-#define SRV_RVA_REG_ENT_HAS_TAG       0x51a728UL
-#define SRV_RVA_REG_ENT_SHOW          0x51a818UL
-#define SRV_RVA_REG_ENT_HIDE          0x51a830UL
-#define SRV_RVA_REG_ENT_IS_VISIBLE    0x51a848UL
-#define SRV_RVA_REG_ENT_SET_IN_LIMBO  0x51a860UL
-#define SRV_RVA_REG_ENT_SET_CANSLEEP  0x51a8a8UL
-#define SRV_RVA_REG_ENT_SET_CLICKABLE 0x51a8d8UL
-#define SRV_RVA_REG_ENT_SET_PRISTINE  0x51a968UL
-
-/* Transform (16) */
-#define SRV_RVA_REG_TR_SET_POS        0x519370UL
-#define SRV_RVA_REG_TR_GET_WPOS       0x5193a0UL
-#define SRV_RVA_REG_TR_GET_LPOS       0x5193b8UL
-#define SRV_RVA_REG_TR_UPDATE         0x5193e8UL
-#define SRV_RVA_REG_TR_GET_ROT        0x519400UL
-#define SRV_RVA_REG_TR_SET_ROT        0x519418UL
-#define SRV_RVA_REG_TR_GET_SCALE      0x519448UL
-#define SRV_RVA_REG_TR_SET_SCALE      0x519460UL
-#define SRV_RVA_REG_TR_GET_FACING     0x519478UL
-#define SRV_RVA_REG_TR_GET_FACINGROT  0x519490UL
-#define SRV_RVA_REG_TR_SET_NOFACED    0x5194a8UL
-#define SRV_RVA_REG_TR_SET_TWOFACED   0x5194c0UL
-#define SRV_RVA_REG_TR_SET_FOURFACED  0x5194d8UL
-#define SRV_RVA_REG_TR_SET_SIXFACED   0x5194f0UL
-#define SRV_RVA_REG_TR_SET_EIGHTFACED 0x519508UL
-#define SRV_RVA_REG_TR_CLR_HIST       0x5195b0UL
-
-/* Physics (31) */
-#define SRV_RVA_REG_PHYS_SET_MVEL     0x517f10UL
-#define SRV_RVA_REG_PHYS_GET_MVEL     0x517f28UL
-#define SRV_RVA_REG_PHYS_SET_MVELOVR  0x517f40UL
-#define SRV_RVA_REG_PHYS_CLR_MVELOVR  0x517f58UL
-#define SRV_RVA_REG_PHYS_GET_MSPEED   0x517f88UL
-#define SRV_RVA_REG_PHYS_SET_VEL      0x517fa0UL
-#define SRV_RVA_REG_PHYS_STOP         0x517fb8UL
-#define SRV_RVA_REG_PHYS_GET_VEL      0x517fd0UL
-#define SRV_RVA_REG_PHYS_SET_SPHERE   0x517fe8UL
-#define SRV_RVA_REG_PHYS_SET_CAPSULE  0x518000UL
-#define SRV_RVA_REG_PHYS_SET_CYLINDER 0x518018UL
-#define SRV_RVA_REG_PHYS_GET_RADIUS   0x518030UL
-#define SRV_RVA_REG_PHYS_GET_HEIGHT   0x518048UL
-#define SRV_RVA_REG_PHYS_GET_MASS     0x518060UL
-#define SRV_RVA_REG_PHYS_SET_MASS     0x518078UL
-#define SRV_RVA_REG_PHYS_SET_TMASS0   0x518090UL
-#define SRV_RVA_REG_PHYS_SET_COLLIDES 0x5180a8UL
-#define SRV_RVA_REG_PHYS_TELEPORT     0x5180d8UL
-#define SRV_RVA_REG_PHYS_SET_ACTIVE   0x518120UL
-#define SRV_RVA_REG_PHYS_IS_ACTIVE    0x518138UL
-#define SRV_RVA_REG_PHYS_SET_DONTREM  0x518150UL
-#define SRV_RVA_REG_PHYS_GET_CMASK    0x518198UL
-#define SRV_RVA_REG_PHYS_SET_CMASK    0x5181b0UL
-#define SRV_RVA_REG_PHYS_GET_CGROUP   0x5181f8UL
-#define SRV_RVA_REG_PHYS_SET_CGROUP   0x518210UL
-#define SRV_RVA_REG_PHYS_COLL_WITH    0x518228UL
-#define SRV_RVA_REG_PHYS_CLR_COLLWITH 0x518240UL
-#define SRV_RVA_REG_PHYS_CLR_CMASK    0x518258UL
-#define SRV_RVA_REG_PHYS_SET_FRICT    0x518270UL
-#define SRV_RVA_REG_PHYS_SET_RESTIT   0x518288UL
-#define SRV_RVA_REG_PHYS_SET_DAMP     0x5182a0UL
-#define SRV_RVA_REG_PHYS_CLR_HIST     0x5182e8UL
-
-/* AnimState (41) */
-#define SRV_RVA_REG_ANIM_PLAY         0x5183b0UL
-#define SRV_RVA_REG_ANIM_SET_BUILD    0x5183c8UL
-#define SRV_RVA_REG_ANIM_BUILDHASSYM  0x5183f8UL
-#define SRV_RVA_REG_ANIM_SET_BANK     0x518410UL
-#define SRV_RVA_REG_ANIM_SET_BANKPLAY 0x518428UL
-#define SRV_RVA_REG_ANIM_SET_LAYER    0x518440UL
-#define SRV_RVA_REG_ANIM_GET_LAYER    0x518458UL
-#define SRV_RVA_REG_ANIM_SET_SCALE    0x518470UL
-#define SRV_RVA_REG_ANIM_SET_DTEST    0x518488UL
-#define SRV_RVA_REG_ANIM_SET_DWRITE   0x5184a0UL
-#define SRV_RVA_REG_ANIM_SET_DBIAS    0x5184b8UL
-#define SRV_RVA_REG_ANIM_DONE         0x5184d0UL
-#define SRV_RVA_REG_ANIM_PUSH         0x5184e8UL
-#define SRV_RVA_REG_ANIM_HIDE         0x518500UL
-#define SRV_RVA_REG_ANIM_SHOW         0x518518UL
-#define SRV_RVA_REG_ANIM_HIDE_SYM     0x518530UL
-#define SRV_RVA_REG_ANIM_SHOW_SYM     0x518548UL
-#define SRV_RVA_REG_ANIM_PAUSE        0x518560UL
-#define SRV_RVA_REG_ANIM_RESUME       0x518578UL
-#define SRV_RVA_REG_ANIM_SET_PCT      0x518590UL
-#define SRV_RVA_REG_ANIM_SET_HUE      0x5185d8UL
-#define SRV_RVA_REG_ANIM_SET_SAT      0x5185f0UL
-#define SRV_RVA_REG_ANIM_SET_BRI      0x518608UL
-#define SRV_RVA_REG_ANIM_SET_TIME     0x518638UL
-#define SRV_RVA_REG_ANIM_SET_FRAME    0x518650UL
-#define SRV_RVA_REG_ANIM_SET_DTMULT   0x518668UL
-#define SRV_RVA_REG_ANIM_SET_RAYTEST  0x518680UL
-#define SRV_RVA_REG_ANIM_CLR_ALLSYM   0x518728UL
-#define SRV_RVA_REG_ANIM_CLR_SYM      0x518740UL
-#define SRV_RVA_REG_ANIM_SET_FINOFF   0x5187a0UL
-#define SRV_RVA_REG_ANIM_SET_SORTORD  0x5187b8UL
-#define SRV_RVA_REG_ANIM_GET_SORTORD  0x5187d0UL
-#define SRV_RVA_REG_ANIM_SET_ORIENT   0x518830UL
-#define SRV_RVA_REG_ANIM_CLR_BLOOM    0x518a70UL
-#define SRV_RVA_REG_ANIM_SET_BLOOM    0x518a88UL
-#define SRV_RVA_REG_ANIM_SET_HAUNTED  0x518ad0UL
-#define SRV_RVA_REG_ANIM_SET_LIGHTOVR 0x518ae8UL
-#define SRV_RVA_REG_ANIM_IS_CUR       0x518b00UL
-#define SRV_RVA_REG_ANIM_GET_CURHASH  0x518b18UL
-#define SRV_RVA_REG_ANIM_GET_LEN      0x518b30UL
-#define SRV_RVA_REG_ANIM_GET_TIME     0x518b48UL
-#define SRV_RVA_REG_ANIM_GET_NFRAMES  0x518b60UL
-#define SRV_RVA_REG_ANIM_GET_FRAME    0x518b78UL
-#define SRV_RVA_REG_ANIM_GET_BANKHASH 0x518ba8UL
-#define SRV_RVA_REG_ANIM_SET_FLOATP   0x518c20UL
-#define SRV_RVA_REG_ANIM_GET_FACING   0x518c50UL
-#define SRV_RVA_REG_ANIM_USE_PTFILT   0x518d58UL
-#define SRV_RVA_REG_ANIM_MAKE_FDIRTY  0x518e00UL
-
-/* Network (2) */
-#define SRV_RVA_REG_NET_GET_AGE       0x5191d0UL
-#define SRV_RVA_REG_NET_GET_NETID     0x519308UL
-
-/* Map (3) */
-#define SRV_RVA_REG_MAP_GET_TILE_XY   0x5172f0UL
-#define SRV_RVA_REG_MAP_GET_TILE      0x517308UL
-#define SRV_RVA_REG_MAP_IS_VGROUND    0x517770UL
-
-/* Sim (7) */
-#define SRV_RVA_REG_SIM_GET_NENTS     0x51abb0UL
-#define SRV_RVA_REG_SIM_GET_TICK      0x51abf8UL
-#define SRV_RVA_REG_SIM_GET_STATICK   0x51ac10UL
-#define SRV_RVA_REG_SIM_GET_STEP      0x51ac28UL
-#define SRV_RVA_REG_SIM_GET_TICKTIME  0x51ac40UL
-#define SRV_RVA_REG_SIM_GET_TIMESCALE 0x51ae50UL
-#define SRV_RVA_REG_SIM_GET_AMBCOL    0x51b060UL
-
-/* NetworkProxy / TheNet (9) */
-#define SRV_RVA_REG_NP_GET_ISSERVER   0x51e4c0UL
-#define SRV_RVA_REG_NP_GET_ISHOSTING  0x51e4d8UL
-#define SRV_RVA_REG_NP_GET_ISCLIENT   0x51e4f0UL
-#define SRV_RVA_REG_NP_GET_ISMASTER   0x51e520UL
-#define SRV_RVA_REG_NP_GET_MAXPLAYERS 0x51eaa8UL
-#define SRV_RVA_REG_NP_IS_DEDICATED   0x51ec28UL
-#define SRV_RVA_REG_NP_GET_PVP        0x51f2d0UL
-#define SRV_RVA_REG_NP_GET_SRVDED     0x51f378UL
-#define SRV_RVA_REG_NP_GET_SRVCLIHOST 0x51f390UL
-
-/* Light (10) */
-#define SRV_RVA_REG_LIGHT_ENABLE      0x517d80UL
-#define SRV_RVA_REG_LIGHT_IS_ENABLED  0x517d98UL
-#define SRV_RVA_REG_LIGHT_SET_RAD     0x517db0UL
-#define SRV_RVA_REG_LIGHT_GET_RAD     0x517dc8UL
-#define SRV_RVA_REG_LIGHT_SET_FALLOFF 0x517df8UL
-#define SRV_RVA_REG_LIGHT_GET_FALLOFF 0x517e10UL
-#define SRV_RVA_REG_LIGHT_SET_INTENS  0x517e28UL
-#define SRV_RVA_REG_LIGHT_GET_INTENS  0x517e40UL
-#define SRV_RVA_REG_LIGHT_SET_COLOUR  0x517e58UL
-#define SRV_RVA_REG_LIGHT_EN_CLIMOD   0x517eb8UL
-
-/* LightWatcher (4) */
-#define SRV_RVA_REG_LW_IS_IN_LIGHT    0x516e00UL
-#define SRV_RVA_REG_LW_TIME_IN_LIGHT  0x516e18UL
-#define SRV_RVA_REG_LW_TIME_IN_DARK   0x516e30UL
-#define SRV_RVA_REG_LW_GET_VAL        0x516e90UL
-
-/* DynamicShadow (2) */
-#define SRV_RVA_REG_DS_SET_SIZE       0x516d90UL
-#define SRV_RVA_REG_DS_ENABLE         0x516da8UL
-
-/* MiniMapEntity (3) */
-#define SRV_RVA_REG_MM_SET_ICON       0x516bf8UL
-#define SRV_RVA_REG_MM_SET_PRIO       0x516c28UL
-#define SRV_RVA_REG_MM_SET_ENABLED    0x516c40UL
-
-/* SoundEmitter (6) */
-#define SRV_RVA_REG_SND_KILL          0x518e50UL
-#define SRV_RVA_REG_SND_KILLALL       0x518e68UL
-#define SRV_RVA_REG_SND_PLAY          0x518e80UL
-#define SRV_RVA_REG_SND_SET_VOL       0x518ec8UL
-#define SRV_RVA_REG_SND_PLAYING       0x518ef8UL
-#define SRV_RVA_REG_SND_SET_MUTE      0x518f10UL
-
-/* Follower (3) */
-#define SRV_RVA_REG_FOL_SET_OFFSET    0x5162f8UL
-#define SRV_RVA_REG_FOL_STOP          0x516310UL
-#define SRV_RVA_REG_FOL_IS_FOLLOWING  0x516328UL
-
-/* Wave 3 Direct-Bridge (+26 verified lua=0 leaves -> 216 total) */
-#define SRV_RVA_REG_LW_SET_LTHRESH    0x516e48UL
-#define SRV_RVA_REG_LW_SET_DTHRESH    0x516e60UL
-#define SRV_RVA_REG_LW_SET_MTHRESH    0x516ea8UL
-#define SRV_RVA_REG_LIGHT_GET_CALCRAD 0x517de0UL
-#define SRV_RVA_REG_LIGHT_GET_COLOUR  0x517e70UL
-#define SRV_RVA_REG_LIGHT_SET_DISSR   0x517e88UL
-#define SRV_RVA_REG_LIGHT_GET_DISSR   0x517ea0UL
-#define SRV_RVA_REG_MM_SET_ALWOUTVRS  0x516bc8UL
-#define SRV_RVA_REG_MM_GET_ALWOUTVRS  0x516be0UL
-#define SRV_RVA_REG_MM_SET_CANUCACHE  0x516c58UL
-#define SRV_RVA_REG_MM_SET_ISPROXY    0x516ca0UL
-#define SRV_RVA_REG_SND_OVERVOLMULT   0x518ee0UL
-#define SRV_RVA_REG_GC_ON_CREEP       0x514f50UL
-#define SRV_RVA_REG_RM_IS_ON_ROAD     0x515170UL
-#define SRV_RVA_REG_PF_HAS_WALL       0x517168UL
-#define SRV_RVA_REG_PF_GET_STATUS     0x5171e0UL
-#define SRV_RVA_REG_PF_KILL_SEARCH    0x517210UL
-#define SRV_RVA_REG_MAP_GET_NODEID_PT 0x517608UL
-#define SRV_RVA_REG_MAP_GET_TILENODE  0x517638UL
-#define SRV_RVA_REG_MAP_GET_ISLAND    0x517698UL
-#define SRV_RVA_REG_MAP_IS_NOTVALID   0x5177a0UL
-#define SRV_RVA_REG_NET_GET_UFLAGS    0x519230UL
-#define SRV_RVA_REG_NET_IS_ADMIN      0x519290UL
-#define SRV_RVA_REG_NET_IS_CONSEC     0x5192a8UL
-#define SRV_RVA_REG_NET_IS_FRIENDS    0x5192d8UL
-#define SRV_RVA_REG_NET_IS_BORROWED   0x5192f0UL
-
-/* Direct-Bridge verified zero-Lua-reentry C++ leaf callees & constants */
-#define SRV_RVA_FN_HS_INTERN          0x361a80UL
-#define SRV_RVA_FN_COLOR4_CTOR        0x01bf80UL
-#define SRV_RVA_FN_ENT_SET_VIS        0x100390UL
-#define SRV_RVA_FN_ENT_SET_AABB       0x0ffa50UL
-#define SRV_RVA_FN_ENT_SET_PREFAB     0x0ff880UL
-#define SRV_RVA_FN_ENT_ADD_TAG        0x0383b0UL
-#define SRV_RVA_FN_ENT_REMOVE_TAG     0x0381d0UL
-#define SRV_RVA_FN_ENT_SET_PRISTINE   0x102040UL
-#define SRV_RVA_FN_TR_SET_POS         0x089780UL
-#define SRV_RVA_FN_TR_SET_ROT         0x089930UL
-#define SRV_RVA_FN_TR_SET_SCALE       0x089890UL
-#define SRV_RVA_FN_TR_GET_FACINGROT   0x0876f0UL
-#define SRV_RVA_FN_TR_SET_FACINGMODEL 0x08a140UL
-#define SRV_RVA_FN_TR_CLR_HIST        0x0878e0UL
-#define SRV_RVA_FN_TR_UPDATE          0x088dc0UL
-#define SRV_RVA_FN_PHYS_SET_POS       0x09a890UL
-#define SRV_RVA_FN_PHYS_SET_VEL       0x09aeb0UL
-#define SRV_RVA_FN_PHYS_SET_MVEL      0x09af40UL
-#define SRV_RVA_FN_PHYS_SET_MVELOVR   0x09afe0UL
-#define SRV_RVA_FN_PHYS_CLR_MVELOVR   0x09b010UL
-#define SRV_RVA_FN_PHYS_STOP          0x09bde0UL
-#define SRV_RVA_FN_PHYS_SET_DAMP      0x09bda0UL
-#define SRV_RVA_FN_PHYS_SET_CMASK     0x099ed0UL
-#define SRV_RVA_FN_PHYS_SET_CGROUP    0x099fc0UL
-#define SRV_RVA_FN_PHYS_SET_MASS      0x099d30UL
-#define SRV_RVA_FN_PHYS_SET_TMASS0    0x099db0UL
-#define SRV_RVA_FN_PHYS_SET_COLLIDES  0x09a510UL
-#define SRV_RVA_FN_PHYS_SET_ACTIVE    0x09a480UL
-#define SRV_RVA_FN_PHYS_SET_DONTREM   0x09a4b0UL
-#define SRV_RVA_FN_PHYS_SET_FRICT     0x099e90UL
-#define SRV_RVA_FN_PHYS_SET_RESTIT    0x099e50UL
-#define SRV_RVA_FN_PHYS_CLR_HIST      0x099680UL
-#define SRV_RVA_FN_PHYS_SET_SHAPE     0x09b610UL
-#define SRV_RVA_FN_PHYS_GET_VEL       0x09a5d0UL
-#define SRV_RVA_FN_PHYS_GET_MSPEED    0x09bdb0UL
-#define SRV_RVA_FN_ANIM_PLAY          0x097490UL
-#define SRV_RVA_FN_ANIM_PUSH          0x098030UL
-#define SRV_RVA_FN_ANIM_SET_BUILD     0x0941f0UL
-#define SRV_RVA_FN_ANIM_BUILDHASSYM   0x091060UL
-#define SRV_RVA_FN_ANIM_SET_BANK      0x0937b0UL
-#define SRV_RVA_FN_ANIM_SET_BANKPLAY  0x097550UL
-#define SRV_RVA_FN_ANIM_SET_LAYER     0x091030UL
-#define SRV_RVA_FN_ANIM_SET_SCALE     0x094020UL
-#define SRV_RVA_FN_ANIM_SET_DTEST     0x091740UL
-#define SRV_RVA_FN_ANIM_SET_DWRITE    0x091770UL
-#define SRV_RVA_FN_ANIM_SET_DBIAS     0x0917a0UL
-#define SRV_RVA_FN_ANIM_DONE          0x0911f0UL
-#define SRV_RVA_FN_ANIM_HIDE          0x097d10UL
-#define SRV_RVA_FN_ANIM_SHOW          0x0971b0UL
-#define SRV_RVA_FN_ANIM_HIDE_SYM      0x091230UL
-#define SRV_RVA_FN_ANIM_SHOW_SYM      0x091270UL
-#define SRV_RVA_FN_ANIM_SET_PAUSED    0x091700UL
-#define SRV_RVA_FN_ANIM_SET_PCT       0x093a00UL
-#define SRV_RVA_FN_ANIM_SET_HUE       0x092c30UL
-#define SRV_RVA_FN_ANIM_SET_SAT       0x093a40UL
-#define SRV_RVA_FN_ANIM_SET_BRI       0x093ae0UL
-#define SRV_RVA_FN_ANIM_SET_TIME      0x093920UL
-#define SRV_RVA_FN_ANIM_SET_FRAME     0x093950UL
-#define SRV_RVA_FN_ANIM_SET_DTMULT    0x091920UL
-#define SRV_RVA_FN_ANIM_SET_RAYTEST   0x091900UL
-#define SRV_RVA_FN_ANIM_CLR_ALLSYM    0x090ee0UL
-#define SRV_RVA_FN_ANIM_CLR_SYM       0x090ea0UL
-#define SRV_RVA_FN_ANIM_SET_FINOFF    0x091350UL
-#define SRV_RVA_FN_ANIM_SET_SORTORD   0x0917d0UL
-#define SRV_RVA_FN_ANIM_SET_ORIENT    0x091870UL
-#define SRV_RVA_FN_ANIM_SET_BLOOM     0x097280UL
-#define SRV_RVA_FN_ANIM_SET_HAUNTED   0x091820UL
-#define SRV_RVA_FN_ANIM_SET_LIGHTOVR  0x093f30UL
-#define SRV_RVA_FN_ANIM_SET_FLOATP    0x091950UL
-#define SRV_RVA_FN_ANIM_USE_PTFILT    0x090f80UL
-#define SRV_RVA_FN_ANIM_MAKE_FDIRTY   0x091050UL
-#define SRV_RVA_FN_ANIM_GET_LEN       0x091a70UL
-#define SRV_RVA_FN_ANIM_GET_TIME      0x091a90UL
-#define SRV_RVA_FN_ANIM_GET_NFRAMES   0x0918e0UL
-#define SRV_RVA_FN_ANIM_GET_FRAME     0x0918b0UL
-#define SRV_RVA_FN_NET_GET_CLIENT     0x09d090UL
-#define SRV_RVA_FN_NETMGR_LISTING     0x16e220UL
-#define SRV_RVA_G_NETMGR              0x564400UL
-#define SRV_RVA_FN_MAP_GET_TILE_XY    0x0c0350UL
-#define SRV_RVA_FN_MAP_GET_TILE       0x0c0460UL
-#define SRV_RVA_FN_MAP_IS_VGROUND     0x0c0af0UL
-#define SRV_RVA_FN_LIGHT_ENABLE       0x038460UL
-#define SRV_RVA_FN_LIGHT_SET_RAD      0x038500UL
-#define SRV_RVA_FN_LIGHT_SET_FALLOFF  0x038530UL
-#define SRV_RVA_FN_LIGHT_SET_INTENS   0x038560UL
-#define SRV_RVA_FN_LIGHT_SET_COLOUR   0x037fd0UL
-#define SRV_RVA_FN_LIGHT_EN_CLIMOD    0x037fb0UL
-#define SRV_RVA_FN_LW_TIME_IN_LIGHT   0x0a2450UL
-#define SRV_RVA_FN_LW_TIME_IN_DARK    0x0a2480UL
-#define SRV_RVA_FN_LW_SET_LTHRESH     0x0a23f0UL
-#define SRV_RVA_FN_LW_SET_MTHRESH     0x0a2410UL
-#define SRV_RVA_FN_LW_SET_DTHRESH     0x0a2430UL
-#define SRV_RVA_FN_GC_ON_CREEP        0x084990UL
-#define SRV_RVA_FN_RM_IS_ON_ROAD      0x050da0UL
-#define SRV_RVA_FN_PF_HAS_WALL        0x0ae380UL
-#define SRV_RVA_FN_PF_GET_STATUS      0x0ae270UL
-#define SRV_RVA_FN_PF_KILL_SEARCH     0x0b3000UL
-#define SRV_RVA_FN_MAP_IS_NOTVALID    0x0c11d0UL
-#define SRV_RVA_FN_MAP_GET_NODEID_PT  0x0bfa10UL
-#define SRV_RVA_FN_MAP_GET_TILENODE   0x0bfb00UL
-#define SRV_RVA_FN_DS_SET_SIZE        0x083a70UL
-#define SRV_RVA_FN_DS_ENABLE          0x083aa0UL
-#define SRV_RVA_FN_MM_SET_ICON        0x0388c0UL
-#define SRV_RVA_FN_MM_SET_PRIO        0x0388b0UL
-#define SRV_RVA_FN_MM_SET_ENABLED     0x038940UL
-#define SRV_RVA_FN_SND_KILL           0x08f910UL
-#define SRV_RVA_FN_SND_KILLALL        0x08f770UL
-#define SRV_RVA_FN_SND_PLAY1          0x08fb80UL
-#define SRV_RVA_FN_SND_SET_VOL        0x0900c0UL
-#define SRV_RVA_FN_SND_PLAYING        0x08ce00UL
-#define SRV_RVA_FN_SND_SET_MUTE       0x0904a0UL
-#define SRV_RVA_FN_FOL_SET_OFFSET     0x0aa180UL
-#define SRV_RVA_FN_FOL_STOP           0x0aa4b0UL
-#define SRV_RVA_FN_FOL_IS_FOLLOWING   0x0a9f10UL
-#define SRV_RVA_CONST_DEG2RAD         0x519640UL
-#define SRV_RVA_CONST_TICKTIME        0x45a8c0UL
-#define SRV_RVA_CONST_ANIM_NOFRAME    0x462b58UL
-#define SRV_RVA_G_EMPTY_DEBUG_STR     0x562fb0UL
-
-/* Opt 12: cAnimManager::FindAnim & FindBuild O(1) index caches */
-#define SRV_RVA_ANIM_FIND_ANIM        0x13f0a0UL
-#define SRV_RVA_ANIM_FIND_BUILD       0x13f260UL
-#define SRV_RVA_ANIM_GET_FACING       0x13e6d0UL
-
-/* Opt 13: Fast C++ proxy paths */
-#define SRV_RVA_ENT_HAS_ANY_TAG       0x119560UL
-#define SRV_RVA_ENT_HAS_ALL_TAGS      0x119690UL
-#define SRV_RVA_PHYS_SET_CMASK_PROXY  0x077480UL
-#define SRV_RVA_ENT_SET_PARENT_PROXY  0x11a190UL
-#define SRV_RVA_ENT_SET_PARENT_CPP    0x103c60UL
-#define SRV_RVA_PF_IS_CLEAR_PROXY     0x06c5c0UL
-#define SRV_RVA_PF_WORLD_TO_TILE      0x0ad190UL
-#define SRV_RVA_PF_IS_CLEAR_CPP       0x0af0a0UL
-#define SRV_RVA_SIM_FIND_ENTS_REG     0x1266b0UL
-#define SRV_RVA_EM_FIND_ENTS_REG      0x115bb0UL
-
-/* Opt 14: RM3 v3 Serialization Pipeline (SendSerializeIfChanged + Serialize + PostSerialize) */
-#define SRV_RVA_RM3_SEND_SER_IF_CHG   0x328df0UL
-#define SRV_RVA_NETCOMP_SERIALIZE     0x09d620UL
-#define SRV_RVA_NETCOMP_POSTSER       0x09d150UL
-#define SRV_RVA_ENT_SERIALIZE_FN      0x101ea0UL
-#define SRV_RVA_ENT_POSTSER_FN        0x1025f0UL
-#define SRV_RVA_BS_WRITE_BITS         0x326740UL
-#define SRV_RVA_BS_RESET              0x325bc0UL
-#define SRV_RVA_BS_NETORDER_GUARD     0x58d5e0UL
-#define SRV_RVA_BS_NETORDER_FLAG      0x58d5dcUL
-#define SRV_RVA_VTBL_NETCOMP_RM3      0x455010UL
-#define SRV_RVA_COMP_GETNET_THIS      0x22b070UL
-#define SRV_RVA_COMP_GETNET_NULL      0x30e690UL
-#define SRV_RVA_COMP_USES32_FALSE     0x033b90UL
-#define SRV_RVA_COMP_USES32_TRUE      0x37b600UL
-#define SRV_RVA_VTBL_COMP_DYNSHADOW   0x44d8f0UL
-#define SRV_RVA_VTBL_COMP_DYNSHADOW2  0x44d9b0UL
-#define SRV_RVA_VTBL_COMP_FOLLOWER    0x44db30UL
-#define SRV_RVA_VTBL_COMP_LIGHT       0x44e7a0UL
-#define SRV_RVA_VTBL_COMP_MINIMAP     0x44e970UL
-#define SRV_RVA_VTBL_COMP_TRANSFORM   0x453eb0UL
-#define SRV_RVA_VTBL_COMP_SOUNDEMIT   0x454390UL
-#define SRV_RVA_VTBL_COMP_ANIMSTATE   0x454930UL
-#define SRV_RVA_VTBL_COMP_PHYSICS     0x454db0UL
-#define SRV_RVA_VTBL_COMP_SHARDCLI    0x455780UL
-#define SRV_RVA_VTBL_COMP_LIGHTWATCH  0x455c00UL
-#define SRV_RVA_VTBL_COMP_MAPEXPL     0x457410UL
-
-/* Opt 15: cEntityManager::Update & WallUpdate O(1) noop skip */
-#define SRV_RVA_EM_UPDATE             0x114280UL
-#define SRV_RVA_EM_WALLUPDATE         0x10e2b0UL
-#define SRV_RVA_EM_FLUSH_PENDING      0x1129a0UL
-
-/* Opt 17: Bullet Step Pipeline Fast (bullet-step-fast) */
-#define SRV_RVA_BT_APPLY_DAMPING      0x373500UL
-#define SRV_RVA_BT_PREDICT_INTEGRATED 0x374670UL
-#define SRV_RVA_BT_CREATE_PRED_CONT   0x37a930UL
-#define SRV_RVA_BT_UF_SORT_ISLANDS    0x3c1b00UL
-
-/* Opt 18: Bullet Integration & Activation Fast (bt-integ-fast) */
-#define SRV_RVA_BT_INTEG_TRANSFORMS   0x376740UL
-#define SRV_RVA_BT_PROCEED_TO_TR      0x375390UL
-#define SRV_RVA_BT_UPDATE_INERTIA     0x374720UL
-#define SRV_RVA_BT_UPDATE_ACT_STATE   0x376500UL
-#define SRV_RVA_BT_DISABLE_DEACT_B    0x5f64b4UL
-#define SRV_RVA_BT_DEACT_TIME_F32     0x5632a8UL
-
-/* Opt 19: Physics SetShape & Compound Inertia Fast (phys-setshape-fast) */
-#define SRV_RVA_PHYS_SETSHAPE_DUP     0x09bc0bUL
-#define SRV_RVA_BT_COMP_SHAPE_VTBL    0x4b9710UL
-#define SRV_RVA_BT_COMP_GET_AABB      0x37d5b0UL
-#define SRV_RVA_BT_COMP_CALC_INER     0x37d960UL
-#define SRV_RVA_BT_COMP_GET_MARGIN    0x37e150UL
-
-/* Opt 10 v4: Direct-Bridge Wave 4 (+13 new verified zero-Lua-reentry leaves) */
-#define SRV_RVA_REG_ENT_HAS_ANY_TAG   0x51a740UL
-#define SRV_RVA_REG_ENT_HAS_ALL_TAGS  0x51a758UL
-#define SRV_RVA_REG_TR_SET_ON_PLAT    0x5195e0UL
-#define SRV_RVA_FN_TR_SET_ON_PLAT     0x087980UL
-#define SRV_RVA_REG_PHYS_IS_PASSABLE  0x518168UL
-#define SRV_RVA_REG_PHYS_CHECK_GRID   0x518180UL
-#define SRV_RVA_REG_ANIM_SET_INHSORT  0x518800UL
-#define SRV_RVA_REG_ANIM_GET_INHSORT  0x518818UL
-#define SRV_RVA_REG_ANIM_GET_HUE      0x5188a8UL
-#define SRV_RVA_REG_ANIM_GET_SAT      0x5188c0UL
-#define SRV_RVA_REG_ANIM_GET_BRI      0x5188d8UL
-#define SRV_RVA_REG_ANIM_OVR_SHADE    0x518950UL
-#define SRV_RVA_FN_ANIM_OVR_SHADE     0x093d20UL
-#define SRV_RVA_REG_ANIM_SET_EROSION  0x518bf0UL
-#define SRV_RVA_FN_ANIM_SET_EROSION   0x092f50UL
-#define SRV_RVA_REG_ANIM_SET_HAT_OFF  0x518d10UL
-#define SRV_RVA_FN_ANIM_SET_HAT_OFF   0x0908c0UL
-
-/* Opt 10 v5 & Opt 9 v3: Wave 5 Direct-Bridge & Luna Fast Path RVAs */
-#define SRV_RVA_REG_ENT_RETIRE        0x51a638UL
-#define SRV_RVA_FN_ENT_RETIRE         0x101b10UL
-#define SRV_RVA_REG_ENT_SET_PARENT    0x51a7b8UL
-#define SRV_RVA_REG_SND_SETPARAM      0x518eb0UL
-#define SRV_RVA_FN_SND_PLAY2          0x08fe00UL
-#define SRV_RVA_FN_HS_CTOR            0x361370UL
-#define SRV_RVA_FN_SND_SETPARAM       0x090230UL
-#define SRV_RVA_REG_ANIM_SET_CSBO     0x518c98UL
-#define SRV_RVA_FN_ANIM_SET_CSBO      0x099130UL
-#define SRV_RVA_REG_NV_ENT_SETLOCAL   0x51a300UL
-#define SRV_RVA_REG_NV_ENT_SET        0x51a318UL
-#define SRV_RVA_REG_NV_ENT_VALUE      0x51a330UL
-#define SRV_RVA_NV_VTBL_ENTITY        0x45bc90UL
-#define SRV_RVA_NM_GET_ENT_BY_NETID   0x16ee60UL
-#define SRV_RVA_REG_SIM_CREATE_ENT    0x51abc8UL
-#define SRV_RVA_FN_EM_CREATE_ENT      0x1127e0UL
-#define SRV_RVA_FN_KLEI_ALLOC         0x145580UL
-#define SRV_RVA_FN_ENT_PROXY_CTOR     0x118870UL
-#define SRV_RVA_ENT_PROXY_CTR         0x5e82b0UL
-
-/* Opt 14 v4: RM3 Full Pipeline (SerializeTags + BitStream::Write 4 sites) */
-#define SRV_RVA_ENT_SERIALIZE_TAGS    0x101240UL
-#define SRV_RVA_BS_ADD_BITS_REALLOC   0x326080UL
-#define SRV_RVA_BS_WRITE_BS           0x326910UL
-#define SRV_RVA_RM3_SSIC_BSW_1        0x328fb1UL
-#define SRV_RVA_RM3_SSIC_BSW_2        0x329048UL
-#define SRV_RVA_RM3_SSIC_BSW_3        0x3290cbUL
-#define SRV_RVA_RM3_SSIC_BSW_4        0x329133UL
-
-/* Opt 20: Bullet Physics Wave 5 (bt-phys-w5) */
-#define SRV_RVA_BT_PRED_UNCON         0x376c90UL
-#define SRV_RVA_EM_UPD_ENT_POS        0x117810UL
-#define SRV_RVA_SH_UPD_ENT_POS        0x116880UL
-#define SRV_RVA_BT_DBVT_CLEAN_SITE    0x391c88UL
-#define SRV_RVA_BT_DBVT_CLEAN_END     0x391d17UL
 #define SRV_TAG_HASH_PLATFORM_WALK    0x383225a1u
 
-/* Opt 21: Physics In-Place Collision Mask/Group Update (phys-mask-inplace, R30B Opt 73A) */
-#define SRV_RVA_PHYS_SET_CMASK_CPP    0x099ed0UL
-#define SRV_RVA_PHYS_SET_COLLIDES_CPP 0x099f50UL
-#define SRV_RVA_PHYS_SET_CGROUP_CPP   0x099fc0UL
-#define SRV_RVA_PHYS_ADD_TO_WORLD     0x099720UL
-#define SRV_RVA_PHYS_REM_FROM_WORLD   0x099790UL
-#define SRV_RVA_BT_DBVT_BP_VTBL       0x4ba310UL
+static const SjWin64EngineRvas *g_srv_rvas = &g_sj_win64_rvas_srv_765779;
+static uintptr_t                g_srv_base = 0;
+static int                      g_srv_verified = 0;
+static sj_dst_opt_srv_log_fn    g_srv_log = NULL;
+static sj_dst_opt_sim_gc_cb_fn  g_srv_sim_gc_client_cb = NULL;
+static int                      g_srv_jit_reset_enabled = 0;
+static int                      g_srv_bt_max_substeps_explicit = 0;
+static int                      g_srv_client_vis_opt_enabled = 0;
+static int                      g_srv_rm3_vismask_opt_enabled = 0;
+static int                      g_srv_opt2_host_dirty = 0;
+static int                      g_srv_opt6_getent_hooked = 0;
+static int                      g_srv_opt31_deref_hooked = 0;
 
-/* Opt 22: Bullet SynchronizeMotionStates Fast (bt-sync-motion-fast, R29B Opt 72A-4) */
-#define SRV_RVA_BT_SYNC_MOTION_STATES 0x3761c0UL
-#define SRV_RVA_BT_SYNC_SINGLE_MOTION 0x376130UL
-#define SRV_RVA_PHYS_MOTION_VTBL      0x454d98UL
-#define SRV_RVA_PHYS_THREADED_FLAG    0x564142UL
-#define SRV_RVA_TR_SETPOS_INNER       0x0896b0UL
-#define SRV_RVA_TR_SET_LISTENER       0x0324b0UL
+static inline int sj_srv_is_pure_client(void)
+{
+  const uint8_t *nm;
+  if (!g_srv_rvas || !g_srv_rvas->is_client || !g_srv_base)
+    return 0;
+  nm = *(const uint8_t *const *)(g_srv_base + g_srv_rvas->g_netmgr);
+  return (nm != NULL && nm[0x309] == 0u);
+}
 
-/* Opt 23: ReplicaManager3::SetVisibilityMask Fast (rm3-vismask-fast, R29B Opt 72B-2) */
-#define SRV_RVA_RM3_SET_VISMASK       0x1f0bc0UL
-#define SRV_RVA_RM3_VIS_REMOVE        0x1f04e0UL
-#define SRV_RVA_RM3_VIS_INSERT        0x1f0640UL
-
-/* Opt 9 v4 & Opt 10 v6: Wave 6 Direct-Bridge (+7 -> 243 leaves), TValue hooks & SpawnPrefab */
-#define SRV_RVA_REG_MAP_GET_TCENTER   0x5175a8UL
-#define SRV_RVA_FN_MAP_GET_TCENTER3   0x0bfb40UL
-#define SRV_RVA_REG_MAP_TILE_VISITED  0x5173b0UL
-#define SRV_RVA_FN_MAP_TILE_VISITED   0x0c05c0UL
-#define SRV_RVA_REG_PF_HAS_HOPPABLE   0x5171b0UL
-#define SRV_RVA_FN_PF_POS_TO_CELL     0x0ad190UL
-#define SRV_RVA_FN_PF_HAS_HOPPABLE    0x0ae4c0UL
-#define SRV_RVA_REG_PF_ADD_WALL       0x517138UL
-#define SRV_RVA_FN_PF_ADD_WALL        0x0aff40UL
-#define SRV_RVA_REG_PF_REM_WALL       0x517150UL
-#define SRV_RVA_FN_PF_REM_WALL        0x0b0020UL
-#define SRV_RVA_REG_ENT_SET_SELECTED  0x51a8f0UL
-#define SRV_RVA_REG_ENT_CAN_PRED_MVMT 0x51a998UL
-#define SRV_RVA_FN_ENT_CAN_PRED_MVMT  0x0ffea0UL
-#define SRV_RVA_MAP_GET_TCOORDS_PROXY 0x06de50UL
-#define SRV_RVA_FN_MAP_GET_TCOORDS    0x0c03d0UL
-#define SRV_RVA_MAP_GET_TXY_PROXY     0x06dfa0UL
-#define SRV_RVA_FN_MAP_GET_TXY        0x0bf990UL
-#define SRV_RVA_LUA_TOARRAYORNIL      0x11cda0UL
-#define SRV_RVA_REG_SIM_SPAWN_PREFAB  0x51b090UL
-#define SRV_RVA_FN_ENT_ON_SPAWNED     0x100990UL
-#define SRV_RVA_FN_NM_REFERENCE       0x16ddc0UL
-#define SRV_RVA_LUAL_CHECKINTEGER     0x41e580UL
-
-/* Wave 7 (R31B + R33B): Opt 24..28 RVAs */
-#define SRV_RVA_REG_MAP_GET_TCOORDS   0x517320UL
-#define SRV_RVA_REG_MAP_GET_TXY       0x517590UL
-#define SRV_RVA_REG_SIM_FIND_ENTS     0x51ad48UL
-#define SRV_RVA_REG_PHYS_SET_CMASK    0x5181b0UL
-#define SRV_RVA_TAGSET_REM_TAG        0x36c0d0UL
-#define SRV_RVA_ENT_UPD_CACHED_POS    0x0ffcd0UL
-
-/* Wave 8 (R34B): Opt 29..32 RVAs (Build 765779 PE64 / MSVC x64) */
-/* Opt 30: PostUpdateComponents O(K) entity-driven filtered path */
-#define SRV_RVA_VTBL_SOUNDEMITTER     0x454390UL
-#define SRV_RVA_FN_SOUNDEMITTER_PU    0x08f350UL
-#define SRV_RVA_VTBL_FOLLOWER         0x456aa0UL
-#define SRV_RVA_FN_FOLLOWER_PU        0x0aaaa0UL
-
-/* Opt 31: ReplicaManager3::Update dirty-only alreadyPreSerialized reset */
-#define SRV_RVA_RM3_UPDATE_PRESER     0x1f0e10UL
-#define SRV_RVA_RM3_DEREFERENCE       0x32bb90UL
-#define SRV_RVA_RM3_DEREFERENCE_LIST  0x3285a0UL
-
-/* Opt 32: Wave 12 Direct-Bridge (+6 -> 251 leaves) + Zero-Stack-Shift Luna */
-#define SRV_RVA_REG_PF_GET_TILE_IDX   0x517228UL
-#define SRV_RVA_REG_SIM_GET_REALTIME  0x51abe0UL
-#define SRV_RVA_IAT_CLOCK             0x447e18UL
-#define SRV_RVA_REG_PHYS_CLR_LCMASK   0x5181e0UL
-#define SRV_RVA_REG_PHYS_SET_LCMASK   0x5181c8UL
-#define SRV_RVA_REG_MAP_GET_SIZE      0x517458UL
-#define SRV_RVA_REG_MAP_GET_WORLDSZ   0x517470UL
-#define SRV_RVA_REG_ANIM_SET_ADDCOL   0x5185a8UL
-#define SRV_RVA_REG_ANIM_SET_MULTCOL  0x5185c0UL
-#define SRV_RVA_REG_ANIM_OVR_MULTCOL  0x5188f0UL
-#define SRV_RVA_FN_ANIM_SET_ADDCOL    0x092bb0UL
-#define SRV_RVA_FN_ANIM_SET_MULTCOL   0x092c00UL
-#define SRV_RVA_FN_ANIM_OVR_MULTCOL   0x092d30UL
-#define SRV_RVA_REG_ENT_GET_PARENT    0x51a7d0UL
-#define SRV_RVA_REG_ENT_GET_PLATFORM  0x51a800UL
-
-/* Opt 11: Built-in DST zlib 1.2.3 & kleiloadlua entrypoints (LLP64 z_stream = 0x58B) */
-#define SRV_RVA_KLEILOADLUA           0x11d060UL
-#define SRV_RVA_ZLIB_INFLATE_RESET    0x26f470UL
-#define SRV_RVA_ZLIB_INFLATE_INIT2    0x26f4e0UL
-#define SRV_RVA_ZLIB_INFLATE          0x26f720UL
-#define SRV_RVA_ZLIB_INFLATE_END      0x271140UL
-
-/* =========================================================================
-** Shared State & Safe Win64 Patching Infrastructure
-** ========================================================================= */
-
-static uintptr_t             g_srv_base = 0;
-static int                   g_srv_verified = 0;
-static sj_dst_opt_srv_log_fn g_srv_log = NULL;
+/* Matches cNetworkReplicaManager::RemoveReplicaFromAllMaps: three 64-slot
+   OrderedList arrays at self+0x8a8, +0x12a8, +0x1ca8, stride 0x28, size +0x08. */
+static inline int sj_srv_opt2_rm_has_any_entries(const void *self)
+{
+  const uint8_t *base;
+  uint32_t i;
+  if (!self)
+    return 0;
+  base = (const uint8_t *)self + 0x8a8;
+  for (i = 0; i < 64u; i++, base += 0x28) {
+    if (*(const uint32_t *)(base + 0x08) != 0u ||
+        *(const uint32_t *)(base + 0xa00 + 0x08) != 0u ||
+        *(const uint32_t *)(base + 0x1400 + 0x08) != 0u) {
+      return 1;
+    }
+  }
+  return 0;
+}
 
 static int sj_srv_env_is_disabled(const char *name)
 {
@@ -1017,20 +344,30 @@ static uint8_t *sj_srv_alloc_near_island(uintptr_t near_addr, size_t sz)
   return NULL;
 }
 
+static int sj_srv_verify_bytes_masked(uintptr_t rva, const uint8_t *expected,
+                                      const uint8_t *mask, size_t len,
+                                      const char *name)
+{
+  const uint8_t *p = (const uint8_t *)(g_srv_base + rva);
+  size_t i;
+  for (i = 0; i < len; i++) {
+    if ((!mask || mask[i]) && p[i] != expected[i]) {
+      if (g_srv_log) {
+        g_srv_log("SrvOpt skip %s: signature mismatch at rva=0x%llx+0x%zx "
+                  "(got %02x %02x %02x %02x %02x %02x %02x %02x)",
+                  name, (unsigned long long)rva, i,
+                  p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+      }
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static int sj_srv_verify_bytes(uintptr_t rva, const uint8_t *expected,
                                size_t len, const char *name)
 {
-  const uint8_t *p = (const uint8_t *)(g_srv_base + rva);
-  if (memcmp(p, expected, len) != 0) {
-    if (g_srv_log) {
-      g_srv_log("SrvOpt skip %s: signature mismatch at rva=0x%llx "
-                "(got %02x %02x %02x %02x %02x %02x %02x %02x)",
-                name, (unsigned long long)rva,
-                p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
-    }
-    return 0;
-  }
-  return 1;
+  return sj_srv_verify_bytes_masked(rva, expected, NULL, len, name);
 }
 
 static int sj_srv_verify_vtable_slot(uintptr_t vtable_rva, size_t slot_idx,
@@ -1073,15 +410,16 @@ static int sj_srv_patch_vtable_slot(uintptr_t vtable_rva, size_t slot_idx,
   return 1;
 }
 
-static int sj_srv_patch_bytes(uintptr_t rva, const uint8_t *expected,
-                              size_t verify_len, size_t patch_off,
-                              const uint8_t *patch_data, size_t patch_len,
-                              const char *name)
+static int sj_srv_patch_bytes_masked(uintptr_t rva, const uint8_t *expected,
+                                     const uint8_t *mask, size_t verify_len,
+                                     size_t patch_off,
+                                     const uint8_t *patch_data, size_t patch_len,
+                                     const char *name)
 {
   uint8_t *site = (uint8_t *)(g_srv_base + rva);
   DWORD old_prot = 0;
 
-  if (!sj_srv_verify_bytes(rva, expected, verify_len, name))
+  if (!sj_srv_verify_bytes_masked(rva, expected, mask, verify_len, name))
     return 0;
   if (!VirtualProtect(site + patch_off, patch_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
     if (g_srv_log)
@@ -1095,10 +433,20 @@ static int sj_srv_patch_bytes(uintptr_t rva, const uint8_t *expected,
   return 1;
 }
 
-static int sj_srv_install_detour(uintptr_t rva, const uint8_t *expected,
-                                 size_t verify_len, size_t stolen_len,
-                                 uintptr_t hook_fn, uintptr_t *out_orig,
-                                 const char *name)
+static int sj_srv_patch_bytes(uintptr_t rva, const uint8_t *expected,
+                              size_t verify_len, size_t patch_off,
+                              const uint8_t *patch_data, size_t patch_len,
+                              const char *name)
+{
+  return sj_srv_patch_bytes_masked(rva, expected, NULL, verify_len, patch_off,
+                                   patch_data, patch_len, name);
+}
+
+static int sj_srv_install_detour_masked(uintptr_t rva, const uint8_t *expected,
+                                        const uint8_t *mask, size_t verify_len,
+                                        size_t stolen_len,
+                                        uintptr_t hook_fn, uintptr_t *out_orig,
+                                        const char *name)
 {
   uint8_t *site = (uint8_t *)(g_srv_base + rva);
   uint8_t *entry_stub;
@@ -1110,11 +458,11 @@ static int sj_srv_install_detour(uintptr_t rva, const uint8_t *expected,
 
   if (stolen_len < 5 || stolen_len > 16 || verify_len < stolen_len)
     return 0;
-  if (!sj_srv_verify_bytes(rva, expected, verify_len, name))
+  if (!sj_srv_verify_bytes_masked(rva, expected, mask, verify_len, name))
     return 0;
 
   if (!g_srv_island) {
-    g_srv_island = sj_srv_alloc_near_island(g_srv_base + 0x220000UL,
+    g_srv_island = sj_srv_alloc_near_island(g_srv_base + g_srv_rvas->island_anchor,
                                             SJ_SRV_ISLAND_SIZE);
     if (!g_srv_island) {
       if (g_srv_log)
@@ -1183,12 +531,21 @@ static int sj_srv_install_detour(uintptr_t rva, const uint8_t *expected,
   return 1;
 }
 
+static int sj_srv_install_detour(uintptr_t rva, const uint8_t *expected,
+                                 size_t verify_len, size_t stolen_len,
+                                 uintptr_t hook_fn, uintptr_t *out_orig,
+                                 const char *name)
+{
+  return sj_srv_install_detour_masked(rva, expected, NULL, verify_len,
+                                      stolen_len, hook_fn, out_orig, name);
+}
+
 static uint8_t *sj_srv_alloc_island_bytes(size_t nbytes)
 {
   size_t aligned = (nbytes + 15u) & ~(size_t)15u;
   uint8_t *out;
   if (!g_srv_island) {
-    g_srv_island = sj_srv_alloc_near_island(g_srv_base + 0x220000UL,
+    g_srv_island = sj_srv_alloc_near_island(g_srv_base + g_srv_rvas->island_anchor,
                                             SJ_SRV_ISLAND_SIZE);
     if (!g_srv_island)
       return NULL;
@@ -1761,8 +1118,24 @@ static int sj_srv_bt_step_sim_hook(void *world, float timeStep,
 {
   if (world && g_srv_bt_max_substeps > 0) {
     float *local_time = (float *)((uint8_t *)world + 0x170);
-    maxSubSteps = sj_srv_bt_clamp_step_params(maxSubSteps, fixedTimeStep,
-                                              g_srv_bt_max_substeps, local_time);
+    if (g_srv_rvas->is_client) {
+      /* On client: only clamp 60 Hz stepSimulation calls; when hosting a local
+         master simulation (client-host / DSA), floor default cap to >= 2 so
+         authoritative 30 Hz physics stays in sync unless explicitly overridden. */
+      if (maxSubSteps >= 4 && fixedTimeStep > 0.0f && fixedTimeStep < 0.02f) {
+        int eff_cap = g_srv_bt_max_substeps;
+        if (!sj_srv_is_pure_client() && !g_srv_bt_max_substeps_explicit && eff_cap < 2)
+          eff_cap = 2;
+        if (maxSubSteps > eff_cap) {
+          maxSubSteps = eff_cap;
+          if (*local_time > fixedTimeStep)
+            *local_time = fixedTimeStep;
+        }
+      }
+    } else {
+      maxSubSteps = sj_srv_bt_clamp_step_params(maxSubSteps, fixedTimeStep,
+                                                g_srv_bt_max_substeps, local_time);
+    }
   }
   return g_srv_orig_bt_step_sim(world, timeStep, maxSubSteps, fixedTimeStep);
 }
@@ -1890,8 +1263,9 @@ SJ_SRV_API void sj_srv_bt_slab_free(void *ptr)
 static int sj_srv_install_opt1_bullet(int want_slab, int *out_adj, int *out_defer,
                                       int *out_phys, int *out_sub, int *out_slab)
 {
-  static const uint8_t sig_find_pair[8] = {
-    0x48, 0x89, 0x5c, 0x24, 0x08, 0xff, 0x05, 0xc1
+  /* Byte 7 is the first byte of a RIP-rel disp32 (differs between server & client). */
+  static const uint8_t sig_find_pair[7] = {
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0xff, 0x05
   };
   static const uint8_t sig_clean_pair[8] = {
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83
@@ -1913,34 +1287,34 @@ static int sj_srv_install_opt1_bullet(int want_slab, int *out_adj, int *out_defe
   int adj_ok = 0, defer_ok = 0, phys_ok = 0, sub_ok = 0, slab_ok = 0;
 
   /* Layer A: btHashedOverlappingPairCache O(degree) adjacency index */
-  if (sj_srv_verify_vtable_slot(SRV_RVA_BT_CACHE_VTABLE, 0, SRV_RVA_BT_CACHE_DTOR, "btCache::dtor") &&
-      sj_srv_verify_vtable_slot(SRV_RVA_BT_CACHE_VTABLE, 1, SRV_RVA_BT_CACHE_ADD, "btCache::addPair") &&
-      sj_srv_verify_vtable_slot(SRV_RVA_BT_CACHE_VTABLE, 2, SRV_RVA_BT_CACHE_REMOVE, "btCache::removePair") &&
-      sj_srv_verify_vtable_slot(SRV_RVA_BT_CACHE_VTABLE, 3, SRV_RVA_BT_CACHE_RM_CONTAIN, "btCache::rmContaining") &&
-      sj_srv_verify_vtable_slot(SRV_RVA_BT_CACHE_VTABLE, 7, SRV_RVA_BT_CACHE_CLEAN_PAIR, "btCache::cleanPairVt") &&
-      sj_srv_verify_vtable_slot(SRV_RVA_BT_CACHE_VTABLE, 9, SRV_RVA_BT_CACHE_CLEAN_PROXY, "btCache::cleanProxy") &&
-      sj_srv_verify_vtable_slot(SRV_RVA_BT_CACHE_VTABLE, 12, SRV_RVA_BT_CACHE_FIND_PAIR, "btCache::findPairVt") &&
-      sj_srv_verify_bytes(SRV_RVA_BT_CACHE_FIND_PAIR, sig_find_pair, sizeof(sig_find_pair), "btCache::findPair") &&
-      sj_srv_verify_bytes(SRV_RVA_BT_CACHE_CLEAN_PAIR, sig_clean_pair, sizeof(sig_clean_pair), "btCache::cleanPair")) {
+  if (sj_srv_verify_vtable_slot(g_srv_rvas->bullet.cache_vtable, 0, g_srv_rvas->bullet.cache_dtor, "btCache::dtor") &&
+      sj_srv_verify_vtable_slot(g_srv_rvas->bullet.cache_vtable, 1, g_srv_rvas->bullet.cache_add, "btCache::addPair") &&
+      sj_srv_verify_vtable_slot(g_srv_rvas->bullet.cache_vtable, 2, g_srv_rvas->bullet.cache_remove, "btCache::removePair") &&
+      sj_srv_verify_vtable_slot(g_srv_rvas->bullet.cache_vtable, 3, g_srv_rvas->bullet.cache_rm_contain, "btCache::rmContaining") &&
+      sj_srv_verify_vtable_slot(g_srv_rvas->bullet.cache_vtable, 7, g_srv_rvas->bullet.cache_clean_pair, "btCache::cleanPairVt") &&
+      sj_srv_verify_vtable_slot(g_srv_rvas->bullet.cache_vtable, 9, g_srv_rvas->bullet.cache_clean_proxy, "btCache::cleanProxy") &&
+      sj_srv_verify_vtable_slot(g_srv_rvas->bullet.cache_vtable, 12, g_srv_rvas->bullet.cache_find_pair, "btCache::findPairVt") &&
+      sj_srv_verify_bytes(g_srv_rvas->bullet.cache_find_pair, sig_find_pair, sizeof(sig_find_pair), "btCache::findPair") &&
+      sj_srv_verify_bytes(g_srv_rvas->bullet.cache_clean_pair, sig_clean_pair, sizeof(sig_clean_pair), "btCache::cleanPair")) {
     uintptr_t o0 = 0, o1 = 0, o2 = 0, o3 = 0, o9 = 0;
-    g_srv_bt_find_pair         = (srv_bt_find_pair_fn)(g_srv_base + SRV_RVA_BT_CACHE_FIND_PAIR);
-    g_srv_bt_clean_pair        = (srv_bt_clean_pair_fn)(g_srv_base + SRV_RVA_BT_CACHE_CLEAN_PAIR);
-    g_srv_bt_overlapping_pairs = (int32_t *)(g_srv_base + SRV_RVA_BT_G_OVERLAPPING);
+    g_srv_bt_find_pair         = (srv_bt_find_pair_fn)(g_srv_base + g_srv_rvas->bullet.cache_find_pair);
+    g_srv_bt_clean_pair        = (srv_bt_clean_pair_fn)(g_srv_base + g_srv_rvas->bullet.cache_clean_pair);
+    g_srv_bt_overlapping_pairs = (int32_t *)(g_srv_base + g_srv_rvas->bullet.g_overlapping);
 
-    g_srv_orig_bt_dtor        = (srv_bt_dtor_fn)(g_srv_base + SRV_RVA_BT_CACHE_DTOR);
-    g_srv_orig_bt_add         = (srv_bt_add_fn)(g_srv_base + SRV_RVA_BT_CACHE_ADD);
-    g_srv_orig_bt_rm          = (srv_bt_rm_fn)(g_srv_base + SRV_RVA_BT_CACHE_REMOVE);
-    g_srv_orig_bt_rm_contain  = (srv_bt_rm_contain_fn)(g_srv_base + SRV_RVA_BT_CACHE_RM_CONTAIN);
-    g_srv_orig_bt_clean_proxy = (srv_bt_clean_proxy_fn)(g_srv_base + SRV_RVA_BT_CACHE_CLEAN_PROXY);
+    g_srv_orig_bt_dtor        = (srv_bt_dtor_fn)(g_srv_base + g_srv_rvas->bullet.cache_dtor);
+    g_srv_orig_bt_add         = (srv_bt_add_fn)(g_srv_base + g_srv_rvas->bullet.cache_add);
+    g_srv_orig_bt_rm          = (srv_bt_rm_fn)(g_srv_base + g_srv_rvas->bullet.cache_remove);
+    g_srv_orig_bt_rm_contain  = (srv_bt_rm_contain_fn)(g_srv_base + g_srv_rvas->bullet.cache_rm_contain);
+    g_srv_orig_bt_clean_proxy = (srv_bt_clean_proxy_fn)(g_srv_base + g_srv_rvas->bullet.cache_clean_proxy);
 
-    if (sj_srv_patch_vtable_slot(SRV_RVA_BT_CACHE_VTABLE, 0, SRV_RVA_BT_CACHE_DTOR, (uintptr_t)sj_srv_bt_dtor_hook, &o0, "btCache[0]") &&
-        sj_srv_patch_vtable_slot(SRV_RVA_BT_CACHE_VTABLE, 1, SRV_RVA_BT_CACHE_ADD, (uintptr_t)sj_srv_bt_add_hook, &o1, "btCache[1]") &&
-        sj_srv_patch_vtable_slot(SRV_RVA_BT_CACHE_VTABLE, 2, SRV_RVA_BT_CACHE_REMOVE, (uintptr_t)sj_srv_bt_rm_hook, &o2, "btCache[2]") &&
-        sj_srv_patch_vtable_slot(SRV_RVA_BT_CACHE_VTABLE, 3, SRV_RVA_BT_CACHE_RM_CONTAIN, (uintptr_t)sj_srv_bt_rm_contain_hook, &o3, "btCache[3]") &&
-        sj_srv_patch_vtable_slot(SRV_RVA_BT_CACHE_VTABLE, 9, SRV_RVA_BT_CACHE_CLEAN_PROXY, (uintptr_t)sj_srv_bt_clean_proxy_hook, &o9, "btCache[9]")) {
+    if (sj_srv_patch_vtable_slot(g_srv_rvas->bullet.cache_vtable, 0, g_srv_rvas->bullet.cache_dtor, (uintptr_t)sj_srv_bt_dtor_hook, &o0, "btCache[0]") &&
+        sj_srv_patch_vtable_slot(g_srv_rvas->bullet.cache_vtable, 1, g_srv_rvas->bullet.cache_add, (uintptr_t)sj_srv_bt_add_hook, &o1, "btCache[1]") &&
+        sj_srv_patch_vtable_slot(g_srv_rvas->bullet.cache_vtable, 2, g_srv_rvas->bullet.cache_remove, (uintptr_t)sj_srv_bt_rm_hook, &o2, "btCache[2]") &&
+        sj_srv_patch_vtable_slot(g_srv_rvas->bullet.cache_vtable, 3, g_srv_rvas->bullet.cache_rm_contain, (uintptr_t)sj_srv_bt_rm_contain_hook, &o3, "btCache[3]") &&
+        sj_srv_patch_vtable_slot(g_srv_rvas->bullet.cache_vtable, 9, g_srv_rvas->bullet.cache_clean_proxy, (uintptr_t)sj_srv_bt_clean_proxy_hook, &o9, "btCache[9]")) {
       adj_ok = 1;
     } else {
-      uintptr_t *vt = (uintptr_t *)(g_srv_base + SRV_RVA_BT_CACHE_VTABLE);
+      uintptr_t *vt = (uintptr_t *)(g_srv_base + g_srv_rvas->bullet.cache_vtable);
       DWORD old_prot = 0;
       if (VirtualProtect(vt, 10 * sizeof(uintptr_t), PAGE_READWRITE, &old_prot)) {
         if (o0) vt[0] = o0;
@@ -1954,22 +1328,22 @@ static int sj_srv_install_opt1_bullet(int want_slab, int *out_adj, int *out_defe
   }
 
   /* Layer B: Enable btDbvtBroadphase::m_deferedcollide = 1 */
-  if (sj_srv_verify_bytes(SRV_RVA_BT_DBVT_CTOR_DEFER, sig_defer, sizeof(sig_defer), "btDbvt::ctor_defer") &&
-      sj_srv_verify_bytes(SRV_RVA_BT_DBVT_RESET_DEFER, sig_defer, sizeof(sig_defer), "btDbvt::reset_defer")) {
-    int b1 = sj_srv_patch_bytes(SRV_RVA_BT_DBVT_CTOR_DEFER, sig_defer, sizeof(sig_defer), 6, byte_01, 1, "btDbvt::ctor_defer");
-    int b2 = sj_srv_patch_bytes(SRV_RVA_BT_DBVT_RESET_DEFER, sig_defer, sizeof(sig_defer), 6, byte_01, 1, "btDbvt::reset_defer");
+  if (sj_srv_verify_bytes(g_srv_rvas->bullet.dbvt_ctor_defer, sig_defer, sizeof(sig_defer), "btDbvt::ctor_defer") &&
+      sj_srv_verify_bytes(g_srv_rvas->bullet.dbvt_reset_defer, sig_defer, sizeof(sig_defer), "btDbvt::reset_defer")) {
+    int b1 = sj_srv_patch_bytes(g_srv_rvas->bullet.dbvt_ctor_defer, sig_defer, sizeof(sig_defer), 6, byte_01, 1, "btDbvt::ctor_defer");
+    int b2 = sj_srv_patch_bytes(g_srv_rvas->bullet.dbvt_reset_defer, sig_defer, sizeof(sig_defer), 6, byte_01, 1, "btDbvt::reset_defer");
     defer_ok = (b1 && b2);
   }
 
   /* Layer C: Fix Klei PhysicsComponent::Deserialize 0xac -> 0xb0 typo */
-  phys_ok = sj_srv_patch_bytes(SRV_RVA_PHYS_DESER_TYPO, sig_phys_deser, sizeof(sig_phys_deser),
+  phys_ok = sj_srv_patch_bytes(g_srv_rvas->bullet.phys_deser_typo, sig_phys_deser, sizeof(sig_phys_deser),
                                3, byte_b0, 1, "PhysicsComponent::Deserialize");
 
   /* Layer D: btDiscreteDynamicsWorld::stepSimulation substep cap */
   if (g_srv_bt_max_substeps > 0 &&
-      sj_srv_verify_bytes(SRV_RVA_BT_STEP_SIM, sig_step_sim, sizeof(sig_step_sim), "btDDW::stepSimulation")) {
+      sj_srv_verify_bytes(g_srv_rvas->bullet.step_sim, sig_step_sim, sizeof(sig_step_sim), "btDDW::stepSimulation")) {
     uintptr_t o_step = 0;
-    if (sj_srv_patch_vtable_slot(SRV_RVA_BT_DDW_VTABLE, 0, SRV_RVA_BT_STEP_SIM,
+    if (sj_srv_patch_vtable_slot(g_srv_rvas->bullet.ddw_vtable, 0, g_srv_rvas->bullet.step_sim,
                                  (uintptr_t)sj_srv_bt_step_sim_hook, &o_step,
                                  "btDDW::stepSimulation")) {
       g_srv_orig_bt_step_sim = (srv_bt_step_sim_fn)o_step;
@@ -1979,10 +1353,10 @@ static int sj_srv_install_opt1_bullet(int want_slab, int *out_adj, int *out_defe
 
   /* Layer E: Bullet 16B-aligned multi-class slab via .data pointer swap */
   if (want_slab) {
-    uintptr_t *p_alloc = (uintptr_t *)(g_srv_base + SRV_RVA_BT_ALIGNED_ALLOC_PTR);
-    uintptr_t *p_free  = (uintptr_t *)(g_srv_base + SRV_RVA_BT_ALIGNED_FREE_PTR);
-    uintptr_t exp_alloc = g_srv_base + SRV_RVA_BT_ALIGNED_ALLOC_DEF;
-    uintptr_t exp_free  = g_srv_base + SRV_RVA_BT_ALIGNED_FREE_DEF;
+    uintptr_t *p_alloc = (uintptr_t *)(g_srv_base + g_srv_rvas->bullet.aligned_alloc_ptr);
+    uintptr_t *p_free  = (uintptr_t *)(g_srv_base + g_srv_rvas->bullet.aligned_free_ptr);
+    uintptr_t exp_alloc = g_srv_base + g_srv_rvas->bullet.aligned_alloc_def;
+    uintptr_t exp_free  = g_srv_base + g_srv_rvas->bullet.aligned_free_def;
     if (*p_alloc == exp_alloc && *p_free == exp_free && sj_srv_bt_slab_ensure_arena()) {
       g_srv_orig_bt_aligned_alloc = (srv_bt_aligned_alloc_fn)exp_alloc;
       g_srv_orig_bt_aligned_free  = (srv_bt_aligned_free_fn)exp_free;
@@ -2044,10 +1418,9 @@ SJ_SRV_API int sj_srv_idle_prefault_should_run(int enabled,
   return (frames_since_refill >= cadence_frames) ? 1 : 0;
 }
 
-#ifdef STARVEJIT_HAS_JIT_FRAME_BUDGET
 typedef void (*srv_sim_update_gc_fn)(void *sim);
 static srv_sim_update_gc_fn g_srv_orig_update_gc = NULL;
-#ifdef STARVEJIT_HAS_R32_BRIDGE_HELPERS
+#if defined(STARVEJIT_HAS_JIT_FRAME_BUDGET) && defined(STARVEJIT_HAS_R32_BRIDGE_HELPERS)
 static int      g_srv_idle_prefault_on = 1;
 static int      g_srv_idle_prefault_init = 0;
 static uint32_t g_srv_idle_prefault_frames = 0u;
@@ -2059,7 +1432,12 @@ static void sj_srv_sim_update_gc_hook(void *sim)
 {
   if (sim) {
     lua_State *L = *(lua_State *const *)((const uint8_t *)sim + 0xb0);
-    if (L) {
+    if (g_srv_rvas->is_client && !sj_srv_is_pure_client())
+      g_srv_opt2_host_dirty = 1;
+    if (g_srv_sim_gc_client_cb)
+      g_srv_sim_gc_client_cb(sim, L);
+    if (L && g_srv_jit_reset_enabled) {
+#ifdef STARVEJIT_HAS_JIT_FRAME_BUDGET
       starvejit_jit_frame_reset(L);
 #ifdef STARVEJIT_HAS_R32_BRIDGE_HELPERS
       if (g_srv_idle_prefault_on) {
@@ -2085,6 +1463,7 @@ static void sj_srv_sim_update_gc_hook(void *sim)
         }
       }
 #endif
+#endif
     }
   }
   g_srv_orig_update_gc(sim);
@@ -2098,14 +1477,13 @@ static int sj_srv_install_opt2_jit_reset(void)
   };
   uintptr_t orig = 0;
 
-  if (!sj_srv_install_detour(SRV_RVA_SIM_UPDATE_GC, sig_upd_gc, sizeof(sig_upd_gc), 10,
+  if (!sj_srv_install_detour(g_srv_rvas->core.sim_update_gc, sig_upd_gc, sizeof(sig_upd_gc), 10,
                              (uintptr_t)sj_srv_sim_update_gc_hook, &orig,
                              "cSimulation::UpdateGC"))
     return 0;
   g_srv_orig_update_gc = (srv_sim_update_gc_fn)orig;
   return 1;
 }
-#endif /* STARVEJIT_HAS_JIT_FRAME_BUDGET */
 
 /* =========================================================================
 ** Opt 3: SSE2 Matrix4x4::Multiply & Matrix4x4::Transpose
@@ -2186,10 +1564,10 @@ static int sj_srv_install_opt3_mat4(int *out_mul, int *out_tr)
   };
   uintptr_t orig_mul = 0, orig_tr = 0;
 
-  *out_mul = sj_srv_install_detour(SRV_RVA_MAT4_MUL, sig_mul, sizeof(sig_mul), 10,
+  *out_mul = sj_srv_install_detour(g_srv_rvas->core.mat4_mul, sig_mul, sizeof(sig_mul), 10,
                                    (uintptr_t)sj_srv_mat4_mul, &orig_mul,
                                    "Matrix4x4::Multiply");
-  *out_tr  = sj_srv_install_detour(SRV_RVA_MAT4_TRANSPOSE, sig_tr, sizeof(sig_tr), 10,
+  *out_tr  = sj_srv_install_detour(g_srv_rvas->core.mat4_transpose, sig_tr, sizeof(sig_tr), 10,
                                    (uintptr_t)sj_srv_mat4_transpose, &orig_tr,
                                    "Matrix4x4::Transpose");
   return (*out_mul || *out_tr);
@@ -2306,7 +1684,7 @@ static int sj_srv_install_opt4_strhash(void)
     0xec, 0x20, 0x0f, 0xbe, 0x01, 0x33, 0xdb, 0x48
   };
   uintptr_t orig = 0;
-  return sj_srv_install_detour(SRV_RVA_STRING_HASH, sig_hash, sizeof(sig_hash), 10,
+  return sj_srv_install_detour(g_srv_rvas->core.string_hash, sig_hash, sizeof(sig_hash), 10,
                                (uintptr_t)sj_srv_string_hash, &orig,
                                "Klei::StringHash");
 }
@@ -2465,7 +1843,7 @@ static void sj_srv_post_update_components(void *mgr, const SjMsvcPtrVec *filter)
 {
   typedef void (*post_update_fn)(void *comp);
   uint8_t *m = (uint8_t *)mgr;
-  void *noop_fn = (void *)(g_srv_base + SRV_RVA_COMP_POSTUPDATE_NOOP);
+  void *noop_fn = (void *)(g_srv_base + g_srv_rvas->core.comp_postupdate_noop);
   void **pool_it;
   uintptr_t stack_ht[256];
   uintptr_t *ht = NULL;
@@ -2493,8 +1871,8 @@ static void sj_srv_post_update_components(void *mgr, const SjMsvcPtrVec *filter)
       return;
     }
     if (g_srv_pu_ent_driven_ok && fn0 <= 64u) {
-      const void *se_vtbl  = (const void *)(g_srv_base + SRV_RVA_VTBL_SOUNDEMITTER);
-      const void *fol_vtbl = (const void *)(g_srv_base + SRV_RVA_VTBL_FOLLOWER);
+      const void *se_vtbl  = (const void *)(g_srv_base + g_srv_rvas->core.vtbl_soundemitter);
+      const void *fol_vtbl = (const void *)(g_srv_base + g_srv_rvas->core.vtbl_follower);
       const void *targets[2] = { NULL, NULL };
       int n_targets = 0;
       if (sj_srv_pu_can_use_entity_driven(
@@ -2650,17 +2028,17 @@ static int sj_srv_install_opt5_postupdate(void)
   };
   uintptr_t orig = 0;
 
-  if (!sj_srv_verify_bytes(SRV_RVA_COMP_POSTUPDATE_NOOP, sig_noop, sizeof(sig_noop),
+  if (!sj_srv_verify_bytes(g_srv_rvas->core.comp_postupdate_noop, sig_noop, sizeof(sig_noop),
                            "Component::PostUpdate_noop"))
     return 0;
   if (!sj_srv_env_is_disabled("STARVEJIT_DST_POSTUPD_ENT_OPT") &&
-      sj_srv_verify_vtable_slot(SRV_RVA_VTBL_SOUNDEMITTER, 4, SRV_RVA_FN_SOUNDEMITTER_PU, "SoundEmitter::PostUpdate") &&
-      sj_srv_verify_vtable_slot(SRV_RVA_VTBL_FOLLOWER, 4, SRV_RVA_FN_FOLLOWER_PU, "Follower::PostUpdate") &&
-      sj_srv_verify_bytes(SRV_RVA_FN_SOUNDEMITTER_PU, sig_se_pu, sizeof(sig_se_pu), "SoundEmitter::PostUpdate_sig") &&
-      sj_srv_verify_bytes(SRV_RVA_FN_FOLLOWER_PU, sig_fol_pu, sizeof(sig_fol_pu), "Follower::PostUpdate_sig")) {
+      sj_srv_verify_vtable_slot(g_srv_rvas->core.vtbl_soundemitter, 4, g_srv_rvas->core.fn_soundemitter_pu, "SoundEmitter::PostUpdate") &&
+      sj_srv_verify_vtable_slot(g_srv_rvas->core.vtbl_follower, 4, g_srv_rvas->core.fn_follower_pu, "Follower::PostUpdate") &&
+      sj_srv_verify_bytes(g_srv_rvas->core.fn_soundemitter_pu, sig_se_pu, sizeof(sig_se_pu), "SoundEmitter::PostUpdate_sig") &&
+      sj_srv_verify_bytes(g_srv_rvas->core.fn_follower_pu, sig_fol_pu, sizeof(sig_fol_pu), "Follower::PostUpdate_sig")) {
     g_srv_pu_ent_driven_ok = 1;
   }
-  return sj_srv_install_detour(SRV_RVA_ENTMGR_POSTUPDATE, sig_pu, sizeof(sig_pu), 10,
+  return sj_srv_install_detour(g_srv_rvas->core.entmgr_postupdate, sig_pu, sizeof(sig_pu), 10,
                                (uintptr_t)sj_srv_post_update_components, &orig,
                                "cEntityManager::PostUpdateComponents");
 }
@@ -2714,9 +2092,12 @@ static int sj_srv_install_opt6_get_entity(void)
     0xec, 0x20, 0x8b, 0xfa, 0x48, 0x8b, 0xf1, 0x4c
   };
   uintptr_t orig = 0;
-  return sj_srv_install_detour(SRV_RVA_ENTMGR_GET_BY_GUID, sig_getent, sizeof(sig_getent), 10,
-                               (uintptr_t)sj_srv_get_entity_by_guid, &orig,
-                               "cEntityManager::GetEntityByGUID");
+  int ok = sj_srv_install_detour(g_srv_rvas->core.entmgr_get_by_guid, sig_getent, sizeof(sig_getent), 10,
+                                 (uintptr_t)sj_srv_get_entity_by_guid, &orig,
+                                 "cEntityManager::GetEntityByGUID");
+  if (ok)
+    g_srv_opt6_getent_hooked = 1;
+  return ok;
 }
 
 /* =========================================================================
@@ -3841,54 +3222,69 @@ static int sj_srv_install_opt7_8_spatial(int *out_sh, int *out_fe)
     0x89, 0x68, 0x10, 0x48, 0x89, 0x70, 0x18, 0x48
   };
   static const uint8_t sig_tctor[8] = {0x33, 0xc0, 0x48, 0x89, 0x49, 0x30, 0x89, 0x41};
-  static const uint8_t sig_tdtor[8] = {0x48, 0x8b, 0x49, 0x38, 0xe9, 0xf7, 0x93, 0xdd};
+  static const uint8_t sig_tdtor[5] = {0x48, 0x8b, 0x49, 0x38, 0xe9};
   static const uint8_t sig_thas[8]  = {0x8b, 0x41, 0x40, 0x85, 0xc0, 0x74, 0x5a, 0x4c};
-  static const uint8_t sig_tadd[8]  = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c};
+  static const uint8_t sig_tadd_srv[8] = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c};
+  static const uint8_t sig_tadd_cli[8] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c};
+  const uint8_t *sig_tadd = g_srv_rvas->is_client ? sig_tadd_cli : sig_tadd_srv;
   static const uint8_t sig_parse[8] = {0x48, 0x89, 0x5c, 0x24, 0x18, 0x56, 0x48, 0x83};
   static const uint8_t sig_emfe[8]  = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08, 0x48};
   static const uint8_t sig_resv[8]  = {0x41, 0x54, 0x48, 0x83, 0xec, 0x40, 0x48, 0xc7};
   static const uint8_t sig_vinsn[8] = {0x48, 0x89, 0x54, 0x24, 0x10, 0x56, 0x57, 0x41};
-  static const uint8_t sig_free[8]  = {0x48, 0x8b, 0xd1, 0x33, 0xc9, 0xe9, 0xa6, 0xfe};
+  static const uint8_t sig_free[6]  = {0x48, 0x8b, 0xd1, 0x33, 0xc9, 0xe9};
   int sh_ok = 0, fe_ok = 0;
+  int tdtor_ok = 0;
 
   /* Opt 7: SpatialHash::QueryCircle (both cached & raw visitors) */
-  if (sj_srv_verify_bytes(SRV_RVA_SPATIAL_CELL_CIRCLE, sig_cc, sizeof(sig_cc), "Spatial::CellCircle") &&
-      sj_srv_verify_bytes(SRV_RVA_SPATIAL_VIS_CACHED, sig_vis, sizeof(sig_vis), "Spatial::VisCached") &&
-      sj_srv_verify_bytes(SRV_RVA_SPATIAL_VIS_RAW, sig_vis, sizeof(sig_vis), "Spatial::VisRaw")) {
+  if (sj_srv_verify_bytes(g_srv_rvas->spatial.cell_circle, sig_cc, sizeof(sig_cc), "Spatial::CellCircle") &&
+      sj_srv_verify_bytes(g_srv_rvas->spatial.vis_cached, sig_vis, sizeof(sig_vis), "Spatial::VisCached") &&
+      sj_srv_verify_bytes(g_srv_rvas->spatial.vis_raw, sig_vis, sizeof(sig_vis), "Spatial::VisRaw")) {
     uintptr_t o1 = 0, o2 = 0;
-    g_srv_cell_circle_fn     = (srv_cell_circle_fn)(g_srv_base + SRV_RVA_SPATIAL_CELL_CIRCLE);
-    g_srv_spatial_vis_cached = (srv_spatial_vis_fn)(g_srv_base + SRV_RVA_SPATIAL_VIS_CACHED);
-    g_srv_spatial_vis_raw    = (srv_spatial_vis_fn)(g_srv_base + SRV_RVA_SPATIAL_VIS_RAW);
-    if (sj_srv_verify_bytes(SRV_RVA_VEC_INSERT_N, sig_vinsn, sizeof(sig_vinsn), "Spatial::VecInsertN"))
-      g_srv_vec_insert_n = (srv_vec_insert_n_fn)(g_srv_base + SRV_RVA_VEC_INSERT_N);
-    int q1 = sj_srv_install_detour(SRV_RVA_SPATIAL_QUERY_CACHED, sig_sh, sizeof(sig_sh), 11,
+    g_srv_cell_circle_fn     = (srv_cell_circle_fn)(g_srv_base + g_srv_rvas->spatial.cell_circle);
+    g_srv_spatial_vis_cached = (srv_spatial_vis_fn)(g_srv_base + g_srv_rvas->spatial.vis_cached);
+    g_srv_spatial_vis_raw    = (srv_spatial_vis_fn)(g_srv_base + g_srv_rvas->spatial.vis_raw);
+    if (sj_srv_verify_bytes(g_srv_rvas->spatial.vec_insert_n, sig_vinsn, sizeof(sig_vinsn), "Spatial::VecInsertN"))
+      g_srv_vec_insert_n = (srv_vec_insert_n_fn)(g_srv_base + g_srv_rvas->spatial.vec_insert_n);
+    int q1 = sj_srv_install_detour(g_srv_rvas->spatial.query_cached, sig_sh, sizeof(sig_sh), 11,
                                    (uintptr_t)sj_srv_spatial_query_cached, &o1,
                                    "SpatialHash::QueryCached");
-    int q2 = sj_srv_install_detour(SRV_RVA_SPATIAL_QUERY_RAW, sig_sh, sizeof(sig_sh), 11,
+    int q2 = sj_srv_install_detour(g_srv_rvas->spatial.query_raw, sig_sh, sizeof(sig_sh), 11,
                                    (uintptr_t)sj_srv_spatial_query_raw, &o2,
                                    "SpatialHash::QueryRaw");
     sh_ok = (q1 && q2);
   }
 
   /* Opt 8: SimProxy::FindEntities fast path */
-  if (sj_srv_verify_bytes(SRV_RVA_TAGSET_CTOR, sig_tctor, sizeof(sig_tctor), "cTagSet::ctor") &&
-      sj_srv_verify_bytes(SRV_RVA_TAGSET_DTOR, sig_tdtor, sizeof(sig_tdtor), "cTagSet::dtor") &&
-      sj_srv_verify_bytes(SRV_RVA_TAGSET_HAS_TAG, sig_thas, sizeof(sig_thas), "cTagSet::HasTag") &&
-      sj_srv_verify_bytes(SRV_RVA_TAGSET_ADD_TAG, sig_tadd, sizeof(sig_tadd), "cTagSet::AddTag") &&
-      sj_srv_verify_bytes(SRV_RVA_PARSE_TAG_TABLE, sig_parse, sizeof(sig_parse), "ParseTagTable") &&
-      sj_srv_verify_bytes(SRV_RVA_ENTMGR_FIND_ENTITIES, sig_emfe, sizeof(sig_emfe), "EntMgr::FindEnts") &&
-      sj_srv_verify_bytes(SRV_RVA_VEC_RESERVE, sig_resv, sizeof(sig_resv), "VecReserve") &&
-      sj_srv_verify_bytes(SRV_RVA_KLEI_FREE, sig_free, sizeof(sig_free), "KleiFree")) {
+  if (sj_srv_verify_bytes(g_srv_rvas->spatial.tagset_dtor, sig_tdtor, sizeof(sig_tdtor), "cTagSet::dtor")) {
+    int32_t jmp_rel = 0;
+    uintptr_t jmp_tgt;
+    memcpy(&jmp_rel, (const uint8_t *)(g_srv_base + g_srv_rvas->spatial.tagset_dtor) + 5, 4);
+    jmp_tgt = (uintptr_t)((intptr_t)(g_srv_rvas->spatial.tagset_dtor + 9) + (intptr_t)jmp_rel);
+    if (jmp_tgt == g_srv_rvas->spatial.klei_free) {
+      tdtor_ok = 1;
+    } else if (g_srv_log) {
+      g_srv_log("SrvOpt skip cTagSet::dtor: jmp target mismatch (got 0x%llx exp 0x%llx)",
+                (unsigned long long)jmp_tgt, (unsigned long long)g_srv_rvas->spatial.klei_free);
+    }
+  }
+  if (sj_srv_verify_bytes(g_srv_rvas->spatial.tagset_ctor, sig_tctor, sizeof(sig_tctor), "cTagSet::ctor") &&
+      tdtor_ok &&
+      sj_srv_verify_bytes(g_srv_rvas->spatial.tagset_has_tag, sig_thas, sizeof(sig_thas), "cTagSet::HasTag") &&
+      sj_srv_verify_bytes(g_srv_rvas->spatial.tagset_add_tag, sig_tadd, 8, "cTagSet::AddTag") &&
+      sj_srv_verify_bytes(g_srv_rvas->spatial.parse_tag_table, sig_parse, sizeof(sig_parse), "ParseTagTable") &&
+      sj_srv_verify_bytes(g_srv_rvas->spatial.em_find_entities, sig_emfe, sizeof(sig_emfe), "EntMgr::FindEnts") &&
+      sj_srv_verify_bytes(g_srv_rvas->spatial.vec_reserve, sig_resv, sizeof(sig_resv), "VecReserve") &&
+      sj_srv_verify_bytes(g_srv_rvas->spatial.klei_free, sig_free, sizeof(sig_free), "KleiFree")) {
     uintptr_t o_fe = 0;
-    g_srv_tagset_ctor = (srv_tagset_ctor_fn)(g_srv_base + SRV_RVA_TAGSET_CTOR);
-    g_srv_tagset_dtor = (srv_tagset_dtor_fn)(g_srv_base + SRV_RVA_TAGSET_DTOR);
-    g_srv_tagset_has  = (srv_tagset_has_fn)(g_srv_base + SRV_RVA_TAGSET_HAS_TAG);
-    g_srv_tagset_add  = (srv_tagset_add_fn)(g_srv_base + SRV_RVA_TAGSET_ADD_TAG);
-    g_srv_parse_tags  = (srv_parse_tags_fn)(g_srv_base + SRV_RVA_PARSE_TAG_TABLE);
-    g_srv_entmgr_find = (srv_entmgr_find_fn)(g_srv_base + SRV_RVA_ENTMGR_FIND_ENTITIES);
-    g_srv_vec_reserve = (srv_vec_reserve_fn)(g_srv_base + SRV_RVA_VEC_RESERVE);
-    g_srv_klei_free   = (srv_klei_free_fn)(g_srv_base + SRV_RVA_KLEI_FREE);
-    fe_ok = sj_srv_install_detour(SRV_RVA_SIM_FIND_ENTITIES, sig_fe, sizeof(sig_fe), 11,
+    g_srv_tagset_ctor = (srv_tagset_ctor_fn)(g_srv_base + g_srv_rvas->spatial.tagset_ctor);
+    g_srv_tagset_dtor = (srv_tagset_dtor_fn)(g_srv_base + g_srv_rvas->spatial.tagset_dtor);
+    g_srv_tagset_has  = (srv_tagset_has_fn)(g_srv_base + g_srv_rvas->spatial.tagset_has_tag);
+    g_srv_tagset_add  = (srv_tagset_add_fn)(g_srv_base + g_srv_rvas->spatial.tagset_add_tag);
+    g_srv_parse_tags  = (srv_parse_tags_fn)(g_srv_base + g_srv_rvas->spatial.parse_tag_table);
+    g_srv_entmgr_find = (srv_entmgr_find_fn)(g_srv_base + g_srv_rvas->spatial.em_find_entities);
+    g_srv_vec_reserve = (srv_vec_reserve_fn)(g_srv_base + g_srv_rvas->spatial.vec_reserve);
+    g_srv_klei_free   = (srv_klei_free_fn)(g_srv_base + g_srv_rvas->spatial.klei_free);
+    fe_ok = sj_srv_install_detour(g_srv_rvas->spatial.sim_find_entities, sig_fe, sizeof(sig_fe), 11,
                                   (uintptr_t)sj_srv_sim_find_entities_fast, &o_fe,
                                   "SimProxy::FindEntities");
   }
@@ -3944,45 +3340,63 @@ typedef struct SjSrvLunaSlot {
   const GCtab   *cached_mt;
 } SjSrvLunaSlot;
 
-#define SJ_SRV_LUNA_INIT(name, th, tg) { name, th, tg, NULL, NULL, NULL, 0u, NULL, NULL, NULL }
-static SjSrvLunaSlot g_srv_luna[SJ_SRV_LUNA_NCLASSES] = {
-  /* Core game proxies (18) */
-  SJ_SRV_LUNA_INIT("Entity",             SRV_RVA_LUNA_THUNK_ENTITY,     SRV_RVA_LUNA_TAG_ENTITY),
-  SJ_SRV_LUNA_INIT("Transform",          SRV_RVA_LUNA_THUNK_TRANSFORM,  SRV_RVA_LUNA_TAG_TRANSFORM),
-  SJ_SRV_LUNA_INIT("Physics",            SRV_RVA_LUNA_THUNK_PHYSICS,    SRV_RVA_LUNA_TAG_PHYSICS),
-  SJ_SRV_LUNA_INIT("AnimState",          SRV_RVA_LUNA_THUNK_ANIMSTATE,  SRV_RVA_LUNA_TAG_ANIMSTATE),
-  SJ_SRV_LUNA_INIT("Network",            SRV_RVA_LUNA_THUNK_NETWORK,    SRV_RVA_LUNA_TAG_NETWORK),
-  SJ_SRV_LUNA_INIT("Map",                SRV_RVA_LUNA_THUNK_MAP,        SRV_RVA_LUNA_TAG_MAP),
-  SJ_SRV_LUNA_INIT("Sim",                SRV_RVA_LUNA_THUNK_SIM,        SRV_RVA_LUNA_TAG_SIM),
-  SJ_SRV_LUNA_INIT("SoundEmitter",       SRV_RVA_LUNA_THUNK_SOUND,      SRV_RVA_LUNA_TAG_SOUND),
-  SJ_SRV_LUNA_INIT("Light",              SRV_RVA_LUNA_THUNK_LIGHT,      SRV_RVA_LUNA_TAG_LIGHT),
-  SJ_SRV_LUNA_INIT("LightWatcher",       SRV_RVA_LUNA_THUNK_LIGHTW,     SRV_RVA_LUNA_TAG_LIGHTW),
-  SJ_SRV_LUNA_INIT("DynamicShadow",      SRV_RVA_LUNA_THUNK_DYNSHAD,    SRV_RVA_LUNA_TAG_DYNSHAD),
-  SJ_SRV_LUNA_INIT("MiniMapEntity",      SRV_RVA_LUNA_THUNK_MINIMAP,    SRV_RVA_LUNA_TAG_MINIMAP),
-  SJ_SRV_LUNA_INIT("Follower",           SRV_RVA_LUNA_THUNK_FOLLOWER,   SRV_RVA_LUNA_TAG_FOLLOWER),
-  SJ_SRV_LUNA_INIT("NetworkProxy",       SRV_RVA_LUNA_THUNK_NETPROXY,   SRV_RVA_LUNA_TAG_NETPROXY),
-  SJ_SRV_LUNA_INIT("Pathfinder",         SRV_RVA_LUNA_THUNK_PATHFINDER, SRV_RVA_LUNA_TAG_PATHFINDER),
-  SJ_SRV_LUNA_INIT("GroundCreep",        SRV_RVA_LUNA_THUNK_GCREEP,     SRV_RVA_LUNA_TAG_GCREEP),
-  SJ_SRV_LUNA_INIT("GroundCreepEntity",  SRV_RVA_LUNA_THUNK_GCREEPENT,  SRV_RVA_LUNA_TAG_GCREEPENT),
-  SJ_SRV_LUNA_INIT("RoadManager",        SRV_RVA_LUNA_THUNK_ROADMGR,    SRV_RVA_LUNA_TAG_ROADMGR),
-  /* All 15 net_* NetVar classes */
-  SJ_SRV_LUNA_INIT("net_float",          SRV_RVA_NV_THUNK_FLOAT,        SRV_RVA_NV_TAG_FLOAT),
-  SJ_SRV_LUNA_INIT("net_byte",           SRV_RVA_NV_THUNK_BYTE,         SRV_RVA_NV_TAG_BYTE),
-  SJ_SRV_LUNA_INIT("net_shortint",       SRV_RVA_NV_THUNK_SHORTINT,     SRV_RVA_NV_TAG_SHORTINT),
-  SJ_SRV_LUNA_INIT("net_ushortint",      SRV_RVA_NV_THUNK_USHORTINT,    SRV_RVA_NV_TAG_USHORTINT),
-  SJ_SRV_LUNA_INIT("net_int",            SRV_RVA_NV_THUNK_INT,          SRV_RVA_NV_TAG_INT),
-  SJ_SRV_LUNA_INIT("net_uint",           SRV_RVA_NV_THUNK_UINT,         SRV_RVA_NV_TAG_UINT),
-  SJ_SRV_LUNA_INIT("net_bool",           SRV_RVA_NV_THUNK_BOOL,         SRV_RVA_NV_TAG_BOOL),
-  SJ_SRV_LUNA_INIT("net_hash",           SRV_RVA_NV_THUNK_HASH,         SRV_RVA_NV_TAG_HASH),
-  SJ_SRV_LUNA_INIT("net_string",         SRV_RVA_NV_THUNK_STRING,       SRV_RVA_NV_TAG_STRING),
-  SJ_SRV_LUNA_INIT("net_entity",         SRV_RVA_NV_THUNK_ENTITY,       SRV_RVA_NV_TAG_ENTITY),
-  SJ_SRV_LUNA_INIT("net_bytearray",      SRV_RVA_NV_THUNK_BYTEARR,      SRV_RVA_NV_TAG_BYTEARR),
-  SJ_SRV_LUNA_INIT("net_tinybyte",       SRV_RVA_NV_THUNK_TINYBYTE,     SRV_RVA_NV_TAG_TINYBYTE),
-  SJ_SRV_LUNA_INIT("net_smallbyte",      SRV_RVA_NV_THUNK_SMALLBYTE,    SRV_RVA_NV_TAG_SMALLBYTE),
-  SJ_SRV_LUNA_INIT("net_smallbytearray", SRV_RVA_NV_THUNK_SMBYTEARR,    SRV_RVA_NV_TAG_SMBYTEARR),
-  SJ_SRV_LUNA_INIT("net_ushortarray",    SRV_RVA_NV_THUNK_USHORTARR,    SRV_RVA_NV_TAG_USHORTARR),
-};
-#undef SJ_SRV_LUNA_INIT
+static SjSrvLunaSlot g_srv_luna[SJ_SRV_LUNA_NCLASSES];
+
+typedef struct SjSrvLunaFastRegs {
+  uintptr_t ent_is_valid;
+  uintptr_t ent_has_tag;
+  uintptr_t ent_has_any_tag;
+  uintptr_t ent_has_all_tags;
+  uintptr_t ent_get_parent;
+  uintptr_t ent_get_platform;
+  uintptr_t ent_retire;
+  uintptr_t phys_set_cmask;
+  uintptr_t anim_set_addcol;
+  uintptr_t anim_set_multcol;
+  uintptr_t anim_ovr_multcol;
+  uintptr_t sim_create_ent;
+  uintptr_t sim_spawn_prefab;
+  uintptr_t sim_find_ents;
+  uintptr_t nv_ent_value;
+  uintptr_t nv_ent_set;
+  uintptr_t nv_ent_set_local;
+} SjSrvLunaFastRegs;
+
+static SjSrvLunaFastRegs g_srv_luna_fast;
+
+static void sj_srv_init_luna_tables(void)
+{
+  size_t i;
+  const SjWin64EngineRvas *R = g_srv_rvas;
+  memset(g_srv_luna, 0, sizeof(g_srv_luna));
+  memset(&g_srv_luna_fast, 0, sizeof(g_srv_luna_fast));
+  if (!R || !g_srv_base)
+    return;
+  for (i = 0; i < SJ_SRV_LUNA_NCLASSES; i++) {
+    g_srv_luna[i].class_name = R->luna[i].class_name;
+    g_srv_luna[i].thunk_rva  = R->luna[i].thunk_rva;
+    g_srv_luna[i].tag_rva    = R->luna[i].tag_rva;
+  }
+  g_srv_luna_fast.ent_is_valid     = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_ENTITY].reg_table_rva, "IsValid");
+  g_srv_luna_fast.ent_has_tag      = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_ENTITY].reg_table_rva, "HasTag");
+  g_srv_luna_fast.ent_has_any_tag  = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_ENTITY].reg_table_rva, "HasAnyTag");
+  g_srv_luna_fast.ent_has_all_tags = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_ENTITY].reg_table_rva, "HasAllTags");
+  g_srv_luna_fast.ent_get_parent   = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_ENTITY].reg_table_rva, "GetParent");
+  g_srv_luna_fast.ent_get_platform = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_ENTITY].reg_table_rva, "GetPlatform");
+  g_srv_luna_fast.ent_retire       = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_ENTITY].reg_table_rva, "Retire");
+  g_srv_luna_fast.phys_set_cmask   = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_PHYSICS].reg_table_rva, "SetCollisionMask");
+  g_srv_luna_fast.anim_set_addcol  = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_ANIMSTATE].reg_table_rva, "SetAddColour");
+  g_srv_luna_fast.anim_set_multcol = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_ANIMSTATE].reg_table_rva, "SetMultColour");
+  g_srv_luna_fast.anim_ovr_multcol = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_ANIMSTATE].reg_table_rva, "OverrideMultColour");
+  g_srv_luna_fast.sim_create_ent   = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_SIM].reg_table_rva, "CreateEntity");
+  g_srv_luna_fast.sim_spawn_prefab = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_SIM].reg_table_rva, "SpawnPrefab");
+  g_srv_luna_fast.sim_find_ents    = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_SIM].reg_table_rva, "FindEntities");
+  g_srv_luna_fast.nv_ent_value     = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_NV_ENTITY].reg_table_rva, "value");
+  g_srv_luna_fast.nv_ent_set       = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_NV_ENTITY].reg_table_rva, "set");
+  g_srv_luna_fast.nv_ent_set_local = sj_win64_find_luna_reg_rva(g_srv_base, R->luna[SJ_WIN64_LUNA_NV_ENTITY].reg_table_rva, "set_local");
+}
+
+static void sj_srv_rm3_preser_on_reset(void);
 
 static void sj_srv_purge_lua_caches(void)
 {
@@ -4001,6 +3415,7 @@ static void sj_srv_purge_lua_caches(void)
   g_srv_entity_hi_ref = LUA_NOREF;
   g_srv_ent_mt_ref    = LUA_NOREF;
   sj_srv_fe_cell_snap_invalidate();
+  sj_srv_rm3_preser_on_reset();
 }
 
 /* Opt 9 v4 (R29B Opt 72C): SimProxy::SpawnPrefab nil-tail arg validator +
@@ -4027,7 +3442,6 @@ static int sj_srv_sim_spawn_prefab_luna(void *sim_proxy, lua_State *L)
   typedef void *(*em_get_guid_fn)(void *em, uint32_t guid);
   typedef void (*ent_on_spawn_fn)(void *ent);
   typedef void (*nm_ref_fn)(void *nm, void *netcomp);
-  typedef ptrdiff_t (*lual_chkint_fn)(lua_State *L, int narg);
   uint8_t *sim, *sim_state;
   TValue *base, *top;
   int nargs, k, tail_nil = 1, state_val;
@@ -4081,7 +3495,7 @@ static int sj_srv_sim_spawn_prefab_luna(void *sim_proxy, lua_State *L)
       else if (tvisint(res))
         guid = (uint32_t)intV(res);
       else
-        guid = (uint32_t)((lual_chkint_fn)(g_srv_base + SRV_RVA_LUAL_CHECKINTEGER))(L, -1);
+        guid = (uint32_t)luaL_checkinteger(L, -1);
       L->top = L->base + 2;
     } else {
       lua_remove(L, 3);
@@ -4095,15 +3509,15 @@ static int sj_srv_sim_spawn_prefab_luna(void *sim_proxy, lua_State *L)
     }
 
     em = *(uint8_t **)(sim + 0x78);
-    ent = em ? (uint8_t *)((em_get_guid_fn)(g_srv_base + SRV_RVA_ENTMGR_GET_BY_GUID))(em, guid)
+    ent = em ? (uint8_t *)((em_get_guid_fn)(g_srv_base + g_srv_rvas->core.entmgr_get_by_guid))(em, guid)
              : NULL;
     if (ent) {
-      ((ent_on_spawn_fn)(g_srv_base + SRV_RVA_FN_ENT_ON_SPAWNED))(ent);
-      nm = *(uint8_t **)(g_srv_base + SRV_RVA_G_NETMGR);
+      ((ent_on_spawn_fn)(g_srv_base + g_srv_rvas->direct.fn_ent_on_spawned))(ent);
+      nm = *(uint8_t **)(g_srv_base + g_srv_rvas->g_netmgr);
       if (nm && nm[0x309] != 0u) {
         uint8_t *nc = *(uint8_t **)(ent + 0x1d0);
         if (nc && *(void *const *)(nc + 0x68) == NULL)
-          ((nm_ref_fn)(g_srv_base + SRV_RVA_FN_NM_REFERENCE))(nm, nc);
+          ((nm_ref_fn)(g_srv_base + g_srv_rvas->direct.fn_nm_reference))(nm, nc);
       }
       base = L->base;
       setnumV(base, (double)(*(const uint32_t *)(ent + 0x08)));
@@ -4119,8 +3533,28 @@ static int sj_srv_sim_spawn_prefab_luna(void *sim_proxy, lua_State *L)
 
 void sj_dst_opt_win64_server_on_lua_close(lua_State *L)
 {
-  if (!L || G(L) == g_srv_lua_cache_g)
+  if (g_srv_rvas && g_srv_rvas->is_client && g_srv_base && !sj_srv_is_pure_client())
+    g_srv_opt2_host_dirty = 1;
+  if (!L || G(L) == g_srv_lua_cache_g) {
     sj_srv_purge_lua_caches();
+    return;
+  }
+  {
+    global_State *g = G(L);
+    int i;
+    for (i = 0; i < SJ_SRV_LUNA_NCLASSES; i++) {
+      if (g_srv_luna[i].cached_g == g) {
+        g_srv_luna[i].cached_g         = NULL;
+        g_srv_luna[i].cached_reg_tab   = NULL;
+        g_srv_luna[i].cached_reg_hmask = 0u;
+        g_srv_luna[i].cached_mt_node   = NULL;
+        g_srv_luna[i].cached_cn_str    = NULL;
+        g_srv_luna[i].cached_mt        = NULL;
+      }
+    }
+  }
+  sj_srv_fe_cell_snap_invalidate();
+  sj_srv_rm3_preser_on_reset();
 }
 
 static void sj_srv_warm_lua_caches(lua_State *L)
@@ -4265,13 +3699,13 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
 
             /* Opt 9 v3: Zero-stack-shift Entity (idx==0) inline fast paths. */
             if (idx == 0) {
-              if (reg_rva == SRV_RVA_REG_ENT_IS_VALID) {
+              if (reg_rva == g_srv_luna_fast.ent_is_valid) {
                 uint8_t *ent = sj_srv_ent_resolve(obj);
                 /* Match Win64 cEntityProxy::IsValid: must also check mRetired (ent[0x20c] == 0). */
                 setboolV(base, (ent != NULL && ent[0x20c] == 0u) ? 1 : 0);
                 L->top = base + 1;
                 return 1;
-              } else if (reg_rva == SRV_RVA_REG_ENT_HAS_TAG &&
+              } else if (reg_rva == g_srv_luna_fast.ent_has_tag &&
                          top == base + 2 && tvisstr(&base[1])) {
                 uint8_t *ent = sj_srv_ent_resolve(obj);
                 int has = 0;
@@ -4286,9 +3720,9 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                 setboolV(base, has);
                 L->top = base + 1;
                 return 1;
-              } else if (reg_rva == SRV_RVA_REG_ENT_HAS_ANY_TAG ||
-                         reg_rva == SRV_RVA_REG_ENT_HAS_ALL_TAGS) {
-                int is_all = (reg_rva == SRV_RVA_REG_ENT_HAS_ALL_TAGS);
+              } else if (reg_rva == g_srv_luna_fast.ent_has_any_tag ||
+                         reg_rva == g_srv_luna_fast.ent_has_all_tags) {
+                int is_all = (reg_rva == g_srv_luna_fast.ent_has_all_tags);
                 int nargs = (int)(top - base) - 1;
                 if (nargs >= 1) {
                   uint8_t *ent = sj_srv_ent_resolve(obj);
@@ -4344,8 +3778,8 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                     }
                   }
                 }
-              } else if ((reg_rva == SRV_RVA_REG_ENT_GET_PARENT ||
-                          reg_rva == SRV_RVA_REG_ENT_GET_PLATFORM) && top == base + 1) {
+              } else if ((reg_rva == g_srv_luna_fast.ent_get_parent ||
+                          reg_rva == g_srv_luna_fast.ent_get_platform) && top == base + 1) {
                 /* Opt 32 (Wave 12): Zero-stack-shift Entity:GetParent / GetPlatform via cached Ents. */
                 uint8_t *ent = sj_srv_ent_resolve(obj);
                 if (!ent) {
@@ -4354,7 +3788,7 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                 }
                 {
                   const uint8_t *target = *(const uint8_t *const *)(ent +
-                      (reg_rva == SRV_RVA_REG_ENT_GET_PARENT ? 0xa0u : 0xc8u));
+                      (reg_rva == g_srv_luna_fast.ent_get_parent ? 0xa0u : 0xc8u));
                   if (!target) {
                     setnilV(base);
                     L->top = base + 1;
@@ -4374,7 +3808,7 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                     return 1;
                   }
                 }
-              } else if (reg_rva == SRV_RVA_REG_ENT_RETIRE && top == base + 1) {
+              } else if (reg_rva == g_srv_luna_fast.ent_retire && top == base + 1) {
                 typedef void (*ent_retire_fn)(void *ent);
                 uint8_t *ent = sj_srv_ent_resolve(obj);
                 L->top = base;
@@ -4382,11 +3816,11 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                   const uint8_t *sim = *(const uint8_t *const *)((const uint8_t *)obj + 0x08);
                   const uint8_t *st = sim ? *(const uint8_t *const *)(sim + 0xb8) : NULL;
                   if (st && *(const int32_t *)(st + 0x20) != 2)
-                    ((ent_retire_fn)(g_srv_base + SRV_RVA_FN_ENT_RETIRE))(ent);
+                    ((ent_retire_fn)(g_srv_base + g_srv_rvas->direct.fn_ent_retire))(ent);
                 }
                 return 0;
               }
-            } else if (idx == 2 && reg_rva == SRV_RVA_REG_PHYS_SET_CMASK) {
+            } else if (idx == 2 && reg_rva == g_srv_luna_fast.phys_set_cmask) {
               /* Opt 27 (Opt 74D-1): Zero-stack-shift Physics:SetCollisionMask in Luna thunk. */
               typedef void (*phys_setmask_c_fn)(void *comp, uint16_t mask);
               uint8_t *comp = sj_srv_comp_resolve(obj);
@@ -4402,15 +3836,15 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                   mask |= (uint32_t)(int64_t)numberVnum(p);
                 }
                 if (all_num) {
-                  ((phys_setmask_c_fn)(g_srv_base + SRV_RVA_PHYS_SET_CMASK_CPP))(comp, (uint16_t)mask);
+                  ((phys_setmask_c_fn)(g_srv_base + g_srv_rvas->bullet.phys_set_cmask_cpp))(comp, (uint16_t)mask);
                   L->top = base;
                   return 0;
                 }
               }
             } else if (idx == 3 && g_srv_anim_col_verified) {
               /* Opt 32 (Wave 12): Zero-stack-shift AnimState colour fast-paths with RGBA dedup! */
-              if ((reg_rva == SRV_RVA_REG_ANIM_SET_ADDCOL ||
-                   reg_rva == SRV_RVA_REG_ANIM_SET_MULTCOL) &&
+              if ((reg_rva == g_srv_luna_fast.anim_set_addcol ||
+                   reg_rva == g_srv_luna_fast.anim_set_multcol) &&
                   top == base + 5 &&
                   tvisnumber(&base[1]) && tvisnumber(&base[2]) &&
                   tvisnumber(&base[3]) && tvisnumber(&base[4])) {
@@ -4420,22 +3854,22 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                   uint32_t rgba = sj_srv_pack_rgba_f4(
                       (float)numberVnum(&base[1]), (float)numberVnum(&base[2]),
                       (float)numberVnum(&base[3]), (float)numberVnum(&base[4]));
-                  if (reg_rva == SRV_RVA_REG_ANIM_SET_ADDCOL) {
+                  if (reg_rva == g_srv_luna_fast.anim_set_addcol) {
                     if (*(const uint32_t *)(comp + 0xac) != rgba)
-                      ((anim_setcol_fn)(g_srv_base + SRV_RVA_FN_ANIM_SET_ADDCOL))(comp, rgba);
+                      ((anim_setcol_fn)(g_srv_base + g_srv_rvas->direct.fn_anim_set_addcol))(comp, rgba);
                   } else {
                     if (*(const uint32_t *)(comp + 0xb0) != rgba)
-                      ((anim_setcol_fn)(g_srv_base + SRV_RVA_FN_ANIM_SET_MULTCOL))(comp, rgba);
+                      ((anim_setcol_fn)(g_srv_base + g_srv_rvas->direct.fn_anim_set_multcol))(comp, rgba);
                   }
                 }
                 L->top = base;
                 return 0;
-              } else if (reg_rva == SRV_RVA_REG_ANIM_OVR_MULTCOL) {
+              } else if (reg_rva == g_srv_luna_fast.anim_ovr_multcol) {
                 typedef void (*anim_ovrcol_fn)(void *comp, const uint32_t *rgba_or_null);
                 if (top == base + 1 || (top >= base + 2 && tvisnil(&base[1]))) {
                   uint8_t *comp = sj_srv_comp_resolve(obj);
                   if (comp && (comp[0xe0] & 0x02u) != 0u)
-                    ((anim_ovrcol_fn)(g_srv_base + SRV_RVA_FN_ANIM_OVR_MULTCOL))(comp, NULL);
+                    ((anim_ovrcol_fn)(g_srv_base + g_srv_rvas->direct.fn_anim_ovr_multcol))(comp, NULL);
                   L->top = base;
                   return 0;
                 } else if (top == base + 5 &&
@@ -4447,33 +3881,33 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                         (float)numberVnum(&base[1]), (float)numberVnum(&base[2]),
                         (float)numberVnum(&base[3]), (float)numberVnum(&base[4]));
                     if ((comp[0xe0] & 0x02u) == 0u || *(const uint32_t *)(comp + 0xc0) != rgba)
-                      ((anim_ovrcol_fn)(g_srv_base + SRV_RVA_FN_ANIM_OVR_MULTCOL))(comp, &rgba);
+                      ((anim_ovrcol_fn)(g_srv_base + g_srv_rvas->direct.fn_anim_ovr_multcol))(comp, &rgba);
                   }
                   L->top = base;
                   return 0;
                 }
               }
             } else if (idx == 6) {
-              if (reg_rva == SRV_RVA_REG_SIM_CREATE_ENT) {
+              if (reg_rva == g_srv_luna_fast.sim_create_ent) {
                 /* Warm Ents/"Entity"/mt_ref caches once per lua_State for Sim:CreateEntity Direct-Bridge. */
                 if (__builtin_expect(g_srv_lua_cache_g != g || g_srv_ents_key_ref == LUA_NOREF ||
                                      g_srv_ent_mt_ref == LUA_NOREF, 0))
                   sj_srv_warm_lua_caches(L);
-              } else if (reg_rva == SRV_RVA_REG_SIM_SPAWN_PREFAB) {
+              } else if (reg_rva == g_srv_luna_fast.sim_spawn_prefab) {
                 int r_sp = sj_srv_sim_spawn_prefab_luna(obj, L);
                 if (r_sp >= 0)
                   return r_sp;
-              } else if (reg_rva == SRV_RVA_REG_SIM_FIND_ENTS && g_srv_entmgr_find != NULL) {
+              } else if (reg_rva == g_srv_luna_fast.sim_find_ents && g_srv_entmgr_find != NULL) {
                 /* Opt 27 (Opt 74D-1): Zero-stack-shift SimProxy:FindEntities in Luna thunk. */
                 int r_fe = sj_srv_sim_find_entities_impl(obj, L, 1);
                 if (r_fe >= 0)
                   return r_fe;
               }
             } else if (idx == 27 &&
-                       *(const uintptr_t *)obj == (g_srv_base + SRV_RVA_NV_VTBL_ENTITY)) {
+                       *(const uintptr_t *)obj == (g_srv_base + g_srv_rvas->luna[SJ_WIN64_LUNA_NV_ENTITY].vtbl_rva)) {
               /* Opt 9 v3: Zero-stack-shift net_entity (idx==27) value / set / set_local fast paths. */
               uint8_t *nv = (uint8_t *)obj;
-              if (reg_rva == SRV_RVA_REG_NV_ENT_VALUE && top == base + 1) {
+              if (reg_rva == g_srv_luna_fast.nv_ent_value && top == base + 1) {
                 uint64_t nid = *(const uint64_t *)(nv + 0x40);
                 if (nid == UINT64_MAX) {
                   setnilV(base);
@@ -4485,9 +3919,9 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                 const GCtab *ents = sj_current_plain_ents(L, g_srv_ents_key_ref);
                 if (ents) {
                   typedef void *(*nm_get_ent_fn)(void *nm, uint64_t netid);
-                  void *nm = *(void *const *)(g_srv_base + SRV_RVA_G_NETMGR);
+                  void *nm = *(void *const *)(g_srv_base + g_srv_rvas->g_netmgr);
                   uint8_t *ent = nm
-                      ? (uint8_t *)((nm_get_ent_fn)(g_srv_base + SRV_RVA_NM_GET_ENT_BY_NETID))(nm, nid)
+                      ? (uint8_t *)((nm_get_ent_fn)(g_srv_base + g_srv_rvas->nv.nm_get_ent_by_netid))(nm, nid)
                       : NULL;
                   if (!ent) {
                     setnilV(base);
@@ -4502,8 +3936,8 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                   L->top = base + 1;
                   return 1;
                 }
-              } else if (reg_rva == SRV_RVA_REG_NV_ENT_SET ||
-                         reg_rva == SRV_RVA_REG_NV_ENT_SETLOCAL) {
+              } else if (reg_rva == g_srv_luna_fast.nv_ent_set ||
+                         reg_rva == g_srv_luna_fast.nv_ent_set_local) {
                 uint64_t nid = UINT64_MAX;
                 int resolved = 0;
                 if (top == base + 1 || tvisnil(&base[1])) {
@@ -4520,7 +3954,7 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                       if (eud->len >= 0x18u) {
                         const uint8_t *eraw = (const uint8_t *)uddata(eud);
                         if (*(const void *const *)(eraw + 0x08) ==
-                            (const void *)(g_srv_base + SRV_RVA_LUNA_TAG_ENTITY)) {
+                            (const void *)(g_srv_base + g_srv_rvas->luna[SJ_WIN64_LUNA_ENTITY].tag_rva)) {
                           void *eproxy = *(void *const *)(eraw + 0x00);
                           if (eproxy) {
                             uint8_t *ent = sj_srv_ent_resolve(eproxy);
@@ -4537,7 +3971,7 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                   }
                 }
                 if (resolved) {
-                  if (reg_rva == SRV_RVA_REG_NV_ENT_SET) {
+                  if (reg_rva == g_srv_luna_fast.nv_ent_set) {
                     if (*(const uint64_t *)(nv + 0x40) != nid) {
                       *(uint64_t *)(nv + 0x40) = nid;
                       sj_srv_nv_mark_dirty(nv);
@@ -4619,9 +4053,9 @@ static int sj_srv_install_opt9_luna_thunks(void)
   };
   int installed = 0, i;
 
-  if (sj_srv_verify_bytes(SRV_RVA_FN_ANIM_SET_ADDCOL, sig_addcol, sizeof(sig_addcol), "cAnimState::SetAddColour") &&
-      sj_srv_verify_bytes(SRV_RVA_FN_ANIM_SET_MULTCOL, sig_multcol, sizeof(sig_multcol), "cAnimState::SetMultColour") &&
-      sj_srv_verify_bytes(SRV_RVA_FN_ANIM_OVR_MULTCOL, sig_ovrcol, sizeof(sig_ovrcol), "cAnimState::OverrideMultColour"))
+  if (sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_set_addcol, sig_addcol, sizeof(sig_addcol), "cAnimState::SetAddColour") &&
+      sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_set_multcol, sig_multcol, sizeof(sig_multcol), "cAnimState::SetMultColour") &&
+      sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_ovr_multcol, sig_ovrcol, sizeof(sig_ovrcol), "cAnimState::OverrideMultColour"))
     g_srv_anim_col_verified = 1;
 
   for (i = 0; i < SJ_SRV_LUNA_NCLASSES; i++) {
@@ -4789,7 +4223,7 @@ static int32_t sj_srv_dir_tr_get_rot(void *proxy, double *out)
   uint8_t *comp = *(uint8_t **)((uint8_t *)proxy + 0x08);
   float deg2rad;
   if (!comp) return -1;
-  deg2rad = *(const float *)(g_srv_base + SRV_RVA_CONST_DEG2RAD);
+  deg2rad = *(const float *)(g_srv_base + g_srv_rvas->direct.const_deg2rad);
   out[0] = (double)(*(const float *)(comp + 0x88) / deg2rad);
   return 1;
 }
@@ -4799,7 +4233,7 @@ static int32_t sj_srv_dir_tr_update(void *proxy)
   typedef void (*tr_upd_fn)(void *comp);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((tr_upd_fn)(g_srv_base + SRV_RVA_FN_TR_UPDATE))(comp);
+  ((tr_upd_fn)(g_srv_base + g_srv_rvas->direct.fn_tr_update))(comp);
   return 0;
 }
 
@@ -4859,7 +4293,7 @@ static int32_t sj_srv_dir_phys_get_vel(void *proxy, double *out3)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   float v[3];
   if (!comp) return -1;
-  ((phys_getvel_fn)(g_srv_base + SRV_RVA_FN_PHYS_GET_VEL))(comp, v);
+  ((phys_getvel_fn)(g_srv_base + g_srv_rvas->direct.fn_phys_get_vel))(comp, v);
   out3[0] = (double)v[0];
   out3[1] = (double)v[1];
   out3[2] = (double)v[2];
@@ -4871,7 +4305,7 @@ static int32_t sj_srv_dir_phys_get_motor_speed(void *proxy, double *out)
   typedef float (*phys_mspeed_fn)(void *comp);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  out[0] = (double)((phys_mspeed_fn)(g_srv_base + SRV_RVA_FN_PHYS_GET_MSPEED))(comp);
+  out[0] = (double)((phys_mspeed_fn)(g_srv_base + g_srv_rvas->direct.fn_phys_get_mspeed))(comp);
   return 1;
 }
 
@@ -4896,7 +4330,7 @@ static int32_t sj_srv_dir_anim_done(void *proxy)
   typedef uint8_t (*anim_done_fn)(void *comp);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  return ((anim_done_fn)(g_srv_base + SRV_RVA_FN_ANIM_DONE))(comp) ? 1 : 0;
+  return ((anim_done_fn)(g_srv_base + g_srv_rvas->direct.fn_anim_done))(comp) ? 1 : 0;
 }
 
 static int32_t sj_srv_dir_anim_get_len(void *proxy, double *out)
@@ -4904,7 +4338,7 @@ static int32_t sj_srv_dir_anim_get_len(void *proxy, double *out)
   typedef float (*anim_len_fn)(void *comp);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  out[0] = (double)((anim_len_fn)(g_srv_base + SRV_RVA_FN_ANIM_GET_LEN))(comp);
+  out[0] = (double)((anim_len_fn)(g_srv_base + g_srv_rvas->direct.fn_anim_get_len))(comp);
   return 1;
 }
 
@@ -4913,7 +4347,7 @@ static int32_t sj_srv_dir_anim_get_time(void *proxy, double *out)
   typedef float (*anim_time_fn)(void *comp);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  out[0] = (double)((anim_time_fn)(g_srv_base + SRV_RVA_FN_ANIM_GET_TIME))(comp);
+  out[0] = (double)((anim_time_fn)(g_srv_base + g_srv_rvas->direct.fn_anim_get_time))(comp);
   return 1;
 }
 
@@ -4922,7 +4356,7 @@ static int32_t sj_srv_dir_anim_get_nframes(void *proxy, double *out)
   typedef uint32_t (*anim_nfr_fn)(void *comp);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  out[0] = (double)((anim_nfr_fn)(g_srv_base + SRV_RVA_FN_ANIM_GET_NFRAMES))(comp);
+  out[0] = (double)((anim_nfr_fn)(g_srv_base + g_srv_rvas->direct.fn_anim_get_nframes))(comp);
   return 1;
 }
 
@@ -4932,8 +4366,8 @@ static int32_t sj_srv_dir_anim_get_frame(void *proxy, double *out)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   uint32_t fr, sentinel;
   if (!comp) return -1;
-  fr = ((anim_fr_fn)(g_srv_base + SRV_RVA_FN_ANIM_GET_FRAME))(comp);
-  sentinel = *(const uint32_t *)(g_srv_base + SRV_RVA_CONST_ANIM_NOFRAME);
+  fr = ((anim_fr_fn)(g_srv_base + g_srv_rvas->direct.fn_anim_get_frame))(comp);
+  sentinel = *(const uint32_t *)(g_srv_base + g_srv_rvas->direct.const_anim_noframe);
   if (fr == sentinel)
     return 0; /* nil */
   out[0] = (double)fr;
@@ -4945,7 +4379,7 @@ static int32_t sj_srv_dir_anim_set_dtmult(void *proxy, double mult)
   typedef void (*anim_dt_fn)(void *comp, float v);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((anim_dt_fn)(g_srv_base + SRV_RVA_FN_ANIM_SET_DTMULT))(comp, (float)mult);
+  ((anim_dt_fn)(g_srv_base + g_srv_rvas->direct.fn_anim_set_dtmult))(comp, (float)mult);
   return 0;
 }
 
@@ -4954,7 +4388,7 @@ static int32_t sj_srv_dir_anim_set_raytest(void *proxy, int32_t flag)
   typedef void (*anim_rt_fn)(void *comp, uint8_t v);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((anim_rt_fn)(g_srv_base + SRV_RVA_FN_ANIM_SET_RAYTEST))(comp, flag ? 1 : 0);
+  ((anim_rt_fn)(g_srv_base + g_srv_rvas->direct.fn_anim_set_raytest))(comp, flag ? 1 : 0);
   return 0;
 }
 
@@ -4983,7 +4417,7 @@ static double sj_srv_dir_map_get_tile(void *proxy, double x, double y, double z)
   pos[0] = (float)x;
   pos[1] = (float)y;
   pos[2] = (float)z;
-  return (double)((map_tile_fn)(g_srv_base + SRV_RVA_FN_MAP_GET_TILE))(comp, pos);
+  return (double)((map_tile_fn)(g_srv_base + g_srv_rvas->direct.fn_map_get_tile))(comp, pos);
 }
 
 static int32_t sj_srv_dir_map_is_vground(void *proxy, double x, double y, double z)
@@ -4995,7 +4429,7 @@ static int32_t sj_srv_dir_map_is_vground(void *proxy, double x, double y, double
   pos[0] = (float)x;
   pos[1] = (float)y;
   pos[2] = (float)z;
-  return ((map_vg_fn)(g_srv_base + SRV_RVA_FN_MAP_IS_VGROUND))(comp, pos) ? 1 : 0;
+  return ((map_vg_fn)(g_srv_base + g_srv_rvas->direct.fn_map_is_vground))(comp, pos) ? 1 : 0;
 }
 
 /* --- Sim leaves (4) --- */
@@ -5018,7 +4452,7 @@ static int32_t sj_srv_dir_sim_get_step(void *proxy, double *out)
 static int32_t sj_srv_dir_sim_get_ticktime(void *proxy, double *out)
 {
   (void)proxy;
-  out[0] = *(const double *)(g_srv_base + SRV_RVA_CONST_TICKTIME);
+  out[0] = *(const double *)(g_srv_base + g_srv_rvas->direct.const_ticktime);
   return 1;
 }
 
@@ -5170,7 +4604,7 @@ SJ_SRV_API int sj_srv_nv_apply_u32(uint8_t *nv, uint32_t v, int is_local)
 static inline void sj_srv_nv_mark_dirty(void *nv)
 {
   typedef void (*nv_dirty_fn)(void *nv);
-  ((nv_dirty_fn)(g_srv_base + SRV_RVA_NV_MARK_DIRTY))(nv);
+  ((nv_dirty_fn)(g_srv_base + g_srv_rvas->nv.mark_dirty))(nv);
 }
 
 /* --- Wave 2 Entity leaves (+9 -> 15) --- */
@@ -5178,7 +4612,7 @@ static int32_t sj_srv_dir_ent_show(void *proxy)
 {
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *ent = sj_srv_ent_resolve(proxy);
-  if (ent) ((fn_t)(g_srv_base + SRV_RVA_FN_ENT_SET_VIS))(ent, 1);
+  if (ent) ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_ent_set_vis))(ent, 1);
   return 0;
 }
 
@@ -5186,7 +4620,7 @@ static int32_t sj_srv_dir_ent_hide(void *proxy)
 {
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *ent = sj_srv_ent_resolve(proxy);
-  if (ent) ((fn_t)(g_srv_base + SRV_RVA_FN_ENT_SET_VIS))(ent, 0);
+  if (ent) ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_ent_set_vis))(ent, 0);
   return 0;
 }
 
@@ -5208,7 +4642,7 @@ static int32_t sj_srv_dir_ent_set_aabb(void *proxy, double hw, double hh)
 {
   typedef void (*fn_t)(void *, float, float);
   uint8_t *ent = sj_srv_ent_resolve(proxy);
-  if (ent) ((fn_t)(g_srv_base + SRV_RVA_FN_ENT_SET_AABB))(ent, (float)hw, (float)hh);
+  if (ent) ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_ent_set_aabb))(ent, (float)hw, (float)hh);
   return 0;
 }
 
@@ -5216,7 +4650,7 @@ static int32_t sj_srv_dir_ent_set_prefab(void *proxy, const char *s)
 {
   typedef void (*fn_t)(void *, const char *);
   uint8_t *ent = sj_srv_ent_resolve(proxy);
-  if (ent && s) ((fn_t)(g_srv_base + SRV_RVA_FN_ENT_SET_PREFAB))(ent, s);
+  if (ent && s) ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_ent_set_prefab))(ent, s);
   return 0;
 }
 
@@ -5224,7 +4658,7 @@ static int32_t sj_srv_dir_ent_set_pristine(void *proxy)
 {
   typedef void (*fn_t)(void *);
   uint8_t *ent = sj_srv_ent_resolve(proxy);
-  if (ent) ((fn_t)(g_srv_base + SRV_RVA_FN_ENT_SET_PRISTINE))(ent);
+  if (ent) ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_ent_set_pristine))(ent);
   return 0;
 }
 
@@ -5237,9 +4671,9 @@ static int32_t sj_srv_dir_ent_add_tag(void *proxy, const char *s)
     SjMsvcHashedString hs;
     hs.hash = 0;
     hs.pad04 = 0;
-    hs.debug_str = *(const char *const *)(g_srv_base + SRV_RVA_G_EMPTY_DEBUG_STR);
-    ((hs_fn)(g_srv_base + SRV_RVA_FN_HS_INTERN))(&hs, s);
-    ((add_fn)(g_srv_base + SRV_RVA_FN_ENT_ADD_TAG))(ent, &hs);
+    hs.debug_str = *(const char *const *)(g_srv_base + g_srv_rvas->direct.g_empty_debug_str);
+    ((hs_fn)(g_srv_base + g_srv_rvas->direct.fn_hs_intern))(&hs, s);
+    ((add_fn)(g_srv_base + g_srv_rvas->direct.fn_ent_add_tag))(ent, &hs);
   }
   return 0;
 }
@@ -5250,7 +4684,7 @@ static int32_t sj_srv_dir_ent_remove_tag(void *proxy, uint32_t hash)
   uint8_t *ent = sj_srv_ent_resolve(proxy);
   if (ent) {
     SjMsvcHashedString hs = { hash, 0, NULL };
-    ((rem_fn)(g_srv_base + SRV_RVA_FN_ENT_REMOVE_TAG))(ent, &hs);
+    ((rem_fn)(g_srv_base + g_srv_rvas->direct.fn_ent_remove_tag))(ent, &hs);
   }
   return 0;
 }
@@ -5271,9 +4705,9 @@ static int32_t sj_srv_dir_tr_set_pos(void *proxy, double x, double y, double z)
   if (!sj_srv_setpos_safe(comp, phys, pos[0], pos[1], pos[2]))
     return -1; /* Opt 64A: potential Lua wake/sleep callback -> deopt */
   if (phys)
-    ((p_setpos_fn)(g_srv_base + SRV_RVA_FN_PHYS_SET_POS))(phys, pos, 1);
+    ((p_setpos_fn)(g_srv_base + g_srv_rvas->direct.fn_phys_set_pos))(phys, pos, 1);
   else
-    ((t_setpos_fn)(g_srv_base + SRV_RVA_FN_TR_SET_POS))(comp, pos);
+    ((t_setpos_fn)(g_srv_base + g_srv_rvas->direct.fn_tr_set_pos))(comp, pos);
   return 0;
 }
 
@@ -5282,7 +4716,7 @@ static int32_t sj_srv_dir_tr_set_rot(void *proxy, double deg)
   typedef void (*fn_t)(void *, float, uint8_t, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_TR_SET_ROT))(comp, (float)deg, 1, 1);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_tr_set_rot))(comp, (float)deg, 1, 1);
   return 0;
 }
 
@@ -5293,7 +4727,7 @@ static int32_t sj_srv_dir_tr_set_scale(void *proxy, double x, double y, double z
   float s[3];
   if (!comp) return -1;
   s[0] = (float)x; s[1] = (float)y; s[2] = (float)z;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_TR_SET_SCALE))(comp, s);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_tr_set_scale))(comp, s);
   return 0;
 }
 
@@ -5310,7 +4744,7 @@ static int32_t sj_srv_dir_tr_get_facing_rot(void *proxy, double *out)
   typedef int32_t (*fn_t)(void *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  out[0] = (double)((fn_t)(g_srv_base + SRV_RVA_FN_TR_GET_FACINGROT))(comp);
+  out[0] = (double)((fn_t)(g_srv_base + g_srv_rvas->direct.fn_tr_get_facingrot))(comp);
   return 1;
 }
 
@@ -5319,7 +4753,7 @@ static int32_t sj_srv_dir_tr_set_facing_model(void *proxy, int32_t mode)
   typedef void (*fn_t)(void *, int32_t, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_TR_SET_FACINGMODEL))(comp, mode, 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_tr_set_facingmodel))(comp, mode, 0);
   return 0;
 }
 static int32_t sj_srv_dir_tr_set_nofaced(void *p)    { return sj_srv_dir_tr_set_facing_model(p, 4); }
@@ -5333,7 +4767,7 @@ static int32_t sj_srv_dir_tr_clr_hist(void *proxy)
   typedef void (*fn_t)(void *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_TR_CLR_HIST))(comp);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_tr_clr_hist))(comp);
   return 0;
 }
 
@@ -5353,7 +4787,7 @@ static int32_t sj_srv_dir_phys_set_mvel(void *proxy, double x, double y, double 
   float v[3];
   if (!comp || !sj_srv_phys_vel_safe(comp)) return -1;
   v[0] = (float)x; v[1] = (float)y; v[2] = (float)z;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_MVEL))(comp, v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_mvel))(comp, v);
   return 0;
 }
 
@@ -5364,7 +4798,7 @@ static int32_t sj_srv_dir_phys_set_mvelovr(void *proxy, double x, double y, doub
   float v[3];
   if (!comp || !sj_srv_phys_vel_safe(comp)) return -1;
   v[0] = (float)x; v[1] = (float)y; v[2] = (float)z;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_MVELOVR))(comp, v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_mvelovr))(comp, v);
   return 0;
 }
 
@@ -5373,7 +4807,7 @@ static int32_t sj_srv_dir_phys_clr_mvelovr(void *proxy)
   typedef void (*fn_t)(void *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp || !sj_srv_phys_vel_safe(comp)) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_CLR_MVELOVR))(comp);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_clr_mvelovr))(comp);
   return 0;
 }
 
@@ -5384,7 +4818,7 @@ static int32_t sj_srv_dir_phys_set_vel(void *proxy, double x, double y, double z
   float v[3];
   if (!comp || !sj_srv_phys_vel_safe(comp)) return -1;
   v[0] = (float)x; v[1] = (float)y; v[2] = (float)z;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_VEL))(comp, v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_vel))(comp, v);
   return 0;
 }
 
@@ -5393,7 +4827,7 @@ static int32_t sj_srv_dir_phys_stop(void *proxy)
   typedef void (*fn_t)(void *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp || !sj_srv_phys_vel_safe(comp)) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_STOP))(comp);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_stop))(comp);
   return 0;
 }
 
@@ -5402,7 +4836,7 @@ static int32_t sj_srv_dir_phys_set_damping(void *proxy, double d)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp || !sj_srv_phys_vel_safe(comp)) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_DAMP))(comp, (float)d);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_damp))(comp, (float)d);
   return 0;
 }
 
@@ -5418,8 +4852,8 @@ static int32_t sj_srv_dir_phys_teleport(void *proxy, double x, double y, double 
   tr = *(uint8_t **)(comp + 0x28);
   if (!sj_srv_setpos_safe(tr, comp, pos[0], pos[1], pos[2]))
     return -1; /* Opt 64A */
-  ((setpos_fn)(g_srv_base + SRV_RVA_FN_PHYS_SET_POS))(comp, pos, 1);
-  ((clrh_fn)(g_srv_base + SRV_RVA_FN_PHYS_CLR_HIST))(comp);
+  ((setpos_fn)(g_srv_base + g_srv_rvas->direct.fn_phys_set_pos))(comp, pos, 1);
+  ((clrh_fn)(g_srv_base + g_srv_rvas->direct.fn_phys_clr_hist))(comp);
   return 0;
 }
 
@@ -5428,7 +4862,7 @@ static int32_t sj_srv_dir_phys_set_cmask1(void *proxy, int32_t m)
   typedef void (*fn_t)(void *, uint16_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_CMASK))(comp, (uint16_t)m);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_cmask))(comp, (uint16_t)m);
   return 0;
 }
 
@@ -5437,7 +4871,7 @@ static int32_t sj_srv_dir_phys_coll_with(void *proxy, int32_t m)
   typedef void (*fn_t)(void *, uint16_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_CMASK))(
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_cmask))(
       comp, (uint16_t)(*(const uint16_t *)(comp + 0xac) | (uint16_t)m));
   return 0;
 }
@@ -5447,7 +4881,7 @@ static int32_t sj_srv_dir_phys_clr_collwith(void *proxy, int32_t m)
   typedef void (*fn_t)(void *, uint16_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_CMASK))(
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_cmask))(
       comp, (uint16_t)(*(const uint16_t *)(comp + 0xac) & (uint16_t)(~m)));
   return 0;
 }
@@ -5457,7 +4891,7 @@ static int32_t sj_srv_dir_phys_clr_cmask(void *proxy)
   typedef void (*fn_t)(void *, uint16_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_CMASK))(comp, 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_cmask))(comp, 0);
   return 0;
 }
 
@@ -5466,7 +4900,7 @@ static int32_t sj_srv_dir_phys_set_cgroup(void *proxy, int32_t g)
   typedef void (*fn_t)(void *, uint16_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_CGROUP))(comp, (uint16_t)g);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_cgroup))(comp, (uint16_t)g);
   return 0;
 }
 
@@ -5475,7 +4909,7 @@ static int32_t sj_srv_dir_phys_set_mass(void *proxy, double m)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_MASS))(comp, (float)m);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_mass))(comp, (float)m);
   return 0;
 }
 
@@ -5484,7 +4918,7 @@ static int32_t sj_srv_dir_phys_set_tmass0(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_TMASS0))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_tmass0))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -5493,7 +4927,7 @@ static int32_t sj_srv_dir_phys_set_collides(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_COLLIDES))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_collides))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -5502,7 +4936,7 @@ static int32_t sj_srv_dir_phys_set_active(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_ACTIVE))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_active))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -5511,7 +4945,7 @@ static int32_t sj_srv_dir_phys_set_dontrem(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_DONTREM))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_dontrem))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -5520,7 +4954,7 @@ static int32_t sj_srv_dir_phys_set_frict(void *proxy, double f)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_FRICT))(comp, (float)f);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_frict))(comp, (float)f);
   return 0;
 }
 
@@ -5529,7 +4963,7 @@ static int32_t sj_srv_dir_phys_set_restit(void *proxy, double r)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_RESTIT))(comp, (float)r);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_restit))(comp, (float)r);
   return 0;
 }
 
@@ -5538,7 +4972,7 @@ static int32_t sj_srv_dir_phys_clr_hist(void *proxy)
   typedef void (*fn_t)(void *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_CLR_HIST))(comp);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_clr_hist))(comp);
   return 0;
 }
 
@@ -5547,7 +4981,7 @@ static int32_t sj_srv_dir_phys_set_sphere(void *proxy, double r)
   typedef void (*fn_t)(void *, int32_t, float, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_SHAPE))(comp, 2, (float)r, 0.0f);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_shape))(comp, 2, (float)r, 0.0f);
   return 0;
 }
 
@@ -5556,7 +4990,7 @@ static int32_t sj_srv_dir_phys_set_capsule(void *proxy, double r, double h)
   typedef void (*fn_t)(void *, int32_t, float, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_SHAPE))(comp, 1, (float)r, (float)h);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_shape))(comp, 1, (float)r, (float)h);
   return 0;
 }
 
@@ -5565,7 +4999,7 @@ static int32_t sj_srv_dir_phys_set_cylinder(void *proxy, double r, double h)
   typedef void (*fn_t)(void *, int32_t, float, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PHYS_SET_SHAPE))(comp, 3, (float)r, (float)h);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_shape))(comp, 3, (float)r, (float)h);
   return 0;
 }
 
@@ -5577,7 +5011,7 @@ static int32_t sj_srv_dir_anim_play_r26(void *proxy, const char *anim, int32_t l
   SjMsvcHashedString hs = { 0, 0, NULL };
   if (!comp) return -1;
   hs.hash = sj_srv_strptr_klei_hash(anim);
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_PLAY))(comp, &hs, loop ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_play))(comp, &hs, loop ? 1 : 0);
   return 0;
 }
 
@@ -5587,7 +5021,7 @@ static int32_t sj_srv_dir_anim_push2(void *proxy, uint32_t hash, int32_t loop)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_PUSH))(comp, &hs, loop ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_push))(comp, &hs, loop ? 1 : 0);
   return 0;
 }
 
@@ -5597,7 +5031,7 @@ static int32_t sj_srv_dir_anim_set_build(void *proxy, uint32_t hash)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_BUILD))(comp, &hs);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_build))(comp, &hs);
   return 0;
 }
 
@@ -5607,7 +5041,7 @@ static int32_t sj_srv_dir_anim_build_has_sym(void *proxy, uint32_t hash)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  return ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_BUILDHASSYM))(comp, &hs) ? 1 : 0;
+  return ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_buildhassym))(comp, &hs) ? 1 : 0;
 }
 
 static int32_t sj_srv_dir_anim_set_bank(void *proxy, uint32_t hash)
@@ -5616,7 +5050,7 @@ static int32_t sj_srv_dir_anim_set_bank(void *proxy, uint32_t hash)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_BANK))(comp, &hs);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_bank))(comp, &hs);
   return 0;
 }
 
@@ -5627,7 +5061,7 @@ static int32_t sj_srv_dir_anim_set_bank_play(void *proxy, uint32_t bank_h, uint3
   SjMsvcHashedString hb = { bank_h, 0, NULL };
   SjMsvcHashedString ha = { anim_h, 0, NULL };
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_BANKPLAY))(comp, &hb, &ha, 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_bankplay))(comp, &hb, &ha, 0);
   return 0;
 }
 
@@ -5636,7 +5070,7 @@ static int32_t sj_srv_dir_anim_set_layer(void *proxy, int32_t layer)
   typedef void (*fn_t)(void *, int32_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_LAYER))(comp, layer);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_layer))(comp, layer);
   return 0;
 }
 
@@ -5658,7 +5092,7 @@ static int32_t sj_srv_dir_anim_set_scale(void *proxy, double sx, double sy)
   float s[2];
   if (!comp) return -1;
   s[0] = (float)sx; s[1] = (float)sy;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_SCALE))(comp, s);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_scale))(comp, s);
   return 0;
 }
 
@@ -5667,7 +5101,7 @@ static int32_t sj_srv_dir_anim_set_dtest(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_DTEST))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_dtest))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -5676,7 +5110,7 @@ static int32_t sj_srv_dir_anim_set_dwrite(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_DWRITE))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_dwrite))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -5685,7 +5119,7 @@ static int32_t sj_srv_dir_anim_set_dbias(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_DBIAS))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_dbias))(comp, (float)v);
   return 0;
 }
 
@@ -5695,7 +5129,7 @@ static int32_t sj_srv_dir_anim_hide(void *proxy, uint32_t hash)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_HIDE))(comp, &hs);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_hide))(comp, &hs);
   return 0;
 }
 
@@ -5705,7 +5139,7 @@ static int32_t sj_srv_dir_anim_show(void *proxy, uint32_t hash)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SHOW))(comp, &hs);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_show))(comp, &hs);
   return 0;
 }
 
@@ -5715,7 +5149,7 @@ static int32_t sj_srv_dir_anim_hide_sym(void *proxy, uint32_t hash)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_HIDE_SYM))(comp, &hs);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_hide_sym))(comp, &hs);
   return 0;
 }
 
@@ -5725,7 +5159,7 @@ static int32_t sj_srv_dir_anim_show_sym(void *proxy, uint32_t hash)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SHOW_SYM))(comp, &hs);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_show_sym))(comp, &hs);
   return 0;
 }
 
@@ -5734,7 +5168,7 @@ static int32_t sj_srv_dir_anim_pause(void *proxy)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_PAUSED))(comp, 1);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_paused))(comp, 1);
   return 0;
 }
 
@@ -5743,7 +5177,7 @@ static int32_t sj_srv_dir_anim_resume(void *proxy)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_PAUSED))(comp, 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_paused))(comp, 0);
   return 0;
 }
 
@@ -5753,7 +5187,7 @@ static int32_t sj_srv_dir_anim_set_pct(void *proxy, uint32_t hash, double pct)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_PCT))(comp, &hs, (float)pct);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_pct))(comp, &hs, (float)pct);
   return 0;
 }
 
@@ -5762,7 +5196,7 @@ static int32_t sj_srv_dir_anim_set_hue(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_HUE))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_hue))(comp, (float)v);
   return 0;
 }
 
@@ -5771,7 +5205,7 @@ static int32_t sj_srv_dir_anim_set_sat(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_SAT))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_sat))(comp, (float)v);
   return 0;
 }
 
@@ -5780,7 +5214,7 @@ static int32_t sj_srv_dir_anim_set_bri(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_BRI))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_bri))(comp, (float)v);
   return 0;
 }
 
@@ -5789,7 +5223,7 @@ static int32_t sj_srv_dir_anim_set_time(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_TIME))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_time))(comp, (float)v);
   return 0;
 }
 
@@ -5798,7 +5232,7 @@ static int32_t sj_srv_dir_anim_set_frame(void *proxy, int32_t f)
   typedef void (*fn_t)(void *, int32_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_FRAME))(comp, f);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_frame))(comp, f);
   return 0;
 }
 
@@ -5807,7 +5241,7 @@ static int32_t sj_srv_dir_anim_clr_allsym(void *proxy)
   typedef void (*fn_t)(void *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_CLR_ALLSYM))(comp);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_clr_allsym))(comp);
   return 0;
 }
 
@@ -5817,7 +5251,7 @@ static int32_t sj_srv_dir_anim_clr_sym(void *proxy, uint32_t hash)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_CLR_SYM))(comp, &hs);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_clr_sym))(comp, &hs);
   return 0;
 }
 
@@ -5828,7 +5262,7 @@ static int32_t sj_srv_dir_anim_set_finoff(void *proxy, int32_t v)
   if (!comp) return -1;
   if (v > 7) v = 7;
   if (v < -7) v = -7;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_FINOFF))(comp, (uint8_t)(int8_t)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_finoff))(comp, (uint8_t)(int8_t)v);
   return 0;
 }
 
@@ -5839,7 +5273,7 @@ static int32_t sj_srv_dir_anim_set_sortord(void *proxy, int32_t v)
   if (!comp) return -1;
   if (v > 3) v = 3;
   if (v < -3) v = -3;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_SORTORD))(comp, (uint8_t)(int8_t)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_sortord))(comp, (uint8_t)(int8_t)v);
   return 0;
 }
 
@@ -5862,7 +5296,7 @@ static int32_t sj_srv_dir_anim_set_orient1(void *proxy, int32_t o)
   typedef void (*fn_t)(void *, int32_t, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_ORIENT))(comp, o, 0.0f);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_orient))(comp, o, 0.0f);
   return 0;
 }
 
@@ -5871,7 +5305,7 @@ static int32_t sj_srv_dir_anim_clr_bloom(void *proxy)
   typedef void (*fn_t)(void *, const char *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_BLOOM))(comp, NULL);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_bloom))(comp, NULL);
   return 0;
 }
 
@@ -5880,7 +5314,7 @@ static int32_t sj_srv_dir_anim_set_bloom(void *proxy, const char *s)
   typedef void (*fn_t)(void *, const char *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp || !s) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_BLOOM))(comp, s);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_bloom))(comp, s);
   return 0;
 }
 
@@ -5889,7 +5323,7 @@ static int32_t sj_srv_dir_anim_set_haunted(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_HAUNTED))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_haunted))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -5898,7 +5332,7 @@ static int32_t sj_srv_dir_anim_set_lightovr(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_LIGHTOVR))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_lightovr))(comp, (float)v);
   return 0;
 }
 
@@ -5909,7 +5343,7 @@ static int32_t sj_srv_dir_anim_set_floatp(void *proxy, double a, double b, doubl
   float v[3];
   if (!comp) return -1;
   v[0] = (float)a; v[1] = (float)b; v[2] = (float)c;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_FLOATP))(comp, v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_floatp))(comp, v);
   return 0;
 }
 
@@ -5918,7 +5352,7 @@ static int32_t sj_srv_dir_anim_use_ptfilt(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_USE_PTFILT))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_use_ptfilt))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -5943,7 +5377,7 @@ static int32_t sj_srv_dir_anim_make_fdirty(void *proxy)
   typedef void (*fn_t)(void *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_MAKE_FDIRTY))(comp);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_make_fdirty))(comp);
   return 0;
 }
 
@@ -5954,7 +5388,7 @@ static int32_t sj_srv_dir_net_get_age(void *proxy, double *out)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   uint8_t *cli;
   if (!comp) return -1;
-  cli = ((fn_t)(g_srv_base + SRV_RVA_FN_NET_GET_CLIENT))(comp);
+  cli = ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_net_get_client))(comp);
   out[0] = cli ? (double)(*(const uint16_t *)(cli + 0x246)) : 0.0;
   return 1;
 }
@@ -5964,7 +5398,7 @@ static double sj_srv_dir_map_get_tile_xy(void *proxy, int32_t tx, int32_t ty)
   typedef uint16_t (*fn_t)(void *, int32_t, int32_t);
   uint8_t *comp = *(uint8_t **)((uint8_t *)proxy + 0x08);
   if (!comp) return 0.0;
-  return (double)((fn_t)(g_srv_base + SRV_RVA_FN_MAP_GET_TILE_XY))(comp, tx, ty);
+  return (double)((fn_t)(g_srv_base + g_srv_rvas->direct.fn_map_get_tile_xy))(comp, tx, ty);
 }
 
 static int32_t sj_srv_dir_sim_get_statick(void *proxy, double *out)
@@ -5997,14 +5431,14 @@ static int32_t sj_srv_dir_sim_get_ambcol(void *proxy, double *out3)
 
 static int32_t sj_srv_dir_np_is_server(void *proxy)
 {
-  const uint8_t *nm = *(const uint8_t *const *)(g_srv_base + SRV_RVA_G_NETMGR);
+  const uint8_t *nm = *(const uint8_t *const *)(g_srv_base + g_srv_rvas->g_netmgr);
   (void)proxy;
   return (nm && nm[0x309] != 0) ? 1 : 0;
 }
 
 static int32_t sj_srv_dir_np_is_client(void *proxy)
 {
-  const uint8_t *nm = *(const uint8_t *const *)(g_srv_base + SRV_RVA_G_NETMGR);
+  const uint8_t *nm = *(const uint8_t *const *)(g_srv_base + g_srv_rvas->g_netmgr);
   (void)proxy;
   return (nm && nm[0x308] != 0) ? 1 : 0;
 }
@@ -6015,12 +5449,25 @@ static int32_t sj_srv_dir_np_const_true(void *proxy)
   return 1;
 }
 
+static int32_t sj_srv_dir_np_const_false(void *proxy)
+{
+  (void)proxy;
+  return 0;
+}
+
+static int32_t sj_srv_dir_np_client_is_hosting(void *proxy)
+{
+  const uint8_t *nm = *(const uint8_t *const *)(g_srv_base + g_srv_rvas->g_netmgr);
+  (void)proxy;
+  return (nm && *(void *const *)(nm + g_srv_rvas->np_is_hosting_off) != NULL) ? 1 : 0;
+}
+
 static inline const uint8_t *sj_srv_netmgr_listing(void)
 {
   typedef const uint8_t *(*fn_t)(const void *);
-  const void *nm = *(void *const *)(g_srv_base + SRV_RVA_G_NETMGR);
+  const void *nm = *(void *const *)(g_srv_base + g_srv_rvas->g_netmgr);
   if (!nm) return NULL;
-  return ((fn_t)(g_srv_base + SRV_RVA_FN_NETMGR_LISTING))(nm);
+  return ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_netmgr_listing))(nm);
 }
 
 static int32_t sj_srv_dir_np_get_pvp(void *proxy)
@@ -6059,7 +5506,7 @@ static int32_t sj_srv_dir_light_enable(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_LIGHT_ENABLE))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_light_enable))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -6075,7 +5522,7 @@ static int32_t sj_srv_dir_light_set_rad(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_LIGHT_SET_RAD))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_light_set_rad))(comp, (float)v);
   return 0;
 }
 
@@ -6092,7 +5539,7 @@ static int32_t sj_srv_dir_light_set_falloff(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_LIGHT_SET_FALLOFF))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_light_set_falloff))(comp, (float)v);
   return 0;
 }
 
@@ -6109,7 +5556,7 @@ static int32_t sj_srv_dir_light_set_intens(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_LIGHT_SET_INTENS))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_light_set_intens))(comp, (float)v);
   return 0;
 }
 
@@ -6128,8 +5575,8 @@ static int32_t sj_srv_dir_light_set_colour(void *proxy, double r, double g, doub
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   uint32_t col = 0;
   if (!comp) return -1;
-  ((col_ctor_fn)(g_srv_base + SRV_RVA_FN_COLOR4_CTOR))(&col, (float)r, (float)g, (float)b, 1.0f);
-  ((setcol_fn)(g_srv_base + SRV_RVA_FN_LIGHT_SET_COLOUR))(comp, &col);
+  ((col_ctor_fn)(g_srv_base + g_srv_rvas->direct.fn_color4_ctor))(&col, (float)r, (float)g, (float)b, 1.0f);
+  ((setcol_fn)(g_srv_base + g_srv_rvas->direct.fn_light_set_colour))(comp, &col);
   return 0;
 }
 
@@ -6138,7 +5585,7 @@ static int32_t sj_srv_dir_light_en_climod(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_LIGHT_EN_CLIMOD))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_light_en_climod))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -6154,7 +5601,7 @@ static int32_t sj_srv_dir_lw_time_in_light(void *proxy, double *out)
   typedef float (*fn_t)(void *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  out[0] = (double)((fn_t)(g_srv_base + SRV_RVA_FN_LW_TIME_IN_LIGHT))(comp);
+  out[0] = (double)((fn_t)(g_srv_base + g_srv_rvas->direct.fn_lw_time_in_light))(comp);
   return 1;
 }
 
@@ -6163,7 +5610,7 @@ static int32_t sj_srv_dir_lw_time_in_dark(void *proxy, double *out)
   typedef float (*fn_t)(void *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  out[0] = (double)((fn_t)(g_srv_base + SRV_RVA_FN_LW_TIME_IN_DARK))(comp);
+  out[0] = (double)((fn_t)(g_srv_base + g_srv_rvas->direct.fn_lw_time_in_dark))(comp);
   return 1;
 }
 
@@ -6172,7 +5619,7 @@ static int32_t sj_srv_dir_ds_set_size(void *proxy, double w, double h)
   typedef void (*fn_t)(void *, float, float);
   uint8_t *comp = *(uint8_t **)((uint8_t *)proxy + 0x08);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_DS_SET_SIZE))(comp, (float)w, (float)h);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_ds_set_size))(comp, (float)w, (float)h);
   return 0;
 }
 
@@ -6181,7 +5628,7 @@ static int32_t sj_srv_dir_ds_enable(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = *(uint8_t **)((uint8_t *)proxy + 0x08);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_DS_ENABLE))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_ds_enable))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -6190,7 +5637,7 @@ static int32_t sj_srv_dir_mm_set_icon(void *proxy, const char *s)
   typedef void (*fn_t)(void *, const char *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp || !s) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_MM_SET_ICON))(comp, s);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_mm_set_icon))(comp, s);
   return 0;
 }
 
@@ -6199,7 +5646,7 @@ static int32_t sj_srv_dir_mm_set_prio(void *proxy, int32_t p)
   typedef void (*fn_t)(void *, int32_t);
   uint8_t *comp = *(uint8_t **)((uint8_t *)proxy + 0x08);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_MM_SET_PRIO))(comp, p);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_mm_set_prio))(comp, p);
   return 0;
 }
 
@@ -6208,7 +5655,7 @@ static int32_t sj_srv_dir_mm_set_enabled(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = *(uint8_t **)((uint8_t *)proxy + 0x08);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_MM_SET_ENABLED))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_mm_set_enabled))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -6218,7 +5665,7 @@ static int32_t sj_srv_dir_snd_kill(void *proxy, uint32_t hash)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_SND_KILL))(comp, &hs);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_snd_kill))(comp, &hs);
   return 0;
 }
 
@@ -6227,7 +5674,7 @@ static int32_t sj_srv_dir_snd_killall(void *proxy)
   typedef void (*fn_t)(void *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_SND_KILLALL))(comp);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_snd_killall))(comp);
   return 0;
 }
 
@@ -6240,11 +5687,11 @@ static int32_t sj_srv_dir_snd_play_r27(void *proxy, const char *ev_str,
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp || !ev_str) return -1;
   if (!name_str || name_str[0] == '\0') {
-    ((fn1_t)(g_srv_base + SRV_RVA_FN_SND_PLAY1))(comp, ev_str, NULL, 1.0f, 0u);
+    ((fn1_t)(g_srv_base + g_srv_rvas->direct.fn_snd_play1))(comp, ev_str, NULL, 1.0f, 0u);
   } else {
     SjMsvcHashedString hs = { 0, 0, NULL };
-    ((hs_ctor_t)(g_srv_base + SRV_RVA_FN_HS_CTOR))(&hs, name_str);
-    ((fn2_t)(g_srv_base + SRV_RVA_FN_SND_PLAY2))(comp, &hs, ev_str, 1.0f, 0u);
+    ((hs_ctor_t)(g_srv_base + g_srv_rvas->direct.fn_hs_ctor))(&hs, name_str);
+    ((fn2_t)(g_srv_base + g_srv_rvas->direct.fn_snd_play2))(comp, &hs, ev_str, 1.0f, 0u);
   }
   return 0;
 }
@@ -6255,7 +5702,7 @@ static int32_t sj_srv_dir_snd_set_vol(void *proxy, uint32_t hash, double vol)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_SND_SET_VOL))(comp, &hs, (float)vol);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_snd_set_vol))(comp, &hs, (float)vol);
   return 0;
 }
 
@@ -6265,7 +5712,7 @@ static int32_t sj_srv_dir_snd_playing(void *proxy, uint32_t hash)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   SjMsvcHashedString hs = { hash, 0, NULL };
   if (!comp) return -1;
-  return ((fn_t)(g_srv_base + SRV_RVA_FN_SND_PLAYING))(comp, &hs) ? 1 : 0;
+  return ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_snd_playing))(comp, &hs) ? 1 : 0;
 }
 
 static int32_t sj_srv_dir_snd_set_mute(void *proxy, int32_t b)
@@ -6273,7 +5720,7 @@ static int32_t sj_srv_dir_snd_set_mute(void *proxy, int32_t b)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_SND_SET_MUTE))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_snd_set_mute))(comp, b ? 1 : 0);
   return 0;
 }
 
@@ -6282,7 +5729,7 @@ static int32_t sj_srv_dir_fol_set_offset(void *proxy, double x, double y, double
   typedef void (*fn_t)(void *, float, float, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_FOL_SET_OFFSET))(comp, (float)x, (float)y, (float)z);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_fol_set_offset))(comp, (float)x, (float)y, (float)z);
   return 0;
 }
 
@@ -6291,7 +5738,7 @@ static int32_t sj_srv_dir_fol_stop(void *proxy)
   typedef void (*fn_t)(void *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_FOL_STOP))(comp);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_fol_stop))(comp);
   return 0;
 }
 
@@ -6300,7 +5747,7 @@ static int32_t sj_srv_dir_fol_is_following(void *proxy)
   typedef uint8_t (*fn_t)(void *);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  return ((fn_t)(g_srv_base + SRV_RVA_FN_FOL_IS_FOLLOWING))(comp) ? 1 : 0;
+  return ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_fol_is_following))(comp) ? 1 : 0;
 }
 
 /* --- Scalar NetVar Direct-Bridge leaves (10 classes x 3 = 30) --- */
@@ -6429,7 +5876,7 @@ static int32_t sj_srv_dir_lw_set_lthresh(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return 0;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_LW_SET_LTHRESH))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_lw_set_lthresh))(comp, (float)v);
   return 0;
 }
 static int32_t sj_srv_dir_lw_set_dthresh(void *proxy, double v)
@@ -6437,7 +5884,7 @@ static int32_t sj_srv_dir_lw_set_dthresh(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return 0;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_LW_SET_DTHRESH))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_lw_set_dthresh))(comp, (float)v);
   return 0;
 }
 static int32_t sj_srv_dir_lw_set_mthresh(void *proxy, double v)
@@ -6445,7 +5892,7 @@ static int32_t sj_srv_dir_lw_set_mthresh(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return 0;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_LW_SET_MTHRESH))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_lw_set_mthresh))(comp, (float)v);
   return 0;
 }
 static int32_t sj_srv_dir_light_get_calcrad(void *proxy, double *out)
@@ -6531,7 +5978,7 @@ static int32_t sj_srv_dir_gc_on_creep(void *proxy, double x, double y, double z)
   float pos[3];
   if (!gc) return -1;
   pos[0] = (float)x; pos[1] = (float)y; pos[2] = (float)z;
-  return ((fn_t)(g_srv_base + SRV_RVA_FN_GC_ON_CREEP))(gc, pos) ? 1 : 0;
+  return ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_gc_on_creep))(gc, pos) ? 1 : 0;
 }
 static int32_t sj_srv_dir_rm_is_on_road(void *proxy, double x, double y, double z)
 {
@@ -6540,7 +5987,7 @@ static int32_t sj_srv_dir_rm_is_on_road(void *proxy, double x, double y, double 
   float pos[3];
   if (!rm) return -1;
   pos[0] = (float)x; pos[1] = (float)y; pos[2] = (float)z;
-  return ((fn_t)(g_srv_base + SRV_RVA_FN_RM_IS_ON_ROAD))(rm, pos) ? 1 : 0;
+  return ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_rm_is_on_road))(rm, pos) ? 1 : 0;
 }
 static int32_t sj_srv_dir_pf_has_wall(void *proxy, double x, double y, double z)
 {
@@ -6551,8 +5998,8 @@ static int32_t sj_srv_dir_pf_has_wall(void *proxy, double x, double y, double z)
   int32_t tile[2] = {0, 0};
   if (!pf) return -1;
   pos[0] = (float)x; pos[1] = (float)y; pos[2] = (float)z;
-  ((w2t_fn)(g_srv_base + SRV_RVA_PF_WORLD_TO_TILE))(pf, pos, tile);
-  return ((hw_fn)(g_srv_base + SRV_RVA_FN_PF_HAS_WALL))(pf, tile) ? 1 : 0;
+  ((w2t_fn)(g_srv_base + g_srv_rvas->proxies.pf_world_to_tile))(pf, pos, tile);
+  return ((hw_fn)(g_srv_base + g_srv_rvas->direct.fn_pf_has_wall))(pf, tile) ? 1 : 0;
 }
 static int32_t sj_srv_dir_pf_get_status(void *proxy, int32_t handle, double *out)
 {
@@ -6560,7 +6007,7 @@ static int32_t sj_srv_dir_pf_get_status(void *proxy, int32_t handle, double *out
   void *pf = *(void **)((uint8_t *)proxy + 0x08);
   int32_t st = 2;
   if (!pf) return -1;
-  if (!((fn_t)(g_srv_base + SRV_RVA_FN_PF_GET_STATUS))(pf, handle, &st))
+  if (!((fn_t)(g_srv_base + g_srv_rvas->direct.fn_pf_get_status))(pf, handle, &st))
     return 0;
   out[0] = (double)st;
   return 1;
@@ -6570,7 +6017,7 @@ static int32_t sj_srv_dir_pf_kill_search(void *proxy, int32_t handle)
   typedef void (*fn_t)(void *, int32_t);
   void *pf = *(void **)((uint8_t *)proxy + 0x08);
   if (!pf) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_PF_KILL_SEARCH))(pf, handle);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_pf_kill_search))(pf, handle);
   return 0;
 }
 static int32_t sj_srv_dir_map_is_notvalid(void *proxy, double x, double y, double z)
@@ -6580,7 +6027,7 @@ static int32_t sj_srv_dir_map_is_notvalid(void *proxy, double x, double y, doubl
   float pos[3];
   if (!comp) return 2;
   pos[0] = (float)x; pos[1] = (float)y; pos[2] = (float)z;
-  return ((fn_t)(g_srv_base + SRV_RVA_FN_MAP_IS_NOTVALID))(comp, pos) ? 1 : 0;
+  return ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_map_is_notvalid))(comp, pos) ? 1 : 0;
 }
 static double sj_srv_dir_map_get_nodeid_pt(void *proxy, double x, double y, double z)
 {
@@ -6589,14 +6036,14 @@ static double sj_srv_dir_map_get_nodeid_pt(void *proxy, double x, double y, doub
   float pos[3];
   if (!map) return 0.0;
   pos[0] = (float)x; pos[1] = (float)y; pos[2] = (float)z;
-  return (double)((fn_t)(g_srv_base + SRV_RVA_FN_MAP_GET_NODEID_PT))(map, pos);
+  return (double)((fn_t)(g_srv_base + g_srv_rvas->direct.fn_map_get_nodeid_pt))(map, pos);
 }
 static double sj_srv_dir_map_get_tilenode(void *proxy, int32_t tx, int32_t ty)
 {
   typedef uint16_t (*fn_t)(void *, int32_t, int32_t);
   void *map = *(void **)((uint8_t *)proxy + 0x08);
   if (!map) return 0.0;
-  return (double)((fn_t)(g_srv_base + SRV_RVA_FN_MAP_GET_TILENODE))(map, tx, ty);
+  return (double)((fn_t)(g_srv_base + g_srv_rvas->direct.fn_map_get_tilenode))(map, tx, ty);
 }
 static double sj_srv_dir_map_get_island(void *proxy, double x, double y, double z)
 {
@@ -6609,7 +6056,7 @@ static int32_t sj_srv_dir_net_get_uflags(void *proxy, double *out)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   const uint8_t *ct;
   if (!comp) return 0;
-  ct = ((fn_t)(g_srv_base + SRV_RVA_FN_NET_GET_CLIENT))(comp);
+  ct = ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_net_get_client))(comp);
   out[0] = ct ? (double)ct[0x244] : 0.0;
   return 1;
 }
@@ -6619,7 +6066,7 @@ static int32_t sj_srv_dir_net_is_admin(void *proxy)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   const uint8_t *ct;
   if (!comp) return 2;
-  ct = ((fn_t)(g_srv_base + SRV_RVA_FN_NET_GET_CLIENT))(comp);
+  ct = ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_net_get_client))(comp);
   return (ct && ct[0x248] != 0u) ? 1 : 0;
 }
 static int32_t sj_srv_dir_net_is_consec(void *proxy)
@@ -6628,7 +6075,7 @@ static int32_t sj_srv_dir_net_is_consec(void *proxy)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   const uint8_t *ct;
   if (!comp) return 2;
-  ct = ((fn_t)(g_srv_base + SRV_RVA_FN_NET_GET_CLIENT))(comp);
+  ct = ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_net_get_client))(comp);
   return (ct && ct[0x350] != 0u) ? 1 : 0;
 }
 static int32_t sj_srv_dir_net_is_friends(void *proxy)
@@ -6637,7 +6084,7 @@ static int32_t sj_srv_dir_net_is_friends(void *proxy)
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   const uint8_t *ct;
   if (!comp) return 2;
-  ct = ((fn_t)(g_srv_base + SRV_RVA_FN_NET_GET_CLIENT))(comp);
+  ct = ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_net_get_client))(comp);
   return (ct && ct[0x351] != 0u) ? 1 : 0;
 }
 static int32_t sj_srv_dir_net_is_borrowed(void *proxy)
@@ -6688,7 +6135,7 @@ static int32_t sj_srv_dir_tr_set_on_platform(void *proxy, int32_t on_plat)
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_TR_SET_ON_PLAT))(comp, on_plat ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_tr_set_on_plat))(comp, on_plat ? 1 : 0);
   return 0;
 }
 
@@ -6755,7 +6202,7 @@ static int32_t sj_srv_dir_anim_ovr_shade(void *proxy, double v)
   typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_OVR_SHADE))(comp, (float)v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_ovr_shade))(comp, (float)v);
   return 0;
 }
 
@@ -6766,7 +6213,7 @@ static int32_t sj_srv_dir_anim_set_erosion(void *proxy, double a, double b, doub
   float v[3];
   if (!comp) return -1;
   v[0] = (float)a; v[1] = (float)b; v[2] = (float)c;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_EROSION))(comp, v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_erosion))(comp, v);
   return 0;
 }
 
@@ -6777,7 +6224,7 @@ static int32_t sj_srv_dir_anim_set_hat_off(void *proxy, double x, double y)
   float v[2];
   if (!comp) return -1;
   v[0] = (float)x; v[1] = (float)y;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_HAT_OFF))(comp, v);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_hat_off))(comp, v);
   return 0;
 }
 
@@ -6849,7 +6296,7 @@ static int32_t sj_srv_dir_snd_set_param_r27(void *proxy, const char *name_str,
   SjMsvcHashedString hs = { 0, 0, NULL };
   if (!comp || !name_str || !param_str) return -1;
   hs.hash = sj_srv_string_hash(name_str);
-  ((fn_t)(g_srv_base + SRV_RVA_FN_SND_SETPARAM))(comp, &hs, param_str, (float)val);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_snd_setparam))(comp, &hs, param_str, (float)val);
   return 0;
 }
 
@@ -6866,7 +6313,7 @@ static int32_t sj_srv_dir_anim_set_csbo_r27(void *proxy, const char *s1,
   h1.hash = sj_srv_string_hash(s1);
   h2.hash = sj_srv_string_hash(s2);
   h3.hash = sj_srv_string_hash(s3);
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ANIM_SET_CSBO))(comp, &h1, &h2, &h3);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_csbo))(comp, &h1, &h2, &h3);
   return 0;
 }
 
@@ -6887,7 +6334,7 @@ static int32_t sj_srv_dir_ent_retire_r27(void *proxy)
           *(void *const *)(ent + 0x88), *(void *const *)(ent + 0x90),
           *(void *const *)(ent + 0xd8), *(void *const *)(ent + 0xe0)))
     return -1;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_ENT_RETIRE))(ent);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_ent_retire))(ent);
   return 0;
 }
 
@@ -6909,7 +6356,7 @@ static int32_t sj_srv_dir_ent_set_parent_r28(void *self_proxy, void *parent_prox
                                    ent[0x1c6], ent[0x1c4], has_children);
   if (dec <= 0)
     return dec; /* 0 = no-op, -1 = clean pre-mutation bailout */
-  ((fn_t)(g_srv_base + SRV_RVA_ENT_SET_PARENT_CPP))(ent, parent_ent, 0u);
+  ((fn_t)(g_srv_base + g_srv_rvas->proxies.ent_set_parent_cpp))(ent, parent_ent, 0u);
   return 0;
 }
 
@@ -6923,7 +6370,7 @@ static int32_t sj_srv_dir_map_get_tile_center_w6(void *proxy, double x,
   if (!map) return -1;
   pos[0] = (float)x; pos[1] = 0.0f; pos[2] = (float)z;
   res[0] = 0.0f; res[1] = 0.0f;
-  ((fn_t)(g_srv_base + SRV_RVA_FN_MAP_GET_TCENTER3))(map, pos, res);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_map_get_tcenter3))(map, pos, res);
   out[0] = (double)res[0];
   out[1] = 0.0;
   out[2] = (double)res[1];
@@ -6938,7 +6385,7 @@ static int32_t sj_srv_dir_map_tile_visited_w6(void *proxy, double tx, double ty)
   /* Exact bounds check matching 0x06d8f3..0x06d919: (-1.0 < tx < 2147483647.0). */
   if (!(tx > -1.0 && tx < 2147483647.0 && ty > -1.0 && ty < 2147483647.0))
     return 0;
-  return ((fn_t)(g_srv_base + SRV_RVA_FN_MAP_TILE_VISITED))(map, (int32_t)tx, (int32_t)ty) ? 1 : 0;
+  return ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_map_tile_visited))(map, (int32_t)tx, (int32_t)ty) ? 1 : 0;
 }
 
 static int32_t sj_srv_dir_pf_has_hoppable_w6(void *proxy, double x, double y, double z)
@@ -6950,8 +6397,8 @@ static int32_t sj_srv_dir_pf_has_hoppable_w6(void *proxy, double x, double y, do
   uint64_t cell = 0ULL;
   if (!pf) return -1;
   pos[0] = (float)x; pos[1] = (float)y; pos[2] = (float)z;
-  ((pos2cell_fn)(g_srv_base + SRV_RVA_FN_PF_POS_TO_CELL))(pf, pos, &cell);
-  return ((cell_fn)(g_srv_base + SRV_RVA_FN_PF_HAS_HOPPABLE))(pf, &cell) ? 1 : 0;
+  ((pos2cell_fn)(g_srv_base + g_srv_rvas->direct.fn_pf_pos_to_cell))(pf, pos, &cell);
+  return ((cell_fn)(g_srv_base + g_srv_rvas->direct.fn_pf_has_hoppable))(pf, &cell) ? 1 : 0;
 }
 
 static int32_t sj_srv_dir_pf_add_wall_w6(void *proxy, double x, double y, double z)
@@ -6963,8 +6410,8 @@ static int32_t sj_srv_dir_pf_add_wall_w6(void *proxy, double x, double y, double
   uint64_t cell = 0ULL;
   if (!pf) return -1;
   pos[0] = (float)x; pos[1] = (float)y; pos[2] = (float)z;
-  ((pos2cell_fn)(g_srv_base + SRV_RVA_FN_PF_POS_TO_CELL))(pf, pos, &cell);
-  ((wall_fn)(g_srv_base + SRV_RVA_FN_PF_ADD_WALL))(pf, &cell);
+  ((pos2cell_fn)(g_srv_base + g_srv_rvas->direct.fn_pf_pos_to_cell))(pf, pos, &cell);
+  ((wall_fn)(g_srv_base + g_srv_rvas->direct.fn_pf_add_wall))(pf, &cell);
   return 0;
 }
 
@@ -6977,8 +6424,8 @@ static int32_t sj_srv_dir_pf_rem_wall_w6(void *proxy, double x, double y, double
   uint64_t cell = 0ULL;
   if (!pf) return -1;
   pos[0] = (float)x; pos[1] = (float)y; pos[2] = (float)z;
-  ((pos2cell_fn)(g_srv_base + SRV_RVA_FN_PF_POS_TO_CELL))(pf, pos, &cell);
-  ((wall_fn)(g_srv_base + SRV_RVA_FN_PF_REM_WALL))(pf, &cell);
+  ((pos2cell_fn)(g_srv_base + g_srv_rvas->direct.fn_pf_pos_to_cell))(pf, pos, &cell);
+  ((wall_fn)(g_srv_base + g_srv_rvas->direct.fn_pf_rem_wall))(pf, &cell);
   return 0;
 }
 
@@ -6995,7 +6442,7 @@ static int32_t sj_srv_dir_ent_can_predict_w6(void *proxy)
   typedef uint8_t (*fn_t)(void *ent);
   uint8_t *ent = sj_srv_ent_resolve(proxy);
   if (!ent) return 0;
-  return ((fn_t)(g_srv_base + SRV_RVA_FN_ENT_CAN_PRED_MVMT))(ent) ? 1 : 0;
+  return ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_ent_can_pred_mvmt))(ent) ? 1 : 0;
 }
 
 /* --- Opt 24 (Opt 74E-1): Wave 7 SJ_DRET_NUM2 Map Direct-Bridge Leaves (+2 -> 245 total) --- */
@@ -7022,7 +6469,7 @@ static int32_t sj_srv_dir_map_get_tile_coords_w7(void *proxy, double x,
   if (!map) return -1;
   pos[0] = (float)x; pos[1] = 0.0f; pos[2] = (float)z;
   res[0] = 0.0f; res[1] = 0.0f;
-  ((map_tcoords_fn)(g_srv_base + SRV_RVA_FN_MAP_GET_TCOORDS))(map, res, pos);
+  ((map_tcoords_fn)(g_srv_base + g_srv_rvas->direct.fn_map_get_tcoords))(map, res, pos);
   sj_srv_map_tile_coords_pack(res[0], res[1], out);
   return 0;
 }
@@ -7036,7 +6483,7 @@ static int32_t sj_srv_dir_map_get_tile_xy_w7(void *proxy, double x,
   int32_t tx = 0, ty = 0;
   if (!map) return -1;
   pos[0] = (float)x; pos[1] = 0.0f; pos[2] = (float)z;
-  ((map_txy_fn)(g_srv_base + SRV_RVA_FN_MAP_GET_TXY))(map, pos, &tx, &ty);
+  ((map_txy_fn)(g_srv_base + g_srv_rvas->direct.fn_map_get_txy))(map, pos, &tx, &ty);
   sj_srv_map_tile_xy_pack(tx, ty, out);
   return 0;
 }
@@ -7054,7 +6501,7 @@ static double sj_srv_dir_sim_get_realtime_w8(void *proxy)
   typedef int32_t (*clock_fn_t)(void);
   (void)proxy;
   {
-    clock_fn_t cfn = *(const clock_fn_t *)(g_srv_base + SRV_RVA_IAT_CLOCK);
+    clock_fn_t cfn = *(const clock_fn_t *)(g_srv_base + g_srv_rvas->direct.iat_clock);
     int32_t c = cfn();
     int32_t sec = (int32_t)((float)c / 1000.0f);
     return (double)(sec * 1000);
@@ -7065,7 +6512,7 @@ static int32_t sj_srv_dir_phys_clr_local_cmask_w8(void *proxy)
 {
   typedef void (*fn_t)(void *, uint16_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
-  if (comp) ((fn_t)(g_srv_base + SRV_RVA_PHYS_SET_COLLIDES_CPP))(comp, 0xffffu);
+  if (comp) ((fn_t)(g_srv_base + g_srv_rvas->bullet.phys_set_collides_cpp))(comp, 0xffffu);
   return 0;
 }
 
@@ -7073,7 +6520,7 @@ static int32_t sj_srv_dir_phys_set_local_cmask_w8(void *proxy, int32_t mask)
 {
   typedef void (*fn_t)(void *, uint16_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
-  if (comp) ((fn_t)(g_srv_base + SRV_RVA_PHYS_SET_COLLIDES_CPP))(comp, (uint16_t)mask);
+  if (comp) ((fn_t)(g_srv_base + g_srv_rvas->bullet.phys_set_collides_cpp))(comp, (uint16_t)mask);
   return 0;
 }
 
@@ -7087,7 +6534,7 @@ static int32_t sj_srv_dir_pf_get_tile_idx_w8(void *proxy, double x,
   int32_t res[2] = { 0, 0 };
   if (!pf) return -1;
   pos[0] = (float)x; pos[1] = 0.0f; pos[2] = (float)z;
-  ((pf_pos2cell_fn)(g_srv_base + SRV_RVA_FN_PF_POS_TO_CELL))(pf, pos, res);
+  ((pf_pos2cell_fn)(g_srv_base + g_srv_rvas->direct.fn_pf_pos_to_cell))(pf, pos, res);
   sj_srv_map_tile_xy_pack(res[0], res[1], out);
   return 0;
 }
@@ -7106,7 +6553,7 @@ static int32_t sj_srv_dir_map_get_size_w8(void *proxy, double *out)
 static int32_t sj_srv_dir_nv_ent_set_nil_r28(void *nv_ptr, const char *opt_str)
 {
   uint8_t *nv = (uint8_t *)nv_ptr;
-  if (opt_str != NULL || *(const uintptr_t *)nv != (g_srv_base + SRV_RVA_NV_VTBL_ENTITY))
+  if (opt_str != NULL || *(const uintptr_t *)nv != (g_srv_base + g_srv_rvas->luna[SJ_WIN64_LUNA_NV_ENTITY].vtbl_rva))
     return -1;
   if (*(const uint64_t *)(nv + 0x40) != UINT64_MAX) {
     *(uint64_t *)(nv + 0x40) = UINT64_MAX;
@@ -7120,7 +6567,7 @@ static int32_t sj_srv_dir_nv_ent_set_nil_r28(void *nv_ptr, const char *opt_str)
 static int32_t sj_srv_dir_nv_ent_set_local_nil_r28(void *nv_ptr, const char *opt_str)
 {
   uint8_t *nv = (uint8_t *)nv_ptr;
-  if (opt_str != NULL || *(const uintptr_t *)nv != (g_srv_base + SRV_RVA_NV_VTBL_ENTITY))
+  if (opt_str != NULL || *(const uintptr_t *)nv != (g_srv_base + g_srv_rvas->luna[SJ_WIN64_LUNA_NV_ENTITY].vtbl_rva))
     return -1;
   *(uint64_t *)(nv + 0x40) = UINT64_MAX;
   if (nv[0x08] != 0x0bu)
@@ -7162,13 +6609,13 @@ static void *sj_srv_dir_sim_create_entity_r28(void *sim_proxy, lua_State *L)
 
   /* Pre-allocate EntityProxy (0x18B), GCudata*, and 1-KV { Entity = ud } BEFORE
      mutating C++ cEntityManager state (100% pre-mutation zero-throw safe!). */
-  proxy = (uint8_t *)((klei_alloc_fn)(g_srv_base + SRV_RVA_FN_KLEI_ALLOC))(0x18u);
+  proxy = (uint8_t *)((klei_alloc_fn)(g_srv_base + g_srv_rvas->direct.fn_klei_alloc))(0x18u);
   if (!proxy)
     return NULL;
 
   ud_gc = starvejit_newuserdata_mt_nothrow(L, 0x18u, g_srv_ent_mt_ref, (void **)&ud_pay);
   if (!ud_gc || !ud_pay) {
-    ((klei_free_fn)(g_srv_base + SRV_RVA_KLEI_FREE))(proxy);
+    ((klei_free_fn)(g_srv_base + g_srv_rvas->spatial.klei_free))(proxy);
     return NULL;
   }
   *(void **)(ud_pay + 0x00) = NULL;
@@ -7178,25 +6625,25 @@ static void *sj_srv_dir_sim_create_entity_r28(void *sim_proxy, lua_State *L)
 
   ent_tab = starvejit_tab_new_1kv_nothrow(L, key, ud_gc);
   if (!ent_tab) {
-    ((klei_free_fn)(g_srv_base + SRV_RVA_KLEI_FREE))(proxy);
+    ((klei_free_fn)(g_srv_base + g_srv_rvas->spatial.klei_free))(proxy);
     return NULL;
   }
 
-  ent = (uint8_t *)((em_create_fn)(g_srv_base + SRV_RVA_FN_EM_CREATE_ENT))(em, 0u);
+  ent = (uint8_t *)((em_create_fn)(g_srv_base + g_srv_rvas->direct.fn_em_create_ent))(em, 0u);
   if (!ent) {
-    ((klei_free_fn)(g_srv_base + SRV_RVA_KLEI_FREE))(proxy);
+    ((klei_free_fn)(g_srv_base + g_srv_rvas->spatial.klei_free))(proxy);
     return NULL;
   }
 
-  ((eproxy_ctor_fn)(g_srv_base + SRV_RVA_FN_ENT_PROXY_CTOR))(proxy, ent);
+  ((eproxy_ctor_fn)(g_srv_base + g_srv_rvas->direct.fn_ent_proxy_ctor))(proxy, ent);
   guid = *(const uint32_t *)(ent + 0x08);
 
   *(void **)(ud_pay + 0x00) = proxy;
-  *(void **)(ud_pay + 0x08) = (void *)(g_srv_base + SRV_RVA_LUNA_TAG_ENTITY);
+  *(void **)(ud_pay + 0x08) = (void *)(g_srv_base + g_srv_rvas->luna[SJ_WIN64_LUNA_ENTITY].tag_rva);
   ud_pay[0x10] = 1u;
-  cnt = *(uint32_t *)(g_srv_base + SRV_RVA_ENT_PROXY_CTR) + 1u;
+  cnt = *(uint32_t *)(g_srv_base + g_srv_rvas->direct.ent_proxy_ctr) + 1u;
   *(uint32_t *)(ud_pay + 0x14) = cnt;
-  *(uint32_t *)(g_srv_base + SRV_RVA_ENT_PROXY_CTR) = cnt;
+  *(uint32_t *)(g_srv_base + g_srv_rvas->direct.ent_proxy_ctr) = cnt;
 
   (void)starvejit_tab_setint_tab_norehash(L, ents, (int32_t)guid, ent_tab);
   return ud_gc;
@@ -7224,10 +6671,17 @@ static int sj_srv_verify_direct_bridge(void)
   static const uint8_t sig_p_sp[8]     = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08, 0x48};
   static const uint8_t sig_p_mv[8]     = {0x48, 0x83, 0xec, 0x38, 0x48, 0x8b, 0x41, 0x28};
   static const uint8_t sig_a_pl[8]     = {0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x4c, 0x8b};
-  static const uint8_t sig_nv_md[8]    = {0xc6, 0x41, 0x08, 0x0b, 0x48, 0x8b, 0x15, 0xa5};
+  static const uint8_t sig_nv_md[7]    = {0xc6, 0x41, 0x08, 0x0b, 0x48, 0x8b, 0x15};
   static const uint8_t sig_m_txy[8]    = {0x85, 0xd2, 0x78, 0x2b, 0x4c, 0x8b, 0x89, 0xa0};
   static const uint8_t sig_tr_plat[8]  = {0x88, 0x91, 0x9c, 0x01, 0x00, 0x00, 0xc3, 0xcc};
-  static const uint8_t sig_a_shd[8]    = {0xf3, 0x0f, 0x10, 0x05, 0xa8, 0x8e, 0x3b, 0x00};
+  static const uint8_t sig_a_shd[16]   = {
+    0xf3, 0x0f, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00,
+    0x0f, 0x57, 0xd2, 0x48, 0x8d, 0x44, 0x24, 0x10
+  };
+  static const uint8_t mask_a_shd[16]  = {
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+  };
   static const uint8_t sig_a_ero[8]    = {0x4c, 0x8b, 0x81, 0xf0, 0x00, 0x00, 0x00, 0xf3};
   static const uint8_t sig_a_hat[8]    = {0x48, 0x8b, 0x89, 0xf0, 0x00, 0x00, 0x00, 0xe9};
   static const uint8_t sig_s_pl1[8]    = {0x4c, 0x8b, 0xdc, 0x55, 0x41, 0x54, 0x41, 0x56};
@@ -7244,63 +6698,64 @@ static int sj_srv_verify_direct_bridge(void)
   static const uint8_t sig_m_tvis[8]   = {0x48, 0x83, 0xec, 0x48, 0x4c, 0x8b, 0x89, 0xa8};
   static const uint8_t sig_pf_p2c[8]   = {0x48, 0x8b, 0x41, 0x20, 0xf3, 0x0f, 0x10, 0x25};
   static const uint8_t sig_pf_hop[8]   = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x4c, 0x8b, 0x89};
-  static const uint8_t sig_pf_addw[8]  = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x57, 0x48, 0x83};
+  static const uint8_t sig_pf_addw_srv[8] = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x57, 0x48, 0x83};
+  static const uint8_t sig_pf_addw_cli[8] = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c};
+  const uint8_t *sig_pf_addw = g_srv_rvas->is_client ? sig_pf_addw_cli : sig_pf_addw_srv;
   static const uint8_t sig_pf_remw[8]  = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c};
   static const uint8_t sig_e_cpred[8]  = {0x40, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b};
   static const uint8_t sig_e_onsp[8]   = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x56, 0x48, 0x83};
   static const uint8_t sig_em_getg[8]  = {0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83};
   static const uint8_t sig_nm_ref[8]   = {0x48, 0x85, 0xd2, 0x74, 0x13, 0x48, 0x8b, 0x89};
-  static const uint8_t sig_chkint[8]   = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74};
   static const uint8_t sig_m_tco[8]    = {0x4c, 0x8b, 0x89, 0xa0, 0x01, 0x00, 0x00, 0xf3};
   static const uint8_t sig_m_txy7[8]   = {0x48, 0x8b, 0x81, 0xa0, 0x01, 0x00, 0x00, 0xf3};
 
-  if (!sj_srv_verify_bytes(SRV_RVA_FN_TR_UPDATE, sig_tr_upd, 8, "DB::cTransform::Update") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_PHYS_GET_VEL, sig_p_vel, 8, "DB::cPhys::GetVel") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_PHYS_GET_MSPEED, sig_p_mspd, 8, "DB::cPhys::GetMSpeed") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ANIM_DONE, sig_a_done, 8, "DB::cAnim::Done") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ANIM_GET_LEN, sig_a_len, 8, "DB::cAnim::GetLen") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ANIM_GET_TIME, sig_a_time, 8, "DB::cAnim::GetTime") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ANIM_GET_NFRAMES, sig_a_nfr, 8, "DB::cAnim::GetNFrames") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ANIM_GET_FRAME, sig_a_fr, 8, "DB::cAnim::GetFrame") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ANIM_SET_DTMULT, sig_a_dt, 8, "DB::cAnim::SetDTMult") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ANIM_SET_RAYTEST, sig_a_rt, 8, "DB::cAnim::SetRayTest") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_MAP_GET_TILE, sig_m_tile, 8, "DB::cMap::GetTile") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_MAP_IS_VGROUND, sig_m_vg, 8, "DB::cMap::IsVGround") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_TR_SET_POS, sig_tr_sp, 8, "DB::cTransform::SetPos") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_PHYS_SET_POS, sig_p_sp, 8, "DB::cPhys::SetPos") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_PHYS_SET_MVEL, sig_p_mv, 8, "DB::cPhys::SetMVel") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ANIM_PLAY, sig_a_pl, 8, "DB::cAnim::PlayAnim") ||
-      !sj_srv_verify_bytes(SRV_RVA_NV_MARK_DIRTY, sig_nv_md, 8, "DB::cNetVar::MarkDirty") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_MAP_GET_TILE_XY, sig_m_txy, 8, "DB::cMap::GetTileXY") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_TR_SET_ON_PLAT, sig_tr_plat, 8, "DB::cTr::SetOnPlat") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ANIM_OVR_SHADE, sig_a_shd, 8, "DB::cAnim::OvrShade") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ANIM_SET_EROSION, sig_a_ero, 8, "DB::cAnim::SetErosion") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ANIM_SET_HAT_OFF, sig_a_hat, 8, "DB::cAnim::SetHatOff") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_SND_PLAY1, sig_s_pl1, 8, "DB::cSnd::Play1") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_SND_PLAY2, sig_s_pl2, 8, "DB::cSnd::Play2") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_HS_CTOR, sig_hs_ct, 8, "DB::HashedStr::ctor") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_SND_SETPARAM, sig_s_prm, 8, "DB::cSnd::SetParam") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ANIM_SET_CSBO, sig_a_csb, 8, "DB::cAnim::SetCSBO") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ENT_RETIRE, sig_e_ret, 8, "DB::cEnt::Retire") ||
-      !sj_srv_verify_bytes(SRV_RVA_NM_GET_ENT_BY_NETID, sig_nm_ge, 8, "DB::NM::GetEntByNID") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_EM_CREATE_ENT, sig_em_ce, 8, "DB::cEM::CreateEnt") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_KLEI_ALLOC, sig_k_alc, 8, "DB::KleiAlloc") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ENT_PROXY_CTOR, sig_ep_ct, 8, "DB::EntProxy::ctor") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_MAP_GET_TCENTER3, sig_m_tc3, 8, "DB::cMap::GetTCenter3") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_MAP_TILE_VISITED, sig_m_tvis, 8, "DB::cMap::TileVisited") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_PF_POS_TO_CELL, sig_pf_p2c, 8, "DB::cPF::PosToCell") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_PF_HAS_HOPPABLE, sig_pf_hop, 8, "DB::cPF::HasHoppable") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_PF_ADD_WALL, sig_pf_addw, 8, "DB::cPF::AddWall") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_PF_REM_WALL, sig_pf_remw, 8, "DB::cPF::RemWall") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_ENT_CAN_PRED_MVMT, sig_e_cpred, 8, "DB::cEnt::CanPredMvmt") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_MAP_GET_TCOORDS, sig_m_tco, 8, "DB::cMap::GetTCoords") ||
-      !sj_srv_verify_bytes(SRV_RVA_FN_MAP_GET_TXY, sig_m_txy7, 8, "DB::cMap::GetTXY")) {
+  if (!sj_srv_verify_bytes(g_srv_rvas->direct.fn_tr_update, sig_tr_upd, 8, "DB::cTransform::Update") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_phys_get_vel, sig_p_vel, 8, "DB::cPhys::GetVel") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_phys_get_mspeed, sig_p_mspd, 8, "DB::cPhys::GetMSpeed") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_done, sig_a_done, 8, "DB::cAnim::Done") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_get_len, sig_a_len, 8, "DB::cAnim::GetLen") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_get_time, sig_a_time, 8, "DB::cAnim::GetTime") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_get_nframes, sig_a_nfr, 8, "DB::cAnim::GetNFrames") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_get_frame, sig_a_fr, 8, "DB::cAnim::GetFrame") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_set_dtmult, sig_a_dt, 8, "DB::cAnim::SetDTMult") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_set_raytest, sig_a_rt, 8, "DB::cAnim::SetRayTest") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_get_tile, sig_m_tile, 8, "DB::cMap::GetTile") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_is_vground, sig_m_vg, 8, "DB::cMap::IsVGround") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_tr_set_pos, sig_tr_sp, 8, "DB::cTransform::SetPos") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_phys_set_pos, sig_p_sp, 8, "DB::cPhys::SetPos") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_phys_set_mvel, sig_p_mv, 8, "DB::cPhys::SetMVel") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_play, sig_a_pl, 8, "DB::cAnim::PlayAnim") ||
+      !sj_srv_verify_bytes(g_srv_rvas->nv.mark_dirty, sig_nv_md, sizeof(sig_nv_md), "DB::cNetVar::MarkDirty") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_get_tile_xy, sig_m_txy, 8, "DB::cMap::GetTileXY") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_tr_set_on_plat, sig_tr_plat, 8, "DB::cTr::SetOnPlat") ||
+      !sj_srv_verify_bytes_masked(g_srv_rvas->direct.fn_anim_ovr_shade, sig_a_shd, mask_a_shd, sizeof(sig_a_shd), "DB::cAnim::OvrShade") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_set_erosion, sig_a_ero, 8, "DB::cAnim::SetErosion") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_set_hat_off, sig_a_hat, 8, "DB::cAnim::SetHatOff") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_snd_play1, sig_s_pl1, 8, "DB::cSnd::Play1") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_snd_play2, sig_s_pl2, 8, "DB::cSnd::Play2") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_hs_ctor, sig_hs_ct, 8, "DB::HashedStr::ctor") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_snd_setparam, sig_s_prm, 8, "DB::cSnd::SetParam") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_anim_set_csbo, sig_a_csb, 8, "DB::cAnim::SetCSBO") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_ent_retire, sig_e_ret, 8, "DB::cEnt::Retire") ||
+      !sj_srv_verify_bytes(g_srv_rvas->nv.nm_get_ent_by_netid, sig_nm_ge, 8, "DB::NM::GetEntByNID") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_em_create_ent, sig_em_ce, 8, "DB::cEM::CreateEnt") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_klei_alloc, sig_k_alc, 8, "DB::KleiAlloc") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_ent_proxy_ctor, sig_ep_ct, 8, "DB::EntProxy::ctor") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_get_tcenter3, sig_m_tc3, 8, "DB::cMap::GetTCenter3") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_tile_visited, sig_m_tvis, 8, "DB::cMap::TileVisited") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_pf_pos_to_cell, sig_pf_p2c, 8, "DB::cPF::PosToCell") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_pf_has_hoppable, sig_pf_hop, 8, "DB::cPF::HasHoppable") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_pf_add_wall, sig_pf_addw, 8, "DB::cPF::AddWall") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_pf_rem_wall, sig_pf_remw, 8, "DB::cPF::RemWall") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_ent_can_pred_mvmt, sig_e_cpred, 8, "DB::cEnt::CanPredMvmt") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_get_tcoords, sig_m_tco, 8, "DB::cMap::GetTCoords") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_get_txy, sig_m_txy7, 8, "DB::cMap::GetTXY")) {
     return 0;
   }
-  if (sj_srv_verify_bytes(SRV_RVA_FN_ENT_ON_SPAWNED, sig_e_onsp, 8, "Spawn::cEnt::OnSpawned") &&
-      sj_srv_verify_bytes(SRV_RVA_ENTMGR_GET_BY_GUID, sig_em_getg, 8, "Spawn::cEM::GetByGUID") &&
-      sj_srv_verify_bytes(SRV_RVA_FN_NM_REFERENCE, sig_nm_ref, 8, "Spawn::cNM::Reference") &&
-      sj_srv_verify_bytes(SRV_RVA_LUAL_CHECKINTEGER, sig_chkint, 8, "Spawn::luaL_checkint")) {
+  if (sj_srv_verify_bytes(g_srv_rvas->direct.fn_ent_on_spawned, sig_e_onsp, 8, "Spawn::cEnt::OnSpawned") &&
+      (g_srv_opt6_getent_hooked ||
+       sj_srv_verify_bytes(g_srv_rvas->core.entmgr_get_by_guid, sig_em_getg, 8, "Spawn::cEM::GetByGUID")) &&
+      sj_srv_verify_bytes(g_srv_rvas->direct.fn_nm_reference, sig_nm_ref, 8, "Spawn::cNM::Reference")) {
     g_srv_spawn_prefab_ok = 1;
   }
   g_srv_direct_verified = 1;
@@ -7311,10 +6766,8 @@ int sj_dst_opt_win64_server_register_direct(lua_State *L)
 {
 #ifdef STARVEJIT_HAS_DIRECT_CFUNC
   typedef struct SjSrvDbSpec {
-    const char *mt;
-    uintptr_t   thunk_rva;
-    uintptr_t   tag_rva;
-    uintptr_t   reg_rva;
+    uint8_t     cls_idx;
+    const char *method_name;
     void       *native_fn;
     uint8_t     nlua_args;
     uint8_t     nnative_args;
@@ -7326,729 +6779,729 @@ int sj_dst_opt_win64_server_register_direct(lua_State *L)
 
   static const SjSrvDbSpec specs[] = {
     /* Entity (15) */
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_GET_GUID,
+    { SJ_WIN64_LUNA_ENTITY, "GetGUID",
       (void *)sj_srv_dir_ent_get_guid, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_IS_VALID,
+    { SJ_WIN64_LUNA_ENTITY, "IsValid",
       (void *)sj_srv_dir_ent_is_valid, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_IS_AWAKE,
+    { SJ_WIN64_LUNA_ENTITY, "IsAwake",
       (void *)sj_srv_dir_ent_is_awake, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_IS_VISIBLE,
+    { SJ_WIN64_LUNA_ENTITY, "IsVisible",
       (void *)sj_srv_dir_ent_is_visible, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_HAS_TAG,
+    { SJ_WIN64_LUNA_ENTITY, "HasTag",
       (void *)sj_srv_dir_ent_has_tag, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM_OR_STRHASH, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 1 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_SET_IN_LIMBO,
+    { SJ_WIN64_LUNA_ENTITY, "SetInLimbo",
       (void *)sj_srv_dir_ent_set_in_limbo, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0,
       SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_SHOW,
+    { SJ_WIN64_LUNA_ENTITY, "Show",
       (void *)sj_srv_dir_ent_show, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_VOID, 0, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_HIDE,
+    { SJ_WIN64_LUNA_ENTITY, "Hide",
       (void *)sj_srv_dir_ent_hide, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_VOID, 0, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_SET_CANSLEEP,
+    { SJ_WIN64_LUNA_ENTITY, "SetCanSleep",
       (void *)sj_srv_dir_ent_set_cansleep, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0,
       SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_SET_CLICKABLE,
+    { SJ_WIN64_LUNA_ENTITY, "SetClickable",
       (void *)sj_srv_dir_ent_set_clickable, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0,
       SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_SET_AABB,
+    { SJ_WIN64_LUNA_ENTITY, "SetAABB",
       (void *)sj_srv_dir_ent_set_aabb, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, 0,
       SJ_DRET_VOID, 0, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_SET_PREFAB,
+    { SJ_WIN64_LUNA_ENTITY, "SetPrefabName",
       (void *)sj_srv_dir_ent_set_prefab, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_PTR, 0, 0,
       SJ_DRET_VOID, 0, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_SET_PRISTINE,
+    { SJ_WIN64_LUNA_ENTITY, "SetPristine",
       (void *)sj_srv_dir_ent_set_pristine, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_VOID, 0, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_ADD_TAG,
+    { SJ_WIN64_LUNA_ENTITY, "AddTag",
       (void *)sj_srv_dir_ent_add_tag, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_PTR, 0, 0,
       SJ_DRET_VOID, 0, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_REMOVE_TAG,
+    { SJ_WIN64_LUNA_ENTITY, "RemoveTag",
       (void *)sj_srv_dir_ent_remove_tag, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_HASH, 0, 0,
       SJ_DRET_VOID, 0, 1 },
 
     /* Transform (16) */
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_SET_POS,
+    { SJ_WIN64_LUNA_TRANSFORM, "SetPosition",
       (void *)sj_srv_dir_tr_set_pos, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_VOID, 0, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_GET_WPOS,
+    { SJ_WIN64_LUNA_TRANSFORM, "GetWorldPosition",
       (void *)sj_srv_dir_tr_get_wpos, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_NUM3, 0, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_GET_LPOS,
+    { SJ_WIN64_LUNA_TRANSFORM, "GetLocalPosition",
       (void *)sj_srv_dir_tr_get_lpos, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_NUM3, 0, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_GET_SCALE,
+    { SJ_WIN64_LUNA_TRANSFORM, "GetScale",
       (void *)sj_srv_dir_tr_get_scale, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_NUM3, SJ_DCALL_PURE_READ, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_SET_SCALE,
+    { SJ_WIN64_LUNA_TRANSFORM, "SetScale",
       (void *)sj_srv_dir_tr_set_scale, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_VOID, 0, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_GET_ROT,
+    { SJ_WIN64_LUNA_TRANSFORM, "GetRotation",
       (void *)sj_srv_dir_tr_get_rot, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_SET_ROT,
+    { SJ_WIN64_LUNA_TRANSFORM, "SetRotation",
       (void *)sj_srv_dir_tr_set_rot, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0,
       SJ_DRET_VOID, 0, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_UPDATE,
+    { SJ_WIN64_LUNA_TRANSFORM, "UpdateTransform",
       (void *)sj_srv_dir_tr_update, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_VOID, 0, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_GET_FACING,
+    { SJ_WIN64_LUNA_TRANSFORM, "GetFacing",
       (void *)sj_srv_dir_tr_get_facing, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_GET_FACINGROT,
+    { SJ_WIN64_LUNA_TRANSFORM, "GetFacingRotation",
       (void *)sj_srv_dir_tr_get_facing_rot, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_SET_NOFACED,
+    { SJ_WIN64_LUNA_TRANSFORM, "SetNoFaced",
       (void *)sj_srv_dir_tr_set_nofaced, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_SET_TWOFACED,
+    { SJ_WIN64_LUNA_TRANSFORM, "SetTwoFaced",
       (void *)sj_srv_dir_tr_set_twofaced, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_SET_FOURFACED,
+    { SJ_WIN64_LUNA_TRANSFORM, "SetFourFaced",
       (void *)sj_srv_dir_tr_set_fourfaced, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_SET_SIXFACED,
+    { SJ_WIN64_LUNA_TRANSFORM, "SetSixFaced",
       (void *)sj_srv_dir_tr_set_sixfaced, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_SET_EIGHTFACED,
+    { SJ_WIN64_LUNA_TRANSFORM, "SetEightFaced",
       (void *)sj_srv_dir_tr_set_eightfaced, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_CLR_HIST,
+    { SJ_WIN64_LUNA_TRANSFORM, "ClearTransformationHistory",
       (void *)sj_srv_dir_tr_clr_hist, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
 
     /* Physics (32) */
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_GET_RADIUS,
+    { SJ_WIN64_LUNA_PHYSICS, "GetRadius",
       (void *)sj_srv_dir_phys_get_radius, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_GET_HEIGHT,
+    { SJ_WIN64_LUNA_PHYSICS, "GetHeight",
       (void *)sj_srv_dir_phys_get_height, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_GET_MASS,
+    { SJ_WIN64_LUNA_PHYSICS, "GetMass",
       (void *)sj_srv_dir_phys_get_mass, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_IS_ACTIVE,
+    { SJ_WIN64_LUNA_PHYSICS, "IsActive",
       (void *)sj_srv_dir_phys_is_active, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_GET_CMASK,
+    { SJ_WIN64_LUNA_PHYSICS, "GetCollisionMask",
       (void *)sj_srv_dir_phys_get_cmask, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_GET_CGROUP,
+    { SJ_WIN64_LUNA_PHYSICS, "GetCollisionGroup",
       (void *)sj_srv_dir_phys_get_cgroup, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_GET_MVEL,
+    { SJ_WIN64_LUNA_PHYSICS, "GetMotorVel",
       (void *)sj_srv_dir_phys_get_motor_vel, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_NUM3, SJ_DCALL_PURE_READ, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_GET_VEL,
+    { SJ_WIN64_LUNA_PHYSICS, "GetVelocity",
       (void *)sj_srv_dir_phys_get_vel, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_NUM3, SJ_DCALL_PURE_READ, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_GET_MSPEED,
+    { SJ_WIN64_LUNA_PHYSICS, "GetMotorSpeed",
       (void *)sj_srv_dir_phys_get_motor_speed, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_MVEL,
+    { SJ_WIN64_LUNA_PHYSICS, "SetMotorVel",
       (void *)sj_srv_dir_phys_set_mvel, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_MVELOVR,
+    { SJ_WIN64_LUNA_PHYSICS, "SetMotorVelOverride",
       (void *)sj_srv_dir_phys_set_mvelovr, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_CLR_MVELOVR,
+    { SJ_WIN64_LUNA_PHYSICS, "ClearMotorVelOverride",
       (void *)sj_srv_dir_phys_clr_mvelovr, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_VEL,
+    { SJ_WIN64_LUNA_PHYSICS, "SetVel",
       (void *)sj_srv_dir_phys_set_vel, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_STOP,
+    { SJ_WIN64_LUNA_PHYSICS, "Stop",
       (void *)sj_srv_dir_phys_stop, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_DAMP,
+    { SJ_WIN64_LUNA_PHYSICS, "SetDamping",
       (void *)sj_srv_dir_phys_set_damping, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_TELEPORT,
+    { SJ_WIN64_LUNA_PHYSICS, "Teleport",
       (void *)sj_srv_dir_phys_teleport, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_CMASK,
+    { SJ_WIN64_LUNA_PHYSICS, "SetCollisionMask",
       (void *)sj_srv_dir_phys_set_cmask1, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_COLL_WITH,
+    { SJ_WIN64_LUNA_PHYSICS, "CollidesWith",
       (void *)sj_srv_dir_phys_coll_with, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_CLR_COLLWITH,
+    { SJ_WIN64_LUNA_PHYSICS, "ClearCollidesWith",
       (void *)sj_srv_dir_phys_clr_collwith, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_CLR_CMASK,
+    { SJ_WIN64_LUNA_PHYSICS, "ClearCollisionMask",
       (void *)sj_srv_dir_phys_clr_cmask, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_CGROUP,
+    { SJ_WIN64_LUNA_PHYSICS, "SetCollisionGroup",
       (void *)sj_srv_dir_phys_set_cgroup, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_MASS,
+    { SJ_WIN64_LUNA_PHYSICS, "SetMass",
       (void *)sj_srv_dir_phys_set_mass, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_TMASS0,
+    { SJ_WIN64_LUNA_PHYSICS, "SetTempMass0",
       (void *)sj_srv_dir_phys_set_tmass0, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_COLLIDES,
+    { SJ_WIN64_LUNA_PHYSICS, "SetCollides",
       (void *)sj_srv_dir_phys_set_collides, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_ACTIVE,
+    { SJ_WIN64_LUNA_PHYSICS, "SetActive",
       (void *)sj_srv_dir_phys_set_active, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_DONTREM,
+    { SJ_WIN64_LUNA_PHYSICS, "SetDontRemoveOnSleep",
       (void *)sj_srv_dir_phys_set_dontrem, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_FRICT,
+    { SJ_WIN64_LUNA_PHYSICS, "SetFriction",
       (void *)sj_srv_dir_phys_set_frict, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_RESTIT,
+    { SJ_WIN64_LUNA_PHYSICS, "SetRestitution",
       (void *)sj_srv_dir_phys_set_restit, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_CLR_HIST,
+    { SJ_WIN64_LUNA_PHYSICS, "ClearTransformationHistory",
       (void *)sj_srv_dir_phys_clr_hist, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_SPHERE,
+    { SJ_WIN64_LUNA_PHYSICS, "SetSphere",
       (void *)sj_srv_dir_phys_set_sphere, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_CAPSULE,
+    { SJ_WIN64_LUNA_PHYSICS, "SetCapsule",
       (void *)sj_srv_dir_phys_set_capsule, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, 0, SJ_DRET_VOID, 0, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_CYLINDER,
+    { SJ_WIN64_LUNA_PHYSICS, "SetCylinder",
       (void *)sj_srv_dir_phys_set_cylinder, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, 0, SJ_DRET_VOID, 0, 0 },
 
     /* AnimState (48) */
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_IS_CUR,
+    { SJ_WIN64_LUNA_ANIMSTATE, "IsCurrentAnimation",
       (void *)sj_srv_dir_anim_is_cur, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_HASH, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 1 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_FACING,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetCurrentFacing",
       (void *)sj_srv_dir_anim_get_facing, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_DONE,
+    { SJ_WIN64_LUNA_ANIMSTATE, "AnimDone",
       (void *)sj_srv_dir_anim_done, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_LEN,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetCurrentAnimationLength",
       (void *)sj_srv_dir_anim_get_len, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_TIME,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetCurrentAnimationTime",
       (void *)sj_srv_dir_anim_get_time, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_NFRAMES,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetCurrentAnimationNumFrames",
       (void *)sj_srv_dir_anim_get_nframes, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_FRAME,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetCurrentAnimationFrame",
       (void *)sj_srv_dir_anim_get_frame, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_DTMULT,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetDeltaTimeMultiplier",
       (void *)sj_srv_dir_anim_set_dtmult, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_RAYTEST,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetRayTestOnBB",
       (void *)sj_srv_dir_anim_set_raytest, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_BOOL, 0, 0,
       SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_PLAY,
+    { SJ_WIN64_LUNA_ANIMSTATE, "PlayAnimation",
       (void *)sj_srv_dir_anim_play_r26, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_STR_PTR, SJ_DARG_BOOL, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_PUSH,
+    { SJ_WIN64_LUNA_ANIMSTATE, "PushAnimation",
       (void *)sj_srv_dir_anim_push2, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_NUM_OR_STRHASH, SJ_DARG_STRICT_BOOL, 0, SJ_DRET_VOID, 0, 1 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_BUILD,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetBuild",
       (void *)sj_srv_dir_anim_set_build, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM_OR_STRHASH, 0, 0, SJ_DRET_VOID, 0, 1 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_BUILDHASSYM,
+    { SJ_WIN64_LUNA_ANIMSTATE, "BuildHasSymbol",
       (void *)sj_srv_dir_anim_build_has_sym, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_HASH, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 1 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_BANK,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetBank",
       (void *)sj_srv_dir_anim_set_bank, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM_OR_STRHASH, 0, 0, SJ_DRET_VOID, 0, 1 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_BANKPLAY,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetBankAndPlayAnimation",
       (void *)sj_srv_dir_anim_set_bank_play, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_NUM_OR_STRHASH, SJ_DARG_NUM_OR_STRHASH, 0, SJ_DRET_VOID, 0, 1 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_LAYER,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetLayer",
       (void *)sj_srv_dir_anim_set_layer, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_LAYER,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetLayer",
       (void *)sj_srv_dir_anim_get_layer, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_SCALE,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetScale",
       (void *)sj_srv_dir_anim_set_scale, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_DTEST,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetDepthTestEnabled",
       (void *)sj_srv_dir_anim_set_dtest, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_DWRITE,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetDepthWriteEnabled",
       (void *)sj_srv_dir_anim_set_dwrite, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_DBIAS,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetDepthBias",
       (void *)sj_srv_dir_anim_set_dbias, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_HIDE,
+    { SJ_WIN64_LUNA_ANIMSTATE, "Hide",
       (void *)sj_srv_dir_anim_hide, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_HASH, 0, 0, SJ_DRET_VOID, 0, 1 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SHOW,
+    { SJ_WIN64_LUNA_ANIMSTATE, "Show",
       (void *)sj_srv_dir_anim_show, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_HASH, 0, 0, SJ_DRET_VOID, 0, 1 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_HIDE_SYM,
+    { SJ_WIN64_LUNA_ANIMSTATE, "HideSymbol",
       (void *)sj_srv_dir_anim_hide_sym, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_HASH, 0, 0, SJ_DRET_VOID, 0, 1 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SHOW_SYM,
+    { SJ_WIN64_LUNA_ANIMSTATE, "ShowSymbol",
       (void *)sj_srv_dir_anim_show_sym, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_HASH, 0, 0, SJ_DRET_VOID, 0, 1 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_PAUSE,
+    { SJ_WIN64_LUNA_ANIMSTATE, "Pause",
       (void *)sj_srv_dir_anim_pause, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_RESUME,
+    { SJ_WIN64_LUNA_ANIMSTATE, "Resume",
       (void *)sj_srv_dir_anim_resume, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_PCT,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetPercent",
       (void *)sj_srv_dir_anim_set_pct, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_STR_HASH, SJ_DARG_NUM, 0, SJ_DRET_VOID, 0, 1 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_HUE,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetHue",
       (void *)sj_srv_dir_anim_set_hue, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_SAT,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetSaturation",
       (void *)sj_srv_dir_anim_set_sat, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_BRI,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetBrightness",
       (void *)sj_srv_dir_anim_set_bri, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_TIME,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetTime",
       (void *)sj_srv_dir_anim_set_time, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_FRAME,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetFrame",
       (void *)sj_srv_dir_anim_set_frame, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_CLR_ALLSYM,
+    { SJ_WIN64_LUNA_ANIMSTATE, "ClearAllOverrideSymbols",
       (void *)sj_srv_dir_anim_clr_allsym, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_CLR_SYM,
+    { SJ_WIN64_LUNA_ANIMSTATE, "ClearOverrideSymbol",
       (void *)sj_srv_dir_anim_clr_sym, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_HASH, 0, 0, SJ_DRET_VOID, 0, 1 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_FINOFF,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetFinalOffset",
       (void *)sj_srv_dir_anim_set_finoff, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_SORTORD,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetSortOrder",
       (void *)sj_srv_dir_anim_set_sortord, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_SORTORD,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetSortOrder",
       (void *)sj_srv_dir_anim_get_sortord, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_ORIENT,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetOrientation",
       (void *)sj_srv_dir_anim_set_orient1, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_CLR_BLOOM,
+    { SJ_WIN64_LUNA_ANIMSTATE, "ClearBloomEffectHandle",
       (void *)sj_srv_dir_anim_clr_bloom, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_BLOOM,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetBloomEffectHandle",
       (void *)sj_srv_dir_anim_set_bloom, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_PTR, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_HAUNTED,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetHaunted",
       (void *)sj_srv_dir_anim_set_haunted, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_LIGHTOVR,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetLightOverride",
       (void *)sj_srv_dir_anim_set_lightovr, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_FLOATP,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetFloatParams",
       (void *)sj_srv_dir_anim_set_floatp, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_USE_PTFILT,
+    { SJ_WIN64_LUNA_ANIMSTATE, "UsePointFiltering",
       (void *)sj_srv_dir_anim_use_ptfilt, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_CURHASH,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetCurrentAnimationHash",
       (void *)sj_srv_dir_anim_get_curhash, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_BANKHASH,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetBankHash",
       (void *)sj_srv_dir_anim_get_bankhash, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_MAKE_FDIRTY,
+    { SJ_WIN64_LUNA_ANIMSTATE, "MakeFacingDirty",
       (void *)sj_srv_dir_anim_make_fdirty, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
 
     /* Network (2) */
-    { "Network", SRV_RVA_LUNA_THUNK_NETWORK, SRV_RVA_LUNA_TAG_NETWORK, SRV_RVA_REG_NET_GET_NETID,
+    { SJ_WIN64_LUNA_NETWORK, "GetNetworkID",
       (void *)sj_srv_dir_net_get_netid, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Network", SRV_RVA_LUNA_THUNK_NETWORK, SRV_RVA_LUNA_TAG_NETWORK, SRV_RVA_REG_NET_GET_AGE,
+    { SJ_WIN64_LUNA_NETWORK, "GetPlayerAge",
       (void *)sj_srv_dir_net_get_age, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
 
     /* Map (3) */
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_GET_TILE_XY,
+    { SJ_WIN64_LUNA_MAP, "GetTile",
       (void *)sj_srv_dir_map_get_tile_xy, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_INT32, SJ_DARG_INT32, 0,
       SJ_DRET_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_GET_TILE,
+    { SJ_WIN64_LUNA_MAP, "GetTileAtPoint",
       (void *)sj_srv_dir_map_get_tile, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_IS_VGROUND,
+    { SJ_WIN64_LUNA_MAP, "IsVisualGroundAtPoint",
       (void *)sj_srv_dir_map_is_vground, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
 
     /* Sim (7) */
-    { "Sim", SRV_RVA_LUNA_THUNK_SIM, SRV_RVA_LUNA_TAG_SIM, SRV_RVA_REG_SIM_GET_TICK,
+    { SJ_WIN64_LUNA_SIM, "GetTick",
       (void *)sj_srv_dir_sim_get_tick, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Sim", SRV_RVA_LUNA_THUNK_SIM, SRV_RVA_LUNA_TAG_SIM, SRV_RVA_REG_SIM_GET_STATICK,
+    { SJ_WIN64_LUNA_SIM, "GetStaticTick",
       (void *)sj_srv_dir_sim_get_statick, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Sim", SRV_RVA_LUNA_THUNK_SIM, SRV_RVA_LUNA_TAG_SIM, SRV_RVA_REG_SIM_GET_STEP,
+    { SJ_WIN64_LUNA_SIM, "GetStep",
       (void *)sj_srv_dir_sim_get_step, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Sim", SRV_RVA_LUNA_THUNK_SIM, SRV_RVA_LUNA_TAG_SIM, SRV_RVA_REG_SIM_GET_TICKTIME,
+    { SJ_WIN64_LUNA_SIM, "GetTickTime",
       (void *)sj_srv_dir_sim_get_ticktime, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Sim", SRV_RVA_LUNA_THUNK_SIM, SRV_RVA_LUNA_TAG_SIM, SRV_RVA_REG_SIM_GET_NENTS,
+    { SJ_WIN64_LUNA_SIM, "GetNumberOfEntities",
       (void *)sj_srv_dir_sim_get_nents, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Sim", SRV_RVA_LUNA_THUNK_SIM, SRV_RVA_LUNA_TAG_SIM, SRV_RVA_REG_SIM_GET_TIMESCALE,
+    { SJ_WIN64_LUNA_SIM, "GetTimeScale",
       (void *)sj_srv_dir_sim_get_timescale, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Sim", SRV_RVA_LUNA_THUNK_SIM, SRV_RVA_LUNA_TAG_SIM, SRV_RVA_REG_SIM_GET_AMBCOL,
+    { SJ_WIN64_LUNA_SIM, "GetAmbientColour",
       (void *)sj_srv_dir_sim_get_ambcol, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_NUM3, SJ_DCALL_PURE_READ, 0 },
 
     /* NetworkProxy / TheNet (9) */
-    { "NetworkProxy", SRV_RVA_LUNA_THUNK_NETPROXY, SRV_RVA_LUNA_TAG_NETPROXY, SRV_RVA_REG_NP_GET_ISSERVER,
+    { SJ_WIN64_LUNA_NETPROXY, "GetIsServer",
       (void *)sj_srv_dir_np_is_server, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "NetworkProxy", SRV_RVA_LUNA_THUNK_NETPROXY, SRV_RVA_LUNA_TAG_NETPROXY, SRV_RVA_REG_NP_GET_ISMASTER,
+    { SJ_WIN64_LUNA_NETPROXY, "GetIsMasterSimulation",
       (void *)sj_srv_dir_np_is_server, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "NetworkProxy", SRV_RVA_LUNA_THUNK_NETPROXY, SRV_RVA_LUNA_TAG_NETPROXY, SRV_RVA_REG_NP_GET_ISCLIENT,
+    { SJ_WIN64_LUNA_NETPROXY, "GetIsClient",
       (void *)sj_srv_dir_np_is_client, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "NetworkProxy", SRV_RVA_LUNA_THUNK_NETPROXY, SRV_RVA_LUNA_TAG_NETPROXY, SRV_RVA_REG_NP_IS_DEDICATED,
+    { SJ_WIN64_LUNA_NETPROXY, "IsDedicated",
       (void *)sj_srv_dir_np_const_true, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "NetworkProxy", SRV_RVA_LUNA_THUNK_NETPROXY, SRV_RVA_LUNA_TAG_NETPROXY, SRV_RVA_REG_NP_GET_ISHOSTING,
+    { SJ_WIN64_LUNA_NETPROXY, "GetIsHosting",
       (void *)sj_srv_dir_np_const_true, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "NetworkProxy", SRV_RVA_LUNA_THUNK_NETPROXY, SRV_RVA_LUNA_TAG_NETPROXY, SRV_RVA_REG_NP_GET_PVP,
+    { SJ_WIN64_LUNA_NETPROXY, "GetPVPEnabled",
       (void *)sj_srv_dir_np_get_pvp, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "NetworkProxy", SRV_RVA_LUNA_THUNK_NETPROXY, SRV_RVA_LUNA_TAG_NETPROXY, SRV_RVA_REG_NP_GET_SRVDED,
+    { SJ_WIN64_LUNA_NETPROXY, "GetServerIsDedicated",
       (void *)sj_srv_dir_np_get_srvded, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "NetworkProxy", SRV_RVA_LUNA_THUNK_NETPROXY, SRV_RVA_LUNA_TAG_NETPROXY, SRV_RVA_REG_NP_GET_SRVCLIHOST,
+    { SJ_WIN64_LUNA_NETPROXY, "GetServerIsClientHosted",
       (void *)sj_srv_dir_np_get_srvclihost, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "NetworkProxy", SRV_RVA_LUNA_THUNK_NETPROXY, SRV_RVA_LUNA_TAG_NETPROXY, SRV_RVA_REG_NP_GET_MAXPLAYERS,
+    { SJ_WIN64_LUNA_NETPROXY, "GetServerMaxPlayers",
       (void *)sj_srv_dir_np_get_maxplayers, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
 
     /* Light (10) */
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_ENABLE,
+    { SJ_WIN64_LUNA_LIGHT, "Enable",
       (void *)sj_srv_dir_light_enable, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_IS_ENABLED,
+    { SJ_WIN64_LUNA_LIGHT, "IsEnabled",
       (void *)sj_srv_dir_light_is_enabled, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_SET_RAD,
+    { SJ_WIN64_LUNA_LIGHT, "SetRadius",
       (void *)sj_srv_dir_light_set_rad, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_GET_RAD,
+    { SJ_WIN64_LUNA_LIGHT, "GetRadius",
       (void *)sj_srv_dir_light_get_rad, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_SET_FALLOFF,
+    { SJ_WIN64_LUNA_LIGHT, "SetFalloff",
       (void *)sj_srv_dir_light_set_falloff, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_GET_FALLOFF,
+    { SJ_WIN64_LUNA_LIGHT, "GetFalloff",
       (void *)sj_srv_dir_light_get_falloff, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_SET_INTENS,
+    { SJ_WIN64_LUNA_LIGHT, "SetIntensity",
       (void *)sj_srv_dir_light_set_intens, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_GET_INTENS,
+    { SJ_WIN64_LUNA_LIGHT, "GetIntensity",
       (void *)sj_srv_dir_light_get_intens, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_SET_COLOUR,
+    { SJ_WIN64_LUNA_LIGHT, "SetColour",
       (void *)sj_srv_dir_light_set_colour, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DRET_VOID, 0, 0 },
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_EN_CLIMOD,
+    { SJ_WIN64_LUNA_LIGHT, "EnableClientModulation",
       (void *)sj_srv_dir_light_en_climod, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
 
     /* LightWatcher (4) */
-    { "LightWatcher", SRV_RVA_LUNA_THUNK_LIGHTW, SRV_RVA_LUNA_TAG_LIGHTW, SRV_RVA_REG_LW_IS_IN_LIGHT,
+    { SJ_WIN64_LUNA_LIGHTW, "IsInLight",
       (void *)sj_srv_dir_lw_is_in_light, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "LightWatcher", SRV_RVA_LUNA_THUNK_LIGHTW, SRV_RVA_LUNA_TAG_LIGHTW, SRV_RVA_REG_LW_TIME_IN_LIGHT,
+    { SJ_WIN64_LUNA_LIGHTW, "GetTimeInLight",
       (void *)sj_srv_dir_lw_time_in_light, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "LightWatcher", SRV_RVA_LUNA_THUNK_LIGHTW, SRV_RVA_LUNA_TAG_LIGHTW, SRV_RVA_REG_LW_TIME_IN_DARK,
+    { SJ_WIN64_LUNA_LIGHTW, "GetTimeInDark",
       (void *)sj_srv_dir_lw_time_in_dark, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "LightWatcher", SRV_RVA_LUNA_THUNK_LIGHTW, SRV_RVA_LUNA_TAG_LIGHTW, SRV_RVA_REG_LW_GET_VAL,
+    { SJ_WIN64_LUNA_LIGHTW, "GetLightValue",
       (void *)sj_srv_dir_light_get_intens, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
 
     /* DynamicShadow (2) */
-    { "DynamicShadow", SRV_RVA_LUNA_THUNK_DYNSHAD, SRV_RVA_LUNA_TAG_DYNSHAD, SRV_RVA_REG_DS_SET_SIZE,
+    { SJ_WIN64_LUNA_DYNSHAD, "SetSize",
       (void *)sj_srv_dir_ds_set_size, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, 0, SJ_DRET_VOID, 0, 0 },
-    { "DynamicShadow", SRV_RVA_LUNA_THUNK_DYNSHAD, SRV_RVA_LUNA_TAG_DYNSHAD, SRV_RVA_REG_DS_ENABLE,
+    { SJ_WIN64_LUNA_DYNSHAD, "Enable",
       (void *)sj_srv_dir_ds_enable, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
 
     /* MiniMapEntity (3) */
-    { "MiniMapEntity", SRV_RVA_LUNA_THUNK_MINIMAP, SRV_RVA_LUNA_TAG_MINIMAP, SRV_RVA_REG_MM_SET_ICON,
+    { SJ_WIN64_LUNA_MINIMAP, "SetIcon",
       (void *)sj_srv_dir_mm_set_icon, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_PTR, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "MiniMapEntity", SRV_RVA_LUNA_THUNK_MINIMAP, SRV_RVA_LUNA_TAG_MINIMAP, SRV_RVA_REG_MM_SET_PRIO,
+    { SJ_WIN64_LUNA_MINIMAP, "SetPriority",
       (void *)sj_srv_dir_mm_set_prio, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "MiniMapEntity", SRV_RVA_LUNA_THUNK_MINIMAP, SRV_RVA_LUNA_TAG_MINIMAP, SRV_RVA_REG_MM_SET_ENABLED,
+    { SJ_WIN64_LUNA_MINIMAP, "SetEnabled",
       (void *)sj_srv_dir_mm_set_enabled, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
 
     /* SoundEmitter (6) */
-    { "SoundEmitter", SRV_RVA_LUNA_THUNK_SOUND, SRV_RVA_LUNA_TAG_SOUND, SRV_RVA_REG_SND_KILL,
+    { SJ_WIN64_LUNA_SOUND, "KillSound",
       (void *)sj_srv_dir_snd_kill, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_HASH, 0, 0, SJ_DRET_VOID, 0, 1 },
-    { "SoundEmitter", SRV_RVA_LUNA_THUNK_SOUND, SRV_RVA_LUNA_TAG_SOUND, SRV_RVA_REG_SND_KILLALL,
+    { SJ_WIN64_LUNA_SOUND, "KillAllSounds",
       (void *)sj_srv_dir_snd_killall, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "SoundEmitter", SRV_RVA_LUNA_THUNK_SOUND, SRV_RVA_LUNA_TAG_SOUND, SRV_RVA_REG_SND_PLAY,
+    { SJ_WIN64_LUNA_SOUND, "PlaySound",
       (void *)sj_srv_dir_snd_play_r27, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_STR_PTR, SJ_DARG_OPT_STR_PTR, 0, SJ_DRET_VOID, 0, 0 },
-    { "SoundEmitter", SRV_RVA_LUNA_THUNK_SOUND, SRV_RVA_LUNA_TAG_SOUND, SRV_RVA_REG_SND_SET_VOL,
+    { SJ_WIN64_LUNA_SOUND, "SetVolume",
       (void *)sj_srv_dir_snd_set_vol, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_STR_HASH, SJ_DARG_NUM, 0, SJ_DRET_VOID, 0, 1 },
-    { "SoundEmitter", SRV_RVA_LUNA_THUNK_SOUND, SRV_RVA_LUNA_TAG_SOUND, SRV_RVA_REG_SND_PLAYING,
+    { SJ_WIN64_LUNA_SOUND, "PlayingSound",
       (void *)sj_srv_dir_snd_playing, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STR_HASH, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 1 },
-    { "SoundEmitter", SRV_RVA_LUNA_THUNK_SOUND, SRV_RVA_LUNA_TAG_SOUND, SRV_RVA_REG_SND_SET_MUTE,
+    { SJ_WIN64_LUNA_SOUND, "SetMute",
       (void *)sj_srv_dir_snd_set_mute, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
 
     /* Follower (3) */
-    { "Follower", SRV_RVA_LUNA_THUNK_FOLLOWER, SRV_RVA_LUNA_TAG_FOLLOWER, SRV_RVA_REG_FOL_SET_OFFSET,
+    { SJ_WIN64_LUNA_FOLLOWER, "SetOffset",
       (void *)sj_srv_dir_fol_set_offset, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DRET_VOID, 0, 0 },
-    { "Follower", SRV_RVA_LUNA_THUNK_FOLLOWER, SRV_RVA_LUNA_TAG_FOLLOWER, SRV_RVA_REG_FOL_STOP,
+    { SJ_WIN64_LUNA_FOLLOWER, "StopFollowing",
       (void *)sj_srv_dir_fol_stop, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "Follower", SRV_RVA_LUNA_THUNK_FOLLOWER, SRV_RVA_LUNA_TAG_FOLLOWER, SRV_RVA_REG_FOL_IS_FOLLOWING,
+    { SJ_WIN64_LUNA_FOLLOWER, "IsFollowing",
       (void *)sj_srv_dir_fol_is_following, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
 
     /* Scalar NetVars: 10 classes x 3 (set_local, set, value) = 30 */
-    { "net_float", SRV_RVA_NV_THUNK_FLOAT, SRV_RVA_NV_TAG_FLOAT, SRV_RVA_NV_TAB_FLOAT + 0x00,
+    { SJ_WIN64_LUNA_NV_FLOAT, "set_local",
       (void *)sj_srv_dir_nv_float_set_local, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "net_float", SRV_RVA_NV_THUNK_FLOAT, SRV_RVA_NV_TAG_FLOAT, SRV_RVA_NV_TAB_FLOAT + 0x18,
+    { SJ_WIN64_LUNA_NV_FLOAT, "set",
       (void *)sj_srv_dir_nv_float_set, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "net_float", SRV_RVA_NV_THUNK_FLOAT, SRV_RVA_NV_TAG_FLOAT, SRV_RVA_NV_TAB_FLOAT + 0x30,
+    { SJ_WIN64_LUNA_NV_FLOAT, "value",
       (void *)sj_srv_dir_nv_float_val, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
 
-    { "net_byte", SRV_RVA_NV_THUNK_BYTE, SRV_RVA_NV_TAG_BYTE, SRV_RVA_NV_TAB_BYTE + 0x00,
+    { SJ_WIN64_LUNA_NV_BYTE, "set_local",
       (void *)sj_srv_dir_nv_u8_set_local, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "net_byte", SRV_RVA_NV_THUNK_BYTE, SRV_RVA_NV_TAG_BYTE, SRV_RVA_NV_TAB_BYTE + 0x18,
+    { SJ_WIN64_LUNA_NV_BYTE, "set",
       (void *)sj_srv_dir_nv_u8_set, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "net_byte", SRV_RVA_NV_THUNK_BYTE, SRV_RVA_NV_TAG_BYTE, SRV_RVA_NV_TAB_BYTE + 0x30,
+    { SJ_WIN64_LUNA_NV_BYTE, "value",
       (void *)sj_srv_dir_nv_u8_val, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
 
-    { "net_shortint", SRV_RVA_NV_THUNK_SHORTINT, SRV_RVA_NV_TAG_SHORTINT, SRV_RVA_NV_TAB_SHORTINT + 0x00,
+    { SJ_WIN64_LUNA_NV_SHORTINT, "set_local",
       (void *)sj_srv_dir_nv_u16_set_local, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "net_shortint", SRV_RVA_NV_THUNK_SHORTINT, SRV_RVA_NV_TAG_SHORTINT, SRV_RVA_NV_TAB_SHORTINT + 0x18,
+    { SJ_WIN64_LUNA_NV_SHORTINT, "set",
       (void *)sj_srv_dir_nv_u16_set, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "net_shortint", SRV_RVA_NV_THUNK_SHORTINT, SRV_RVA_NV_TAG_SHORTINT, SRV_RVA_NV_TAB_SHORTINT + 0x30,
+    { SJ_WIN64_LUNA_NV_SHORTINT, "value",
       (void *)sj_srv_dir_nv_s16_val, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
 
-    { "net_ushortint", SRV_RVA_NV_THUNK_USHORTINT, SRV_RVA_NV_TAG_USHORTINT, SRV_RVA_NV_TAB_USHORTINT + 0x00,
+    { SJ_WIN64_LUNA_NV_USHORTINT, "set_local",
       (void *)sj_srv_dir_nv_u16_set_local, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "net_ushortint", SRV_RVA_NV_THUNK_USHORTINT, SRV_RVA_NV_TAG_USHORTINT, SRV_RVA_NV_TAB_USHORTINT + 0x18,
+    { SJ_WIN64_LUNA_NV_USHORTINT, "set",
       (void *)sj_srv_dir_nv_u16_set, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "net_ushortint", SRV_RVA_NV_THUNK_USHORTINT, SRV_RVA_NV_TAG_USHORTINT, SRV_RVA_NV_TAB_USHORTINT + 0x30,
+    { SJ_WIN64_LUNA_NV_USHORTINT, "value",
       (void *)sj_srv_dir_nv_u16_val, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
 
-    { "net_int", SRV_RVA_NV_THUNK_INT, SRV_RVA_NV_TAG_INT, SRV_RVA_NV_TAB_INT + 0x00,
+    { SJ_WIN64_LUNA_NV_INT, "set_local",
       (void *)sj_srv_dir_nv_u32_set_local, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "net_int", SRV_RVA_NV_THUNK_INT, SRV_RVA_NV_TAG_INT, SRV_RVA_NV_TAB_INT + 0x18,
+    { SJ_WIN64_LUNA_NV_INT, "set",
       (void *)sj_srv_dir_nv_u32_set, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "net_int", SRV_RVA_NV_THUNK_INT, SRV_RVA_NV_TAG_INT, SRV_RVA_NV_TAB_INT + 0x30,
+    { SJ_WIN64_LUNA_NV_INT, "value",
       (void *)sj_srv_dir_nv_s32_val, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
 
-    { "net_uint", SRV_RVA_NV_THUNK_UINT, SRV_RVA_NV_TAG_UINT, SRV_RVA_NV_TAB_UINT + 0x00,
+    { SJ_WIN64_LUNA_NV_UINT, "set_local",
       (void *)sj_srv_dir_nv_u32_set_local, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "net_uint", SRV_RVA_NV_THUNK_UINT, SRV_RVA_NV_TAG_UINT, SRV_RVA_NV_TAB_UINT + 0x18,
+    { SJ_WIN64_LUNA_NV_UINT, "set",
       (void *)sj_srv_dir_nv_u32_set, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "net_uint", SRV_RVA_NV_THUNK_UINT, SRV_RVA_NV_TAG_UINT, SRV_RVA_NV_TAB_UINT + 0x30,
+    { SJ_WIN64_LUNA_NV_UINT, "value",
       (void *)sj_srv_dir_nv_u32_val, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
 
-    { "net_bool", SRV_RVA_NV_THUNK_BOOL, SRV_RVA_NV_TAG_BOOL, SRV_RVA_NV_TAB_BOOL + 0x00,
+    { SJ_WIN64_LUNA_NV_BOOL, "set_local",
       (void *)sj_srv_dir_nv_bool_set_local, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "net_bool", SRV_RVA_NV_THUNK_BOOL, SRV_RVA_NV_TAG_BOOL, SRV_RVA_NV_TAB_BOOL + 0x18,
+    { SJ_WIN64_LUNA_NV_BOOL, "set",
       (void *)sj_srv_dir_nv_bool_set, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "net_bool", SRV_RVA_NV_THUNK_BOOL, SRV_RVA_NV_TAG_BOOL, SRV_RVA_NV_TAB_BOOL + 0x30,
+    { SJ_WIN64_LUNA_NV_BOOL, "value",
       (void *)sj_srv_dir_nv_bool_val, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
 
-    { "net_hash", SRV_RVA_NV_THUNK_HASH, SRV_RVA_NV_TAG_HASH, SRV_RVA_NV_TAB_HASH + 0x00,
+    { SJ_WIN64_LUNA_NV_HASH, "set_local",
       (void *)sj_srv_dir_nv_hash_set_local, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM_OR_STRHASH, 0, 0, SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 1 },
-    { "net_hash", SRV_RVA_NV_THUNK_HASH, SRV_RVA_NV_TAG_HASH, SRV_RVA_NV_TAB_HASH + 0x18,
+    { SJ_WIN64_LUNA_NV_HASH, "set",
       (void *)sj_srv_dir_nv_hash_set, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM_OR_STRHASH, 0, 0, SJ_DRET_VOID, 0, 1 },
-    { "net_hash", SRV_RVA_NV_THUNK_HASH, SRV_RVA_NV_TAG_HASH, SRV_RVA_NV_TAB_HASH + 0x30,
+    { SJ_WIN64_LUNA_NV_HASH, "value",
       (void *)sj_srv_dir_nv_u32_val, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
 
-    { "net_tinybyte", SRV_RVA_NV_THUNK_TINYBYTE, SRV_RVA_NV_TAG_TINYBYTE, SRV_RVA_NV_TAB_TINYBYTE + 0x00,
+    { SJ_WIN64_LUNA_NV_TINYBYTE, "set_local",
       (void *)sj_srv_dir_nv_u8_set_local, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "net_tinybyte", SRV_RVA_NV_THUNK_TINYBYTE, SRV_RVA_NV_TAG_TINYBYTE, SRV_RVA_NV_TAB_TINYBYTE + 0x18,
+    { SJ_WIN64_LUNA_NV_TINYBYTE, "set",
       (void *)sj_srv_dir_nv_u8_set, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "net_tinybyte", SRV_RVA_NV_THUNK_TINYBYTE, SRV_RVA_NV_TAG_TINYBYTE, SRV_RVA_NV_TAB_TINYBYTE + 0x30,
+    { SJ_WIN64_LUNA_NV_TINYBYTE, "value",
       (void *)sj_srv_dir_nv_u8_val, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
 
-    { "net_smallbyte", SRV_RVA_NV_THUNK_SMALLBYTE, SRV_RVA_NV_TAG_SMALLBYTE, SRV_RVA_NV_TAB_SMALLBYTE + 0x00,
+    { SJ_WIN64_LUNA_NV_SMALLBYTE, "set_local",
       (void *)sj_srv_dir_nv_u8_set_local, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "net_smallbyte", SRV_RVA_NV_THUNK_SMALLBYTE, SRV_RVA_NV_TAG_SMALLBYTE, SRV_RVA_NV_TAB_SMALLBYTE + 0x18,
+    { SJ_WIN64_LUNA_NV_SMALLBYTE, "set",
       (void *)sj_srv_dir_nv_u8_set, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "net_smallbyte", SRV_RVA_NV_THUNK_SMALLBYTE, SRV_RVA_NV_TAG_SMALLBYTE, SRV_RVA_NV_TAB_SMALLBYTE + 0x30,
+    { SJ_WIN64_LUNA_NV_SMALLBYTE, "value",
       (void *)sj_srv_dir_nv_u8_val, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
 
     /* Wave 3 (+26 verified lua=0 leaves -> 216 total: 100% direct-r24 + 17 hot server leaves) */
-    { "LightWatcher", SRV_RVA_LUNA_THUNK_LIGHTW, SRV_RVA_LUNA_TAG_LIGHTW, SRV_RVA_REG_LW_SET_LTHRESH,
+    { SJ_WIN64_LUNA_LIGHTW, "SetLightThresh",
       (void *)sj_srv_dir_lw_set_lthresh, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "LightWatcher", SRV_RVA_LUNA_THUNK_LIGHTW, SRV_RVA_LUNA_TAG_LIGHTW, SRV_RVA_REG_LW_SET_DTHRESH,
+    { SJ_WIN64_LUNA_LIGHTW, "SetDarkThresh",
       (void *)sj_srv_dir_lw_set_dthresh, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
-    { "LightWatcher", SRV_RVA_LUNA_THUNK_LIGHTW, SRV_RVA_LUNA_TAG_LIGHTW, SRV_RVA_REG_LW_SET_MTHRESH,
+    { SJ_WIN64_LUNA_LIGHTW, "SetMinLightThresh",
       (void *)sj_srv_dir_lw_set_mthresh, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
 
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_GET_CALCRAD,
+    { SJ_WIN64_LUNA_LIGHT, "GetCalculatedRadius",
       (void *)sj_srv_dir_light_get_calcrad, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_GET_COLOUR,
+    { SJ_WIN64_LUNA_LIGHT, "GetColour",
       (void *)sj_srv_dir_light_get_colour, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_NUM3, SJ_DCALL_PURE_READ, 0 },
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_SET_DISSR,
+    { SJ_WIN64_LUNA_LIGHT, "SetDisableOnSceneRemoval",
       (void *)sj_srv_dir_light_set_dissr, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_BOOL, 0, 0, SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "Light", SRV_RVA_LUNA_THUNK_LIGHT, SRV_RVA_LUNA_TAG_LIGHT, SRV_RVA_REG_LIGHT_GET_DISSR,
+    { SJ_WIN64_LUNA_LIGHT, "GetDisableOnSceneRemoval",
       (void *)sj_srv_dir_light_get_dissr, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_OPT_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
 
-    { "MiniMapEntity", SRV_RVA_LUNA_THUNK_MINIMAP, SRV_RVA_LUNA_TAG_MINIMAP, SRV_RVA_REG_MM_SET_CANUCACHE,
+    { SJ_WIN64_LUNA_MINIMAP, "SetCanUseCache",
       (void *)sj_srv_dir_mm_set_canucache, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_BOOL, 0, 0, SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "MiniMapEntity", SRV_RVA_LUNA_THUNK_MINIMAP, SRV_RVA_LUNA_TAG_MINIMAP, SRV_RVA_REG_MM_SET_ISPROXY,
+    { SJ_WIN64_LUNA_MINIMAP, "SetIsProxy",
       (void *)sj_srv_dir_mm_set_isproxy, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_BOOL, 0, 0, SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "MiniMapEntity", SRV_RVA_LUNA_THUNK_MINIMAP, SRV_RVA_LUNA_TAG_MINIMAP, SRV_RVA_REG_MM_SET_ALWOUTVRS,
+    { SJ_WIN64_LUNA_MINIMAP, "SetAlwaysOutsideVRS",
       (void *)sj_srv_dir_mm_set_alwoutvrs, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_BOOL, 0, 0, SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "MiniMapEntity", SRV_RVA_LUNA_THUNK_MINIMAP, SRV_RVA_LUNA_TAG_MINIMAP, SRV_RVA_REG_MM_GET_ALWOUTVRS,
+    { SJ_WIN64_LUNA_MINIMAP, "GetAlwaysOutsideVRS",
       (void *)sj_srv_dir_mm_get_alwoutvrs, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_OPT_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
 
-    { "SoundEmitter", SRV_RVA_LUNA_THUNK_SOUND, SRV_RVA_LUNA_TAG_SOUND, SRV_RVA_REG_SND_OVERVOLMULT,
+    { SJ_WIN64_LUNA_SOUND, "OverrideVolumeMultiplier",
       (void *)sj_srv_dir_snd_overvolmult, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0, SJ_DRET_VOID, 0, 0 },
 
-    { "GroundCreep", SRV_RVA_LUNA_THUNK_GCREEP, SRV_RVA_LUNA_TAG_GCREEP, SRV_RVA_REG_GC_ON_CREEP,
+    { SJ_WIN64_LUNA_GCREEP, "OnCreep",
       (void *)sj_srv_dir_gc_on_creep, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "RoadManager", SRV_RVA_LUNA_THUNK_ROADMGR, SRV_RVA_LUNA_TAG_ROADMGR, SRV_RVA_REG_RM_IS_ON_ROAD,
+    { SJ_WIN64_LUNA_ROADMGR, "IsOnRoad",
       (void *)sj_srv_dir_rm_is_on_road, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
 
-    { "Pathfinder", SRV_RVA_LUNA_THUNK_PATHFINDER, SRV_RVA_LUNA_TAG_PATHFINDER, SRV_RVA_REG_PF_HAS_WALL,
+    { SJ_WIN64_LUNA_PATHFINDER, "HasWall",
       (void *)sj_srv_dir_pf_has_wall, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "Pathfinder", SRV_RVA_LUNA_THUNK_PATHFINDER, SRV_RVA_LUNA_TAG_PATHFINDER, SRV_RVA_REG_PF_GET_STATUS,
+    { SJ_WIN64_LUNA_PATHFINDER, "GetSearchStatus",
       (void *)sj_srv_dir_pf_get_status, 2, 3, SJ_DARG_SELF_THIS, SJ_DARG_INT32, SJ_DARG_OUT3_PTR, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Pathfinder", SRV_RVA_LUNA_THUNK_PATHFINDER, SRV_RVA_LUNA_TAG_PATHFINDER, SRV_RVA_REG_PF_KILL_SEARCH,
+    { SJ_WIN64_LUNA_PATHFINDER, "KillSearch",
       (void *)sj_srv_dir_pf_kill_search, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0, SJ_DRET_VOID, 0, 0 },
 
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_IS_NOTVALID,
+    { SJ_WIN64_LUNA_MAP, "IsNotValidGroundAtPoint",
       (void *)sj_srv_dir_map_is_notvalid, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_OPT_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_GET_NODEID_PT,
+    { SJ_WIN64_LUNA_MAP, "GetNodeIdAtPoint",
       (void *)sj_srv_dir_map_get_nodeid_pt, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_GET_TILENODE,
+    { SJ_WIN64_LUNA_MAP, "GetTileNodeId",
       (void *)sj_srv_dir_map_get_tilenode, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_INT32, SJ_DARG_INT32, 0,
       SJ_DRET_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_GET_ISLAND,
+    { SJ_WIN64_LUNA_MAP, "GetIslandAtPoint",
       (void *)sj_srv_dir_map_get_island, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_NUM, SJ_DCALL_PURE_READ, 0 },
 
-    { "Network", SRV_RVA_LUNA_THUNK_NETWORK, SRV_RVA_LUNA_TAG_NETWORK, SRV_RVA_REG_NET_GET_UFLAGS,
+    { SJ_WIN64_LUNA_NETWORK, "GetUserFlags",
       (void *)sj_srv_dir_net_get_uflags, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "Network", SRV_RVA_LUNA_THUNK_NETWORK, SRV_RVA_LUNA_TAG_NETWORK, SRV_RVA_REG_NET_IS_ADMIN,
+    { SJ_WIN64_LUNA_NETWORK, "IsServerAdmin",
       (void *)sj_srv_dir_net_is_admin, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_OPT_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "Network", SRV_RVA_LUNA_THUNK_NETWORK, SRV_RVA_LUNA_TAG_NETWORK, SRV_RVA_REG_NET_IS_CONSEC,
+    { SJ_WIN64_LUNA_NETWORK, "IsConsecutiveMatch",
       (void *)sj_srv_dir_net_is_consec, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_OPT_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "Network", SRV_RVA_LUNA_THUNK_NETWORK, SRV_RVA_LUNA_TAG_NETWORK, SRV_RVA_REG_NET_IS_FRIENDS,
+    { SJ_WIN64_LUNA_NETWORK, "IsPlayingWithFriends",
       (void *)sj_srv_dir_net_is_friends, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_OPT_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "Network", SRV_RVA_LUNA_THUNK_NETWORK, SRV_RVA_LUNA_TAG_NETWORK, SRV_RVA_REG_NET_IS_BORROWED,
+    { SJ_WIN64_LUNA_NETWORK, "IsBorrowed",
       (void *)sj_srv_dir_net_is_borrowed, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_OPT_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
 
     /* Wave 4 R25+R26 Leaves (+13 -> 229 total) */
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_HAS_ANY_TAG,
+    { SJ_WIN64_LUNA_ENTITY, "HasAnyTag",
       (void *)sj_srv_dir_ent_has_any_tag_r26, 4, 4,
       SJ_DARG_SELF_THIS, SJ_DARG_STR_PTR, SJ_DARG_OPT_STR_PTR, SJ_DARG_OPT_STR_PTR,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_HAS_ALL_TAGS,
+    { SJ_WIN64_LUNA_ENTITY, "HasAllTags",
       (void *)sj_srv_dir_ent_has_all_tags_r26, 4, 4,
       SJ_DARG_SELF_THIS, SJ_DARG_STR_PTR, SJ_DARG_OPT_STR_PTR, SJ_DARG_OPT_STR_PTR,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "Transform", SRV_RVA_LUNA_THUNK_TRANSFORM, SRV_RVA_LUNA_TAG_TRANSFORM, SRV_RVA_REG_TR_SET_ON_PLAT,
+    { SJ_WIN64_LUNA_TRANSFORM, "SetIsOnPlatform",
       (void *)sj_srv_dir_tr_set_on_platform, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_BOOL, 0, 0,
       SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_IS_PASSABLE,
+    { SJ_WIN64_LUNA_PHYSICS, "IsPassable",
       (void *)sj_srv_dir_phys_is_passable, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_OPT_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_CHECK_GRID,
+    { SJ_WIN64_LUNA_PHYSICS, "CheckGridOffset",
       (void *)sj_srv_dir_phys_check_grid, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, 0,
       SJ_DRET_OPT_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_INHSORT,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetInheritsSortKey",
       (void *)sj_srv_dir_anim_get_inh_sort, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_OPT_BOOL, SJ_DCALL_NOFPRCLOBBER | SJ_DCALL_PURE_READ, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_INHSORT,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetInheritsSortKey",
       (void *)sj_srv_dir_anim_set_inh_sort, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_BOOL, 0, 0,
       SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_HUE,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetHue",
       (void *)sj_srv_dir_anim_get_hue, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_SAT,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetSaturation",
       (void *)sj_srv_dir_anim_get_sat, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_GET_BRI,
+    { SJ_WIN64_LUNA_ANIMSTATE, "GetBrightness",
       (void *)sj_srv_dir_anim_get_bri, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_OPT_NUM, SJ_DCALL_PURE_READ, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_OVR_SHADE,
+    { SJ_WIN64_LUNA_ANIMSTATE, "OverrideShade",
       (void *)sj_srv_dir_anim_ovr_shade, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_NUM, 0, 0,
       SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_EROSION,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetErosionParams",
       (void *)sj_srv_dir_anim_set_erosion, 4, 4, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_HAT_OFF,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetHatOffset",
       (void *)sj_srv_dir_anim_set_hat_off, 3, 3, SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, 0,
       SJ_DRET_VOID, 0, 0 },
 
     /* Wave 5 R27+R28 Leaves (+7 -> 236 total) */
-    { "SoundEmitter", SRV_RVA_LUNA_THUNK_SOUND, SRV_RVA_LUNA_TAG_SOUND, SRV_RVA_REG_SND_SETPARAM,
+    { SJ_WIN64_LUNA_SOUND, "SetParameter",
       (void *)sj_srv_dir_snd_set_param_r27, 4, 4,
       SJ_DARG_SELF_THIS, SJ_DARG_STR_PTR, SJ_DARG_STR_PTR, SJ_DARG_NUM,
       SJ_DRET_VOID, 0, 0 },
-    { "AnimState", SRV_RVA_LUNA_THUNK_ANIMSTATE, SRV_RVA_LUNA_TAG_ANIMSTATE, SRV_RVA_REG_ANIM_SET_CSBO,
+    { SJ_WIN64_LUNA_ANIMSTATE, "SetClientsideBuildOverride",
       (void *)sj_srv_dir_anim_set_csbo_r27, 4, 4,
       SJ_DARG_SELF_THIS, SJ_DARG_STR_PTR, SJ_DARG_STR_PTR, SJ_DARG_STR_PTR,
       SJ_DRET_VOID, 0, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_RETIRE,
+    { SJ_WIN64_LUNA_ENTITY, "Retire",
       (void *)sj_srv_dir_ent_retire_r27, 1, 1, SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_VOID, 0, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_SET_PARENT,
+    { SJ_WIN64_LUNA_ENTITY, "SetParent",
       (void *)sj_srv_dir_ent_set_parent_r28, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_OPT_UDATA_THIS, 0, 0,
       SJ_DRET_VOID, 0, 0 },
-    { "net_entity", SRV_RVA_NV_THUNK_ENTITY, SRV_RVA_NV_TAG_ENTITY, SRV_RVA_REG_NV_ENT_SET,
+    { SJ_WIN64_LUNA_NV_ENTITY, "set",
       (void *)sj_srv_dir_nv_ent_set_nil_r28, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_OPT_STR_PTR, 0, 0,
       SJ_DRET_VOID, 0, 0 },
-    { "net_entity", SRV_RVA_NV_THUNK_ENTITY, SRV_RVA_NV_TAG_ENTITY, SRV_RVA_REG_NV_ENT_SETLOCAL,
+    { SJ_WIN64_LUNA_NV_ENTITY, "set_local",
       (void *)sj_srv_dir_nv_ent_set_local_nil_r28, 2, 2, SJ_DARG_SELF_THIS, SJ_DARG_OPT_STR_PTR, 0, 0,
       SJ_DRET_VOID, 0, 0 },
 #ifdef STARVEJIT_HAS_R28_BRIDGE_HELPERS
-    { "Sim", SRV_RVA_LUNA_THUNK_SIM, SRV_RVA_LUNA_TAG_SIM, SRV_RVA_REG_SIM_CREATE_ENT,
+    { SJ_WIN64_LUNA_SIM, "CreateEntity",
       (void *)sj_srv_dir_sim_create_entity_r28, 1, 2, SJ_DARG_SELF_THIS, SJ_DARG_LUA_STATE, 0, 0,
       SJ_DRET_UDATA, 0, 0 },
 #endif
 
     /* Wave 6 R30 Leaves (+7 verified zero-Lua-reentry -> 243 total) */
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_GET_TCENTER,
+    { SJ_WIN64_LUNA_MAP, "GetTileCenterPoint",
       (void *)sj_srv_dir_map_get_tile_center_w6, 4, 4,
       SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_OUT3_PTR,
       SJ_DRET_NUM3, SJ_DCALL_PURE_READ, 0 },
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_TILE_VISITED,
+    { SJ_WIN64_LUNA_MAP, "TileVisited",
       (void *)sj_srv_dir_map_tile_visited_w6, 3, 3,
       SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, 0,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "Pathfinder", SRV_RVA_LUNA_THUNK_PATHFINDER, SRV_RVA_LUNA_TAG_PATHFINDER, SRV_RVA_REG_PF_HAS_HOPPABLE,
+    { SJ_WIN64_LUNA_PATHFINDER, "HasStaticHoppablePlatform",
       (void *)sj_srv_dir_pf_has_hoppable_w6, 4, 4,
       SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
-    { "Pathfinder", SRV_RVA_LUNA_THUNK_PATHFINDER, SRV_RVA_LUNA_TAG_PATHFINDER, SRV_RVA_REG_PF_ADD_WALL,
+    { SJ_WIN64_LUNA_PATHFINDER, "AddWall",
       (void *)sj_srv_dir_pf_add_wall_w6, 4, 4,
       SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_VOID, 0, 0 },
-    { "Pathfinder", SRV_RVA_LUNA_THUNK_PATHFINDER, SRV_RVA_LUNA_TAG_PATHFINDER, SRV_RVA_REG_PF_REM_WALL,
+    { SJ_WIN64_LUNA_PATHFINDER, "RemoveWall",
       (void *)sj_srv_dir_pf_rem_wall_w6, 4, 4,
       SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_NUM,
       SJ_DRET_VOID, 0, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_SET_SELECTED,
+    { SJ_WIN64_LUNA_ENTITY, "SetSelected",
       (void *)sj_srv_dir_ent_set_selected_w6, 2, 2,
       SJ_DARG_SELF_THIS, SJ_DARG_STRICT_BOOL, 0, 0,
       SJ_DRET_VOID, SJ_DCALL_NOFPRCLOBBER, 0 },
-    { "Entity", SRV_RVA_LUNA_THUNK_ENTITY, SRV_RVA_LUNA_TAG_ENTITY, SRV_RVA_REG_ENT_CAN_PRED_MVMT,
+    { SJ_WIN64_LUNA_ENTITY, "CanPredictMovement",
       (void *)sj_srv_dir_ent_can_predict_w6, 1, 1,
       SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_BOOL, SJ_DCALL_PURE_READ, 0 },
 
     /* Wave 7 Opt 24 (Opt 74E-1): +2 SJ_DRET_NUM2 Map pure leaves (243 -> 245 total) */
 #ifdef STARVEJIT_HAS_R32_BRIDGE_HELPERS
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_GET_TCOORDS,
+    { SJ_WIN64_LUNA_MAP, "GetTileCoordsAtPoint",
       (void *)sj_srv_dir_map_get_tile_coords_w7, 4, 4,
       SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_OUT3_PTR,
       SJ_DRET_NUM2, SJ_DCALL_PURE_READ | SJ_DCALL_NO_TAB_MUT, 0 },
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_GET_TXY,
+    { SJ_WIN64_LUNA_MAP, "GetTileXYAtPoint",
       (void *)sj_srv_dir_map_get_tile_xy_w7, 4, 4,
       SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_OUT3_PTR,
       SJ_DRET_NUM2, SJ_DCALL_PURE_READ | SJ_DCALL_NO_TAB_MUT, 0 },
 #endif
 
     /* Wave 8 Opt 32 (Wave 12): +6 Direct-Bridge leaves (245 -> 251 total) */
-    { "Sim", SRV_RVA_LUNA_THUNK_SIM, SRV_RVA_LUNA_TAG_SIM, SRV_RVA_REG_SIM_GET_REALTIME,
+    { SJ_WIN64_LUNA_SIM, "GetRealTime",
       (void *)sj_srv_dir_sim_get_realtime_w8, 1, 1,
       SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_NUM, SJ_DCALL_PURE_READ | SJ_DCALL_NO_TAB_MUT, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_CLR_LCMASK,
+    { SJ_WIN64_LUNA_PHYSICS, "ClearLocalCollisionMask",
       (void *)sj_srv_dir_phys_clr_local_cmask_w8, 1, 1,
       SJ_DARG_SELF_THIS, 0, 0, 0,
       SJ_DRET_VOID, SJ_DCALL_NO_TAB_MUT, 0 },
-    { "Physics", SRV_RVA_LUNA_THUNK_PHYSICS, SRV_RVA_LUNA_TAG_PHYSICS, SRV_RVA_REG_PHYS_SET_LCMASK,
+    { SJ_WIN64_LUNA_PHYSICS, "SetLocalCollisionMask",
       (void *)sj_srv_dir_phys_set_local_cmask_w8, 2, 2,
       SJ_DARG_SELF_THIS, SJ_DARG_INT32, 0, 0,
       SJ_DRET_VOID, SJ_DCALL_NO_TAB_MUT, 0 },
 #ifdef STARVEJIT_HAS_R32_BRIDGE_HELPERS
-    { "Pathfinder", SRV_RVA_LUNA_THUNK_PATHFINDER, SRV_RVA_LUNA_TAG_PATHFINDER, SRV_RVA_REG_PF_GET_TILE_IDX,
+    { SJ_WIN64_LUNA_PATHFINDER, "GetPathTileIndexFromPoint",
       (void *)sj_srv_dir_pf_get_tile_idx_w8, 4, 4,
       SJ_DARG_SELF_THIS, SJ_DARG_NUM, SJ_DARG_NUM, SJ_DARG_OUT3_PTR,
       SJ_DRET_NUM2, SJ_DCALL_PURE_READ | SJ_DCALL_NO_TAB_MUT, 0 },
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_GET_SIZE,
+    { SJ_WIN64_LUNA_MAP, "GetSize",
       (void *)sj_srv_dir_map_get_size_w8, 1, 2,
       SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_NUM2, SJ_DCALL_PURE_READ | SJ_DCALL_NO_TAB_MUT, 0 },
-    { "Map", SRV_RVA_LUNA_THUNK_MAP, SRV_RVA_LUNA_TAG_MAP, SRV_RVA_REG_MAP_GET_WORLDSZ,
+    { SJ_WIN64_LUNA_MAP, "GetWorldSize",
       (void *)sj_srv_dir_map_get_size_w8, 1, 2,
       SJ_DARG_SELF_THIS, SJ_DARG_OUT3_PTR, 0, 0,
       SJ_DRET_NUM2, SJ_DCALL_PURE_READ | SJ_DCALL_NO_TAB_MUT, 0 },
@@ -8068,36 +7521,51 @@ int sj_dst_opt_win64_server_register_direct(lua_State *L)
 
   for (i = 0; i < n; i++) {
     const SjSrvDbSpec *sp = &specs[i];
+    const SjWin64LunaClassRva *lc = &g_srv_rvas->luna[sp->cls_idx];
+    uintptr_t reg_rva;
+    void *native_fn = sp->native_fn;
     /* SetParent can trigger sleep/wake callbacks. A trace returning from
        the native leaf was observed with a displaced Lua frame. Keep the
        normal C call boundary for these mutations. */
-    if (sp->reg_rva == SRV_RVA_REG_ENT_SET_PARENT) continue;
+    if (sp->cls_idx == SJ_WIN64_LUNA_ENTITY && strcmp(sp->method_name, "SetParent") == 0)
+      continue;
+    reg_rva = sj_win64_find_luna_reg_rva(g_srv_base, lc->reg_table_rva, sp->method_name);
+    if (!reg_rva)
+      continue;
+    /* Client-specific NetworkProxy semantics: NEVER bind const_true on client! */
+    if (g_srv_rvas->is_client && sp->cls_idx == SJ_WIN64_LUNA_NETPROXY) {
+      if (strcmp(sp->method_name, "IsDedicated") == 0)
+        native_fn = (void *)sj_srv_dir_np_const_false;
+      else if (strcmp(sp->method_name, "GetIsHosting") == 0)
+        native_fn = (void *)sj_srv_dir_np_client_is_hosting;
+    }
     SJDirectCFuncDesc d;
     memset(&d, 0, sizeof(d));
-    d.lua_cfunc        = (lua_CFunction)(g_srv_base + sp->thunk_rva);
+    d.lua_cfunc        = (lua_CFunction)(g_srv_base + lc->thunk_rva);
     d.match_uv0_lud    = 1;
-    d.expected_uv0_lud = (void *)(g_srv_base + sp->reg_rva);
-    d.native_fn        = sp->native_fn;
+    d.expected_uv0_lud = (void *)(g_srv_base + reg_rva);
+    d.native_fn        = native_fn;
     d.nlua_args        = sp->nlua_args;
     d.nnative_args     = sp->nnative_args;
-    if (sp->reg_rva == SRV_RVA_REG_ANIM_PLAY ||
-        sp->reg_rva == SRV_RVA_REG_SND_PLAY ||
-        sp->reg_rva == SRV_RVA_REG_ENT_HAS_ANY_TAG ||
-        sp->reg_rva == SRV_RVA_REG_ENT_HAS_ALL_TAGS)
+    if ((sp->cls_idx == SJ_WIN64_LUNA_ANIMSTATE && strcmp(sp->method_name, "PlayAnimation") == 0) ||
+        (sp->cls_idx == SJ_WIN64_LUNA_SOUND && strcmp(sp->method_name, "PlaySound") == 0) ||
+        (sp->cls_idx == SJ_WIN64_LUNA_ENTITY &&
+         (strcmp(sp->method_name, "HasAnyTag") == 0 || strcmp(sp->method_name, "HasAllTags") == 0)))
       d.min_lua_args = 2;
-    else if (sp->reg_rva == SRV_RVA_REG_ENT_SET_PARENT ||
-             sp->reg_rva == SRV_RVA_REG_NV_ENT_SET ||
-             sp->reg_rva == SRV_RVA_REG_NV_ENT_SETLOCAL)
+    else if (sp->cls_idx == SJ_WIN64_LUNA_NV_ENTITY &&
+             (strcmp(sp->method_name, "set") == 0 || strcmp(sp->method_name, "set_local") == 0))
       d.min_lua_args = 1;
     d.arg_kinds[0]     = sp->a0;
     d.arg_kinds[1]     = sp->a1;
     d.arg_kinds[2]     = sp->a2;
     d.arg_kinds[3]     = sp->a3;
-    if (sp->reg_rva == SRV_RVA_REG_MAP_GET_TCENTER ||
-        sp->reg_rva == SRV_RVA_REG_MAP_GET_TCOORDS ||
-        sp->reg_rva == SRV_RVA_REG_MAP_GET_TXY ||
-        sp->reg_rva == SRV_RVA_REG_PF_GET_TILE_IDX) {
-      /* 0x0bfb40, 0x0c03d0, 0x0bf990, 0x0ad190 all ignore pos[1] (y): pass (self=1, x=2, z=4, out3). */
+    if ((sp->cls_idx == SJ_WIN64_LUNA_MAP &&
+         (strcmp(sp->method_name, "GetTileCenterPoint") == 0 ||
+          strcmp(sp->method_name, "GetTileCoordsAtPoint") == 0 ||
+          strcmp(sp->method_name, "GetTileXYAtPoint") == 0)) ||
+        (sp->cls_idx == SJ_WIN64_LUNA_PATHFINDER &&
+         strcmp(sp->method_name, "GetPathTileIndexFromPoint") == 0)) {
+      /* All four ignore pos[1] (y): pass (self=1, x=2, z=4, out3). */
       d.arg_lua_pos[0] = 1;
       d.arg_lua_pos[1] = 2;
       d.arg_lua_pos[2] = 4;
@@ -8105,19 +7573,19 @@ int sj_dst_opt_win64_server_register_direct(lua_State *L)
     }
     d.ret_kind         = sp->ret_kind;
     d.flags            = sp->flags;
-    d.ud_mt_name       = sp->mt;
+    d.ud_mt_name       = lc->class_name;
     d.min_ud_len       = 0x18;
     d.tag_ofs          = 0x08;
     d.this_ofs         = 0x00;
-    d.expected_tag     = (void *)(g_srv_base + sp->tag_rva);
+    d.expected_tag     = (void *)(g_srv_base + lc->tag_rva);
     d.str_hash_fn      = sp->use_strhash ? sj_srv_string_hash_len : NULL;
     if (starvejit_register_direct_cfunc(L, &d) == 0)
       count++;
   }
   if (count > 0 && !g_srv_direct_logged && g_srv_log) {
     g_srv_direct_logged = 1;
-    g_srv_log("Server Direct-Bridge (Win64): registered %d/%zu verified C++ leaf intrinsics (Opt 64A guarded)",
-              count, n);
+    g_srv_log("%s Direct-Bridge (Win64): registered %d/%zu verified C++ leaf intrinsics (Opt 64A guarded)",
+              g_srv_rvas->is_client ? "Client" : "Server", count, n);
   }
   return count;
 #else
@@ -8533,19 +8001,19 @@ static int sj_srv_install_opt11_loadlua(void)
   };
   uintptr_t orig = 0;
 
-  if (!sj_srv_verify_bytes(SRV_RVA_ZLIB_INFLATE_RESET, sig_reset, 8, "zlib::inflateReset") ||
-      !sj_srv_verify_bytes(SRV_RVA_ZLIB_INFLATE_INIT2, sig_init2, 8, "zlib::inflateInit2_") ||
-      !sj_srv_verify_bytes(SRV_RVA_ZLIB_INFLATE, sig_inflate, 8, "zlib::inflate") ||
-      !sj_srv_verify_bytes(SRV_RVA_ZLIB_INFLATE_END, sig_end, 8, "zlib::inflateEnd")) {
+  if (!sj_srv_verify_bytes(g_srv_rvas->zip.zlib_inflate_reset, sig_reset, 8, "zlib::inflateReset") ||
+      !sj_srv_verify_bytes(g_srv_rvas->zip.zlib_inflate_init2, sig_init2, 8, "zlib::inflateInit2_") ||
+      !sj_srv_verify_bytes(g_srv_rvas->zip.zlib_inflate, sig_inflate, 8, "zlib::inflate") ||
+      !sj_srv_verify_bytes(g_srv_rvas->zip.zlib_inflate_end, sig_end, 8, "zlib::inflateEnd")) {
     return 0;
   }
-  g_srv_z_reset   = (srv_z_inflate_reset_fn)(g_srv_base + SRV_RVA_ZLIB_INFLATE_RESET);
-  g_srv_z_init2   = (srv_z_inflate_init2_fn)(g_srv_base + SRV_RVA_ZLIB_INFLATE_INIT2);
-  g_srv_z_inflate = (srv_z_inflate_fn)(g_srv_base + SRV_RVA_ZLIB_INFLATE);
-  g_srv_z_end     = (srv_z_inflate_end_fn)(g_srv_base + SRV_RVA_ZLIB_INFLATE_END);
+  g_srv_z_reset   = (srv_z_inflate_reset_fn)(g_srv_base + g_srv_rvas->zip.zlib_inflate_reset);
+  g_srv_z_init2   = (srv_z_inflate_init2_fn)(g_srv_base + g_srv_rvas->zip.zlib_inflate_init2);
+  g_srv_z_inflate = (srv_z_inflate_fn)(g_srv_base + g_srv_rvas->zip.zlib_inflate);
+  g_srv_z_end     = (srv_z_inflate_end_fn)(g_srv_base + g_srv_rvas->zip.zlib_inflate_end);
   g_srv_zlib_verified = 1;
 
-  if (!sj_srv_install_detour(SRV_RVA_KLEILOADLUA, sig_kll, sizeof(sig_kll), 10,
+  if (!sj_srv_install_detour(g_srv_rvas->zip.kleiloadlua, sig_kll, sizeof(sig_kll), 10,
                              (uintptr_t)sj_srv_kleiloadlua_hook, &orig,
                              "kleiloadlua")) {
     return 0;
@@ -8695,7 +8163,7 @@ static void *sj_srv_find_anim_fast(void *mgr, const SjMsvcHashedString *bank,
   int hit = 0;
   const SjMsvcAnimEntry *ae = sj_srv_anim_cache_lookup_anim(mgr, beg, end, bh, ah, &hit);
   if (hit) {
-    return ((srv_get_facing_fn)(g_srv_base + SRV_RVA_ANIM_GET_FACING))(
+    return ((srv_get_facing_fn)(g_srv_base + g_srv_rvas->anim.get_facing))(
         &ae->bank_anim_data[0], facing);
   }
 
@@ -8719,7 +8187,7 @@ static void *sj_srv_find_anim_fast(void *mgr, const SjMsvcHashedString *bank,
         if (alo < (size_t)(ae_end - ab) && ab[alo].hash == ah) {
           sj_srv_anim_cache_store_anim(mgr, beg, end, bh, ah,
                                        (uint32_t)blo, (uint32_t)alo);
-          return ((srv_get_facing_fn)(g_srv_base + SRV_RVA_ANIM_GET_FACING))(
+          return ((srv_get_facing_fn)(g_srv_base + g_srv_rvas->anim.get_facing))(
               &ab[alo].bank_anim_data[0], facing);
         }
       }
@@ -8745,14 +8213,14 @@ static int sj_srv_install_opt12_anim_cache(int *out_build, int *out_anim)
   int ok_b = 0, ok_a = 0;
 
   sj_srv_anim_cache_reset();
-  if (sj_srv_install_detour(SRV_RVA_ANIM_FIND_BUILD, sig_fb, sizeof(sig_fb), 10,
+  if (sj_srv_install_detour(g_srv_rvas->anim.find_build, sig_fb, sizeof(sig_fb), 10,
                             (uintptr_t)sj_srv_find_build_fast, &o_fb,
                             "cAnimManager::FindBuild")) {
     g_srv_orig_find_build = (srv_find_build_fn)o_fb;
     ok_b = 1;
   }
-  if (sj_srv_verify_bytes(SRV_RVA_ANIM_GET_FACING, sig_gf, 8, "cAnimBank::GetFacing") &&
-      sj_srv_install_detour(SRV_RVA_ANIM_FIND_ANIM, sig_fa, sizeof(sig_fa), 10,
+  if (sj_srv_verify_bytes(g_srv_rvas->anim.get_facing, sig_gf, 8, "cAnimBank::GetFacing") &&
+      sj_srv_install_detour(g_srv_rvas->anim.find_anim, sig_fa, sizeof(sig_fa), 10,
                             (uintptr_t)sj_srv_find_anim_fast, &o_fa,
                             "cAnimManager::FindAnim")) {
     g_srv_orig_find_anim = (srv_find_anim_fn)o_fa;
@@ -8843,7 +8311,7 @@ static int sj_srv_map_get_tcoords_hook(void *proxy, lua_State *L)
       pos[1] = (float)numberVnum(&base[1]);
       pos[2] = (float)numberVnum(&base[2]);
       out[0] = 0.0f; out[1] = 0.0f;
-      ((map_tcoords_fn)(g_srv_base + SRV_RVA_FN_MAP_GET_TCOORDS))(map, out, pos);
+      ((map_tcoords_fn)(g_srv_base + g_srv_rvas->direct.fn_map_get_tcoords))(map, out, pos);
       setnumV(&base[0], (double)out[0]);
       setnumV(&base[1], (double)out[1]);
       L->top = base + 2;
@@ -8867,7 +8335,7 @@ static int sj_srv_map_get_txy_hook(void *proxy, lua_State *L)
       pos[0] = (float)numberVnum(&base[0]);
       pos[1] = (float)numberVnum(&base[1]);
       pos[2] = (float)numberVnum(&base[2]);
-      ((map_txy_fn)(g_srv_base + SRV_RVA_FN_MAP_GET_TXY))(map, pos, &tx, &ty);
+      ((map_txy_fn)(g_srv_base + g_srv_rvas->direct.fn_map_get_txy))(map, pos, &tx, &ty);
       setnumV(&base[0], (double)tx);
       setnumV(&base[1], (double)ty);
       L->top = base + 2;
@@ -8969,7 +8437,7 @@ static int sj_srv_phys_set_cmask_hook(void *proxy, lua_State *L)
       return g_srv_orig_set_cmask(proxy, L);
     mask |= (uint16_t)(int64_t)numV(tv);
   }
-  ((set_cmask_fn)(g_srv_base + SRV_RVA_FN_PHYS_SET_CMASK))(comp, mask);
+  ((set_cmask_fn)(g_srv_base + g_srv_rvas->direct.fn_phys_set_cmask))(comp, mask);
   return 0;
 }
 
@@ -8983,7 +8451,7 @@ static int sj_srv_ent_set_parent_hook(void *proxy, lua_State *L)
     return 0;
   nargs = L->top - L->base;
   if (nargs <= 0 || tvisnil(L->base)) {
-    ((set_parent_fn)(g_srv_base + SRV_RVA_ENT_SET_PARENT_CPP))(ent, NULL, 0);
+    ((set_parent_fn)(g_srv_base + g_srv_rvas->proxies.ent_set_parent_cpp))(ent, NULL, 0);
     return 0;
   }
   if (tvisudata(L->base)) {
@@ -8991,7 +8459,7 @@ static int sj_srv_ent_set_parent_hook(void *proxy, lua_State *L)
     if (ud->len >= 0x18u) {
       const uint8_t *payload = (const uint8_t *)uddata(ud);
       if (*(void *const *)(payload + 0x08) ==
-          (const void *)(g_srv_base + SRV_RVA_LUNA_TAG_ENTITY)) {
+          (const void *)(g_srv_base + g_srv_rvas->luna[SJ_WIN64_LUNA_ENTITY].tag_rva)) {
         void *parent_proxy = *(void *const *)(payload + 0x00);
         if (parent_proxy) {
           uint8_t *parent_ent = sj_srv_ent_resolve(parent_proxy);
@@ -8999,7 +8467,7 @@ static int sj_srv_ent_set_parent_hook(void *proxy, lua_State *L)
             uint8_t flag = 0;
             if (nargs >= 2 && !tvisnil(L->base + 1) && !tvisfalse(L->base + 1))
               flag = 1;
-            ((set_parent_fn)(g_srv_base + SRV_RVA_ENT_SET_PARENT_CPP))(
+            ((set_parent_fn)(g_srv_base + g_srv_rvas->proxies.ent_set_parent_cpp))(
                 ent, parent_ent, flag);
             return 0;
           }
@@ -9076,9 +8544,9 @@ static int sj_srv_pf_isclear_hook(void *proxy, lua_State *L)
   pf = *(void **)((uint8_t *)proxy + 0x08);
   if (!pf)
     return g_srv_orig_pf_isclear(proxy, L);
-  ((w2t_fn)(g_srv_base + SRV_RVA_PF_WORLD_TO_TILE))(pf, p1, &t1[1]);
-  ((w2t_fn)(g_srv_base + SRV_RVA_PF_WORLD_TO_TILE))(pf, p2, &t2[1]);
-  lua_pushboolean(L, ((isclear_fn)(g_srv_base + SRV_RVA_PF_IS_CLEAR_CPP))(
+  ((w2t_fn)(g_srv_base + g_srv_rvas->proxies.pf_world_to_tile))(pf, p1, &t1[1]);
+  ((w2t_fn)(g_srv_base + g_srv_rvas->proxies.pf_world_to_tile))(pf, p2, &t2[1]);
+  lua_pushboolean(L, ((isclear_fn)(g_srv_base + g_srv_rvas->proxies.pf_is_clear_cpp))(
                          pf, t1, t2, flags) ? 1 : 0);
   return 1;
 }
@@ -9120,7 +8588,7 @@ static int sj_srv_sim_find_ents_reg_hook(void *proxy, lua_State *L)
     g_srv_vec_reserve(&g_srv_fereg_vec, 64);
   g_srv_fereg_vec.end = g_srv_fereg_vec.begin;
 
-  ((em_fereg_fn)(g_srv_base + SRV_RVA_EM_FIND_ENTS_REG))(
+  ((em_fereg_fn)(g_srv_base + g_srv_rvas->proxies.em_find_ents_reg))(
       em, pos, radius, reg_id, &g_srv_fereg_vec);
 
   count = (g_srv_fereg_vec.begin && g_srv_fereg_vec.end > g_srv_fereg_vec.begin)
@@ -9202,41 +8670,41 @@ static int sj_srv_install_opt13_proxies(void)
   uintptr_t orig = 0;
   int n = 0;
 
-  if (sj_srv_install_detour(SRV_RVA_ENT_HAS_ANY_TAG, sig_any, sizeof(sig_any), 9,
+  if (sj_srv_install_detour(g_srv_rvas->proxies.ent_has_any_tag, sig_any, sizeof(sig_any), 9,
                             (uintptr_t)sj_srv_ent_has_any_tag_hook, &orig,
                             "EntityProxy::HasAnyTag")) {
     g_srv_orig_has_any_tag = (srv_proxy_mfn_t)orig;
     n++;
   }
-  if (sj_srv_install_detour(SRV_RVA_ENT_HAS_ALL_TAGS, sig_all, sizeof(sig_all), 9,
+  if (sj_srv_install_detour(g_srv_rvas->proxies.ent_has_all_tags, sig_all, sizeof(sig_all), 9,
                             (uintptr_t)sj_srv_ent_has_all_tags_hook, &orig,
                             "EntityProxy::HasAllTags")) {
     g_srv_orig_has_all_tags = (srv_proxy_mfn_t)orig;
     n++;
   }
-  if (sj_srv_install_detour(SRV_RVA_PHYS_SET_CMASK_PROXY, sig_cm, sizeof(sig_cm), 10,
+  if (sj_srv_install_detour(g_srv_rvas->proxies.phys_set_cmask_proxy, sig_cm, sizeof(sig_cm), 10,
                             (uintptr_t)sj_srv_phys_set_cmask_hook, &orig,
                             "PhysicsProxy::SetCollisionMask")) {
     g_srv_orig_set_cmask = (srv_proxy_mfn_t)orig;
     n++;
   }
-  if (sj_srv_verify_bytes(SRV_RVA_ENT_SET_PARENT_CPP, sig_sp_cpp, 8, "cEntity::SetParent") &&
-      sj_srv_install_detour(SRV_RVA_ENT_SET_PARENT_PROXY, sig_sp, sizeof(sig_sp), 10,
+  if (sj_srv_verify_bytes(g_srv_rvas->proxies.ent_set_parent_cpp, sig_sp_cpp, 8, "cEntity::SetParent") &&
+      sj_srv_install_detour(g_srv_rvas->proxies.ent_set_parent_proxy, sig_sp, sizeof(sig_sp), 10,
                             (uintptr_t)sj_srv_ent_set_parent_hook, &orig,
                             "EntityProxy::SetParent")) {
     g_srv_orig_set_parent = (srv_proxy_mfn_t)orig;
     n++;
   }
-  if (sj_srv_verify_bytes(SRV_RVA_PF_WORLD_TO_TILE, sig_w2t, 8, "cPF::WorldToTile") &&
-      sj_srv_verify_bytes(SRV_RVA_PF_IS_CLEAR_CPP, sig_pfc, 8, "cPF::IsClear") &&
-      sj_srv_install_detour(SRV_RVA_PF_IS_CLEAR_PROXY, sig_pf, sizeof(sig_pf), 7,
+  if (sj_srv_verify_bytes(g_srv_rvas->proxies.pf_world_to_tile, sig_w2t, 8, "cPF::WorldToTile") &&
+      sj_srv_verify_bytes(g_srv_rvas->proxies.pf_is_clear_cpp, sig_pfc, 8, "cPF::IsClear") &&
+      sj_srv_install_detour(g_srv_rvas->proxies.pf_is_clear_proxy, sig_pf, sizeof(sig_pf), 7,
                             (uintptr_t)sj_srv_pf_isclear_hook, &orig,
                             "PathfinderProxy::IsClear")) {
     g_srv_orig_pf_isclear = (srv_proxy_mfn_t)orig;
     n++;
   }
-  if (sj_srv_verify_bytes(SRV_RVA_EM_FIND_ENTS_REG, sig_emfer, 8, "cEM::FindEntsReg") &&
-      sj_srv_install_detour(SRV_RVA_SIM_FIND_ENTS_REG, sig_fer, sizeof(sig_fer), 10,
+  if (sj_srv_verify_bytes(g_srv_rvas->proxies.em_find_ents_reg, sig_emfer, 8, "cEM::FindEntsReg") &&
+      sj_srv_install_detour(g_srv_rvas->proxies.sim_find_ents_reg, sig_fer, sizeof(sig_fer), 10,
                             (uintptr_t)sj_srv_sim_find_ents_reg_hook, &orig,
                             "SimProxy::FindEntities_Registered")) {
     g_srv_orig_find_ents_reg = (srv_proxy_mfn_t)orig;
@@ -9260,25 +8728,30 @@ static int sj_srv_install_opt13_proxies(void)
     };
     static const uint8_t sig_taon[16] = {
       0x48,0x89,0x5c,0x24,0x08, 0x57, 0x48,0x83,0xec,0x20,
-      0x48,0x8b,0xf9, 0xe8,0x4e,0xf0
+      0x48,0x8b,0xf9, 0xe8,0x00,0x00
     };
-    if (sj_srv_verify_bytes(SRV_RVA_FN_MAP_GET_TCOORDS, sig_mtc_cpp, 8, "Map::GetTileCoords_cpp") &&
-        sj_srv_install_detour(SRV_RVA_MAP_GET_TCOORDS_PROXY, sig_mtc, sizeof(sig_mtc), 10,
+    static const uint8_t mask_taon[16] = {
+      0xff,0xff,0xff,0xff,0xff, 0xff, 0xff,0xff,0xff,0xff,
+      0xff,0xff,0xff, 0xff,0x00,0x00
+    };
+    if (sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_get_tcoords, sig_mtc_cpp, 8, "Map::GetTileCoords_cpp") &&
+        sj_srv_install_detour(g_srv_rvas->proxies.map_get_tcoords_proxy, sig_mtc, sizeof(sig_mtc), 10,
                               (uintptr_t)sj_srv_map_get_tcoords_hook, &orig,
                               "MapProxy::GetTileCoordsAtPoint")) {
       g_srv_orig_map_tcoords = (srv_proxy_mfn_t)orig;
       n++;
     }
-    if (sj_srv_verify_bytes(SRV_RVA_FN_MAP_GET_TXY, sig_mtxy_cpp, 8, "Map::GetTileXY_cpp") &&
-        sj_srv_install_detour(SRV_RVA_MAP_GET_TXY_PROXY, sig_mtxy, sizeof(sig_mtxy), 10,
+    if (sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_get_txy, sig_mtxy_cpp, 8, "Map::GetTileXY_cpp") &&
+        sj_srv_install_detour(g_srv_rvas->proxies.map_get_txy_proxy, sig_mtxy, sizeof(sig_mtxy), 10,
                               (uintptr_t)sj_srv_map_get_txy_hook, &orig,
                               "MapProxy::GetTileXYAtPoint")) {
       g_srv_orig_map_txy = (srv_proxy_mfn_t)orig;
       n++;
     }
-    if (sj_srv_install_detour(SRV_RVA_LUA_TOARRAYORNIL, sig_taon, sizeof(sig_taon), 10,
-                              (uintptr_t)sj_srv_toarrayornil_hook, &orig,
-                              "toarrayornil")) {
+    if (sj_srv_install_detour_masked(g_srv_rvas->proxies.lua_toarrayornil, sig_taon, mask_taon,
+                                     sizeof(sig_taon), 10,
+                                     (uintptr_t)sj_srv_toarrayornil_hook, &orig,
+                                     "toarrayornil")) {
       n++;
     }
   }
@@ -9299,54 +8772,42 @@ SJ_SRV_API int sj_srv_rm3_comp_is_clean(const uint8_t *comp, uintptr_t exe_base)
   if (!vtbl)
     return 0;
   /* Non-networked component: vtbl[+0x80] != GetNetworkInterface_This (0x22b070) */
-  if (vtbl[0x80 / sizeof(void *)] != (void *)(exe_base + SRV_RVA_COMP_GETNET_THIS))
+  if (vtbl[0x80 / sizeof(void *)] != (void *)(exe_base + g_srv_rvas->rm3.comp_getnet_this))
     return 1;
   if ((uintptr_t)vtbl < exe_base)
     return 0;
   v_rva = (uintptr_t)vtbl - exe_base;
 
-  switch (v_rva) {
-    case SRV_RVA_VTBL_COMP_TRANSFORM:
-      /* 0x8874d..0x88774: fullSync==0 -> clean iff *(uint16_t*)(comp+0x1ba)==0 */
+  {
+    const SjWin64Rvas_Rm3 *rm3 = &g_srv_rvas->rm3;
+    if (v_rva == rm3->vtbl_comp_transform)
       return (*(const uint16_t *)(comp + 0x1ba) == 0u) ? 1 : 0;
-    case SRV_RVA_VTBL_COMP_ANIMSTATE:
-      /* 0x94307..0x9430f: fullSync==0 -> clean iff *(uint32_t*)(comp+0xa0)==0 */
+    if (v_rva == rm3->vtbl_comp_animstate)
       return (*(const uint32_t *)(comp + 0xa0) == 0u) ? 1 : 0;
-    case SRV_RVA_VTBL_COMP_PHYSICS:
-      /* 0x9bfa3..0x9bfad: fullSync==0 -> clean iff *(uint16_t*)(comp+0xb4)==0 */
+    if (v_rva == rm3->vtbl_comp_physics)
       return (*(const uint16_t *)(comp + 0xb4) == 0u) ? 1 : 0;
-    case SRV_RVA_VTBL_COMP_LIGHT:
-      /* 0x385b4..0x385bb: fullSync==0 -> clean iff comp[0x38]==0 */
+    if (v_rva == rm3->vtbl_comp_light)
       return (comp[0x38] == 0u) ? 1 : 0;
-    case SRV_RVA_VTBL_COMP_MINIMAP:
-      /* 0x38ced..0x38cf4: fullSync==0 -> clean iff comp[0x3a]==0 */
+    if (v_rva == rm3->vtbl_comp_minimap)
       return (comp[0x3a] == 0u) ? 1 : 0;
-    case SRV_RVA_VTBL_COMP_DYNSHADOW:
-    case SRV_RVA_VTBL_COMP_DYNSHADOW2:
-      /* 0x83abf..0x83ad3: fullSync==0 -> clean iff comp[0x2a]==0 */
+    if (v_rva == rm3->vtbl_comp_dynshadow || v_rva == rm3->vtbl_comp_dynshadow2)
       return (comp[0x2a] == 0u) ? 1 : 0;
-    case SRV_RVA_VTBL_COMP_FOLLOWER:
-      /* 0x853f4..0x8540d: fullSync==0 -> clean iff (comp[0x20] & 0x02)==0 */
+    if (v_rva == rm3->vtbl_comp_follower)
       return ((comp[0x20] & 0x02u) == 0u) ? 1 : 0;
-    case SRV_RVA_VTBL_COMP_SOUNDEMIT: {
-      /* 0x8f08f..0x8f0dd: fullSync==0 -> clean iff pending vec empty & comp[0x7b]==0 */
+    if (v_rva == rm3->vtbl_comp_soundemit) {
       const uint8_t *p80 = *(const uint8_t *const *)(comp + 0x80);
       if (p80 && *(void *const *)(p80 + 0x08) == *(void *const *)(p80 + 0x10) &&
           comp[0x7b] == 0u)
         return 1;
       return 0;
     }
-    case SRV_RVA_VTBL_COMP_LIGHTWATCH:
-      /* 0xa275f..0xa2773: fullSync==0 -> clean iff comp[0x4d]==0 */
+    if (v_rva == rm3->vtbl_comp_lightwatch)
       return (comp[0x4d] == 0u) ? 1 : 0;
-    case SRV_RVA_VTBL_COMP_MAPEXPL:
-      /* 0xb99d9..0xb99ea: clean iff comp[0x110]==0 */
+    if (v_rva == rm3->vtbl_comp_mapexpl)
       return (comp[0x110] == 0u) ? 1 : 0;
-    case SRV_RVA_VTBL_COMP_SHARDCLI:
-      /* Conservative: ShardClient calls 0xa0500 before checking comp[0x40] */
+    if (v_rva == rm3->vtbl_comp_shardcli)
       return 0;
-    default:
-      return 0;
+    return 0;
   }
 }
 
@@ -9378,15 +8839,15 @@ SJ_SRV_API int sj_srv_rm3_comp_postser_inline(uint8_t *comp, uintptr_t exe_base)
   vtbl = *(void *const *const *)comp;
   if (!vtbl)
     return 0;
-  if (vtbl[0x80 / sizeof(void *)] == (void *)(exe_base + SRV_RVA_COMP_GETNET_NULL))
+  if (vtbl[0x80 / sizeof(void *)] == (void *)(exe_base + g_srv_rvas->rm3.comp_getnet_null))
     return 1;
   if ((uintptr_t)vtbl < exe_base)
     return 0;
   v_rva = (uintptr_t)vtbl - exe_base;
 
-  switch (v_rva) {
-    case SRV_RVA_VTBL_COMP_TRANSFORM: {
-      /* 0x0877e0: inline when *(comp+0x30) == NULL; otherwise stock calls 0x0aa0b0 */
+  {
+    const SjWin64Rvas_Rm3 *rm3 = &g_srv_rvas->rm3;
+    if (v_rva == rm3->vtbl_comp_transform) {
       uint16_t d;
       if (*(void *const *)(comp + 0x30) != NULL)
         return 0;
@@ -9397,8 +8858,7 @@ SJ_SRV_API int sj_srv_rm3_comp_postser_inline(uint8_t *comp, uintptr_t exe_base)
       }
       return 1;
     }
-    case SRV_RVA_VTBL_COMP_ANIMSTATE: {
-      /* 0x091980: exact bitwise update of +0x9c and clear of +0xa0 */
+    if (v_rva == rm3->vtbl_comp_animstate) {
       uint32_t d = *(const uint32_t *)(comp + 0xa0);
       uint32_t s = *(const uint32_t *)(comp + 0x9c);
       uint32_t r = ((d & 0x9efeffdfu) | s) ^ (d & 0x61010020u);
@@ -9408,8 +8868,7 @@ SJ_SRV_API int sj_srv_rm3_comp_postser_inline(uint8_t *comp, uintptr_t exe_base)
       *(uint32_t *)(comp + 0xa0) = 0u;
       return 1;
     }
-    case SRV_RVA_VTBL_COMP_PHYSICS: {
-      /* 0x0998a0 */
+    if (v_rva == rm3->vtbl_comp_physics) {
       uint16_t d = *(const uint16_t *)(comp + 0xb4);
       if (d != 0u) {
         uint16_t s = *(const uint16_t *)(comp + 0xb2);
@@ -9418,8 +8877,7 @@ SJ_SRV_API int sj_srv_rm3_comp_postser_inline(uint8_t *comp, uintptr_t exe_base)
       }
       return 1;
     }
-    case SRV_RVA_VTBL_COMP_SOUNDEMIT: {
-      /* 0x08c000 (MSVC offsets 0x7b/0x7a!) */
+    if (v_rva == rm3->vtbl_comp_soundemit) {
       uint8_t d = comp[0x7b];
       if (d != 0u) {
         comp[0x7b] = 0u;
@@ -9427,9 +8885,7 @@ SJ_SRV_API int sj_srv_rm3_comp_postser_inline(uint8_t *comp, uintptr_t exe_base)
       }
       return 1;
     }
-    case SRV_RVA_VTBL_COMP_DYNSHADOW:
-    case SRV_RVA_VTBL_COMP_DYNSHADOW2: {
-      /* 0x083b20 */
+    if (v_rva == rm3->vtbl_comp_dynshadow || v_rva == rm3->vtbl_comp_dynshadow2) {
       uint8_t d = comp[0x2a];
       if (d != 0u) {
         comp[0x2a] = 0u;
@@ -9437,8 +8893,7 @@ SJ_SRV_API int sj_srv_rm3_comp_postser_inline(uint8_t *comp, uintptr_t exe_base)
       }
       return 1;
     }
-    case SRV_RVA_VTBL_COMP_MINIMAP: {
-      /* 0x038a50 */
+    if (v_rva == rm3->vtbl_comp_minimap) {
       uint8_t d = comp[0x3a];
       if (d != 0u) {
         comp[0x3a] = 0u;
@@ -9446,8 +8901,7 @@ SJ_SRV_API int sj_srv_rm3_comp_postser_inline(uint8_t *comp, uintptr_t exe_base)
       }
       return 1;
     }
-    case SRV_RVA_VTBL_COMP_LIGHT: {
-      /* 0x038070 */
+    if (v_rva == rm3->vtbl_comp_light) {
       uint8_t d = comp[0x38];
       if (d != 0u) {
         comp[0x38] = 0u;
@@ -9455,8 +8909,7 @@ SJ_SRV_API int sj_srv_rm3_comp_postser_inline(uint8_t *comp, uintptr_t exe_base)
       }
       return 1;
     }
-    case SRV_RVA_VTBL_COMP_LIGHTWATCH: {
-      /* 0x0a2570 */
+    if (v_rva == rm3->vtbl_comp_lightwatch) {
       uint8_t d = comp[0x4d];
       if (d != 0u) {
         comp[0x4d] = 0u;
@@ -9464,15 +8917,13 @@ SJ_SRV_API int sj_srv_rm3_comp_postser_inline(uint8_t *comp, uintptr_t exe_base)
       }
       return 1;
     }
-    case SRV_RVA_VTBL_COMP_FOLLOWER: {
-      /* 0x084970 */
+    if (v_rva == rm3->vtbl_comp_follower) {
       comp[0x20] &= 0xfdu;
       return 1;
     }
-    case SRV_RVA_VTBL_COMP_MAPEXPL:
-      return 1; /* 0x3bc890: literal ret 0 */
-    default:
-      return 0; /* ShardClient or unknown -> call stock */
+    if (v_rva == rm3->vtbl_comp_mapexpl)
+      return 1;
+    return 0;
   }
 }
 
@@ -9489,9 +8940,9 @@ SJ_SRV_API int sj_srv_rm3_comp_uses_u32_size(const uint8_t *comp, uintptr_t exe_
   if (!vtbl)
     return -1;
   fn = vtbl[0x90 / sizeof(void *)];
-  if (fn == (void *)(exe_base + SRV_RVA_COMP_USES32_FALSE))
+  if (fn == (void *)(exe_base + g_srv_rvas->rm3.comp_uses32_false))
     return 0;
-  if (fn == (void *)(exe_base + SRV_RVA_COMP_USES32_TRUE))
+  if (fn == (void *)(exe_base + g_srv_rvas->rm3.comp_uses32_true))
     return 1;
   return -1;
 }
@@ -9553,7 +9004,7 @@ static inline void sj_srv_bs_write_aligned_zeros(uint8_t *bs, uint32_t nbytes)
     }
     *(uint32_t *)(bs + 0x00) = bits + nbits;
   } else {
-    ((bs_write_bits_fn)(g_srv_base + SRV_RVA_BS_WRITE_BITS))(bs, k_zeros, nbits, 1u);
+    ((bs_write_bits_fn)(g_srv_base + g_srv_rvas->rm3.bs_write_bits))(bs, k_zeros, nbits, 1u);
   }
 }
 
@@ -9787,8 +9238,8 @@ static uint8_t sj_srv_ent_serialize_tags_hook(void *ent_ptr, void *bs_ptr, uint8
   uint32_t n_cur, n_prev = 0u, bits_used, alloc_bits, need_bits;
   int has_prev_vec = 0, is_net_order, res;
 
-  if (!ent || !bs ||
-      (*(const uint32_t *)(g_srv_base + SRV_RVA_BS_NETORDER_GUARD) & 1u) == 0u)
+  if (sj_srv_is_pure_client() || !ent || !bs ||
+      (*(const uint32_t *)(g_srv_base + g_srv_rvas->rm3.bs_netorder_guard) & 1u) == 0u)
     return g_srv_orig_ent_ser_tags(ent_ptr, bs_ptr, full_sync);
 
   ts = (const SjMsvcTagSet *)(ent + 0x150);
@@ -9815,10 +9266,10 @@ static uint8_t sj_srv_ent_serialize_tags_hook(void *ent_ptr, void *bs_ptr, uint8
   alloc_bits = *(const uint32_t *)(bs + 0x04);
   need_bits = 8u + n_cur * 32u;
   if (bits_used + need_bits > alloc_bits) {
-    ((bs_realloc_fn)(g_srv_base + SRV_RVA_BS_ADD_BITS_REALLOC))(bs, need_bits);
+    ((bs_realloc_fn)(g_srv_base + g_srv_rvas->rm3.bs_add_bits_realloc))(bs, need_bits);
     alloc_bits = *(const uint32_t *)(bs + 0x04);
   }
-  is_net_order = (*(const uint8_t *)(g_srv_base + SRV_RVA_BS_NETORDER_FLAG) != 0u) ? 1 : 0;
+  is_net_order = (*(const uint8_t *)(g_srv_base + g_srv_rvas->rm3.bs_netorder_flag) != 0u) ? 1 : 0;
   res = sj_srv_ent_serialize_tags_encode(
       ts->data, n_cur, prev_beg, n_prev, has_prev_vec,
       ent[0x198], (uint8_t)(ent[0x1c0] & 1u), full_sync, is_net_order,
@@ -9850,7 +9301,7 @@ static void sj_srv_bs_write_bs_fast(void *dst_ptr, void *src_ptr)
       return;
     }
   }
-  ((bs_write_bs_fn)(g_srv_base + SRV_RVA_BS_WRITE_BS))(dst_ptr, src_ptr);
+  ((bs_write_bs_fn)(g_srv_base + g_srv_rvas->rm3.bs_write_bs))(dst_ptr, src_ptr);
 }
 
 static int sj_srv_netcomp_serialize_hook(void *rep_ptr, void *sp_ptr)
@@ -9870,7 +9321,7 @@ static int sj_srv_netcomp_serialize_hook(void *rep_ptr, void *sp_ptr)
   uint32_t n_pending = 0u;
   void **cbeg, **cend;
 
-  if (!rep || !sp)
+  if (sj_srv_is_pure_client() || !rep || !sp)
     return g_srv_orig_nc_serialize(rep_ptr, sp_ptr);
 
   /* Opt 14 v4: Accelerate BOTH incremental sync AND initial full-sync (whenLastSerialized == 0). */
@@ -9878,11 +9329,11 @@ static int sj_srv_netcomp_serialize_hook(void *rep_ptr, void *sp_ptr)
   if ((is_initial && !g_srv_rm3_full_enabled) ||
       *(const uint32_t *)(rep + 0x2e8) != 0u ||
       *(const uint32_t *)(rep + 0x1c8) != 0u ||
-      (*(const uint32_t *)(g_srv_base + SRV_RVA_BS_NETORDER_GUARD) & 1u) == 0u) {
+      (*(const uint32_t *)(g_srv_base + g_srv_rvas->rm3.bs_netorder_guard) & 1u) == 0u) {
     return g_srv_orig_nc_serialize(rep_ptr, sp_ptr);
   }
 
-  nm = *(const uint8_t *const *)(g_srv_base + SRV_RVA_G_NETMGR);
+  nm = *(const uint8_t *const *)(g_srv_base + g_srv_rvas->g_netmgr);
   if (!nm || nm[0x308] != 0u)
     return 5; /* RM3SR_DO_NOT_SERIALIZE */
 
@@ -9890,7 +9341,7 @@ static int sj_srv_netcomp_serialize_hook(void *rep_ptr, void *sp_ptr)
   if (!ent)
     return g_srv_orig_nc_serialize(rep_ptr, sp_ptr);
 
-  is_net_order = (*(const uint8_t *)(g_srv_base + SRV_RVA_BS_NETORDER_FLAG) != 0u) ? 1 : 0;
+  is_net_order = (*(const uint8_t *)(g_srv_base + g_srv_rvas->rm3.bs_netorder_flag) != 0u) ? 1 : 0;
   bs = rep + 0x1c8;
   *(uint32_t *)(rep + 0x2e8) = is_initial ? 1u : 2u; /* 1=initial, 2=incremental */
 
@@ -9903,7 +9354,7 @@ static int sj_srv_netcomp_serialize_hook(void *rep_ptr, void *sp_ptr)
     uint32_t hdr_pos = 0u, bits_before, bits_after;
     sj_srv_bs_write_aligned_zeros(bs, 2u);
     bits_before = *(const uint32_t *)(bs + 0x00);
-    ((ent_ser_fn)(g_srv_base + SRV_RVA_ENT_SERIALIZE_FN))(ent, bs, (uint8_t)is_initial);
+    ((ent_ser_fn)(g_srv_base + g_srv_rvas->rm3.ent_serialize_fn))(ent, bs, (uint8_t)is_initial);
     bits_after = *(const uint32_t *)(bs + 0x00);
     if (bits_after != bits_before) {
       uint32_t delta = bits_after - bits_before;
@@ -9924,7 +9375,7 @@ static int sj_srv_netcomp_serialize_hook(void *rep_ptr, void *sp_ptr)
     uint8_t *comp = (uint8_t *)(*cbeg);
     void *const *vtbl = *(void *const *const *)comp;
     void *getnet = vtbl[0x80 / sizeof(void *)];
-    if (getnet == (void *)(g_srv_base + SRV_RVA_COMP_GETNET_NULL))
+    if (getnet == (void *)(g_srv_base + g_srv_rvas->rm3.comp_getnet_null))
       continue;
     if (!is_initial && sj_srv_rm3_comp_is_clean(comp, g_srv_base)) {
       int u32 = sj_srv_rm3_comp_uses_u32_size(comp, g_srv_base);
@@ -9940,7 +9391,7 @@ static int sj_srv_netcomp_serialize_hook(void *rep_ptr, void *sp_ptr)
       }
     }
     {
-      uint8_t *net_if = (getnet == (void *)(g_srv_base + SRV_RVA_COMP_GETNET_THIS))
+      uint8_t *net_if = (getnet == (void *)(g_srv_base + g_srv_rvas->rm3.comp_getnet_this))
           ? comp
           : (uint8_t *)((comp_getnet_fn)getnet)(comp);
       if (!net_if)
@@ -9956,9 +9407,9 @@ static int sj_srv_netcomp_serialize_hook(void *rep_ptr, void *sp_ptr)
         void *u32_fn = nvtbl[0x90 / sizeof(void *)];
         int is32;
         uint32_t hdr_pos, bits_before, bits_after;
-        if (u32_fn == (void *)(g_srv_base + SRV_RVA_COMP_USES32_FALSE))
+        if (u32_fn == (void *)(g_srv_base + g_srv_rvas->rm3.comp_uses32_false))
           is32 = 0;
-        else if (u32_fn == (void *)(g_srv_base + SRV_RVA_COMP_USES32_TRUE))
+        else if (u32_fn == (void *)(g_srv_base + g_srv_rvas->rm3.comp_uses32_true))
           is32 = 1;
         else
           is32 = (((comp_uses32_fn)u32_fn)(net_if) != 0u) ? 1 : 0;
@@ -9987,7 +9438,7 @@ static int sj_srv_netcomp_serialize_hook(void *rep_ptr, void *sp_ptr)
     return 5; /* RM3SR_DO_NOT_SERIALIZE */
 
   /* Copy cached BitStream into sp->outputBitstream[0] (exact match 0x09dbca). */
-  ((bs_write_bits_fn)(g_srv_base + SRV_RVA_BS_WRITE_BITS))(
+  ((bs_write_bits_fn)(g_srv_base + g_srv_rvas->rm3.bs_write_bits))(
       sp, *(const uint8_t *const *)(bs + 0x10), last_nonzero_bits, 0u);
   *(uint32_t *)(sp + 0x134) = 3u;
   *(uint32_t *)(sp + 0x13c) = 0u;
@@ -10003,11 +9454,11 @@ static void sj_srv_netcomp_postser_hook(void *rep_ptr)
   const uint8_t *nm;
   uint8_t *ent;
 
-  if (!rep) {
+  if (sj_srv_is_pure_client() || !rep) {
     g_srv_orig_nc_postser(rep_ptr);
     return;
   }
-  nm = *(const uint8_t *const *)(g_srv_base + SRV_RVA_G_NETMGR);
+  nm = *(const uint8_t *const *)(g_srv_base + g_srv_rvas->g_netmgr);
   if (!nm || nm[0x308] != 0u)
     return;
   ent = *(uint8_t **)(rep - 0x08);
@@ -10046,7 +9497,7 @@ static void sj_srv_netcomp_postser_hook(void *rep_ptr)
       }
     }
     if (!g_srv_rm3_full_enabled || !ent_rearm_only) {
-      ((ent_postser_fn)(g_srv_base + SRV_RVA_ENT_POSTSER_FN))(ent);
+      ((ent_postser_fn)(g_srv_base + g_srv_rvas->rm3.ent_postser_fn))(ent);
     } else {
       ent[0x1c1] = 0x02u; /* Match stock cEntity::PostSerialize (0x1027d6) re-arm! */
     }
@@ -10071,6 +9522,15 @@ typedef struct SjSrvRm3PreSerState {
 #endif
 
 static SjSrvRm3PreSerState g_srv_rm3_preser;
+static void *g_srv_rm3_preser_last_world = NULL;
+
+static void sj_srv_rm3_preser_on_reset(void)
+{
+  g_srv_rm3_preser.count = 0u;
+  g_srv_rm3_preser.any_serialized = 1u;
+  g_srv_rm3_preser.overflow = 1u;
+  g_srv_rm3_preser_last_world = NULL;
+}
 
 SJ_SRV_API void sj_srv_rm3_preser_mark_dirty(SjSrvRm3PreSerState *st, uint8_t *replica)
 {
@@ -10124,6 +9584,32 @@ SJ_SRV_API int sj_srv_rm3_preser_reset_tick(SjSrvRm3PreSerState *st,
 
 static void sj_srv_rm3_preser_entry(void *world)
 {
+  if (sj_srv_is_pure_client()) {
+    /* On pure client, perform the stock clear loop and reset host tracking. */
+    if (world) {
+      void *const *arr = *(void *const *const *)((const uint8_t *)world + 0x10);
+      uint32_t cnt     = *(const uint32_t *)((const uint8_t *)world + 0x18);
+      if (arr) {
+        uint32_t i;
+        for (i = 0u; i < cnt; i++) {
+          uint8_t *r = (uint8_t *)arr[i];
+          if (r) r[0x178] = 0u;
+        }
+      }
+    }
+    g_srv_rm3_preser.count = 0u;
+    g_srv_rm3_preser.any_serialized = 0u;
+    g_srv_rm3_preser.overflow = 0u;
+    g_srv_rm3_preser_last_world = NULL;
+    return;
+  }
+  if (__builtin_expect(g_srv_rm3_preser_last_world != NULL &&
+                       g_srv_rm3_preser_last_world != world, 0)) {
+    g_srv_rm3_preser.count = 0u;
+    g_srv_rm3_preser.any_serialized = 1u;
+    g_srv_rm3_preser.overflow = 1u;
+  }
+  g_srv_rm3_preser_last_world = world;
   if (!g_srv_rm3_preser.any_serialized)
     return;
   if (world) {
@@ -10142,14 +9628,14 @@ static srv_rm3_dereflist_fn g_srv_orig_rm3_dereflist = NULL;
 
 static void sj_srv_rm3_deref_hook(void *rm3, void *replica, uint8_t world_id)
 {
-  if (g_srv_rm3_preser.any_serialized && replica)
+  if (!sj_srv_is_pure_client() && g_srv_rm3_preser.any_serialized && replica)
     sj_srv_rm3_preser_on_deref(&g_srv_rm3_preser, replica);
   g_srv_orig_rm3_deref(rm3, replica, world_id);
 }
 
 static void sj_srv_rm3_dereflist_hook(void *rm3, void *list_ptr, void *out_list, uint8_t world_id)
 {
-  if (g_srv_rm3_preser.any_serialized && list_ptr) {
+  if (!sj_srv_is_pure_client() && g_srv_rm3_preser.any_serialized && list_ptr) {
     void *const *arr = *(void *const *const *)list_ptr;
     uint32_t cnt     = *(const uint32_t *)((const uint8_t *)list_ptr + 0x08);
     if (arr && cnt > 0u) {
@@ -10191,19 +9677,20 @@ static int sj_srv_install_opt31_rm3_preser(int opt14_clean_ok)
 
   if (!opt14_clean_ok)
     return 0;
-  if (!sj_srv_verify_bytes(SRV_RVA_RM3_UPDATE_PRESER, sig_preser_loop,
+  if (!sj_srv_verify_bytes(g_srv_rvas->rm3.update_preser, sig_preser_loop,
                            sizeof(sig_preser_loop), "RM3::Update_PreSerLoop"))
     return 0;
-  if (!sj_srv_install_detour(SRV_RVA_RM3_DEREFERENCE, sig_deref, sizeof(sig_deref), 10,
+  if (!sj_srv_install_detour(g_srv_rvas->rm3.dereference, sig_deref, sizeof(sig_deref), 10,
                              (uintptr_t)sj_srv_rm3_deref_hook, &o_d,
                              "RM3::Dereference"))
     return 0;
   g_srv_orig_rm3_deref = (srv_rm3_deref_fn)o_d;
-  if (!sj_srv_install_detour(SRV_RVA_RM3_DEREFERENCE_LIST, sig_dereflist, sizeof(sig_dereflist), 12,
+  if (!sj_srv_install_detour(g_srv_rvas->rm3.dereference_list, sig_dereflist, sizeof(sig_dereflist), 12,
                              (uintptr_t)sj_srv_rm3_dereflist_hook, &o_dl,
                              "RM3::DereferenceList"))
     return 0;
   g_srv_orig_rm3_dereflist = (srv_rm3_dereflist_fn)o_dl;
+  g_srv_opt31_deref_hooked = 1;
 
   stub = sj_srv_alloc_island_bytes(32);
   if (!stub)
@@ -10221,7 +9708,7 @@ static int sj_srv_install_opt31_rm3_preser(int opt14_clean_ok)
     memset(stub + 24, 0x90, 8);
     FlushInstructionCache(GetCurrentProcess(), stub, 32);
   }
-  target = (uint8_t *)(g_srv_base + SRV_RVA_RM3_UPDATE_PRESER);
+  target = (uint8_t *)(g_srv_base + g_srv_rvas->rm3.update_preser);
   rel = (intptr_t)stub - (intptr_t)(target + 5);
   if (rel < INT32_MIN || rel > INT32_MAX)
     return 0;
@@ -10243,14 +9730,17 @@ static int sj_srv_install_opt31_rm3_preser(int opt14_clean_ok)
 static int sj_srv_rm3_sendser_hook(void *conn, void *lsr, void *sp, uint64_t cur_time,
                                    uint8_t force_send, void *world, uint64_t cur_tick)
 {
-  uint8_t *replica = lsr ? *(uint8_t **)lsr : NULL;
+  uint8_t *replica;
+  if (sj_srv_is_pure_client())
+    return g_srv_orig_rm3_sendser(conn, lsr, sp, cur_time, force_send, world, cur_tick);
+  replica = lsr ? *(uint8_t **)lsr : NULL;
   if (replica && replica[0x178] == 0u) {
-    int is_nc = (*(void *const *)replica == (const void *)(g_srv_base + SRV_RVA_VTBL_NETCOMP_RM3));
+    int is_nc = (*(void *const *)replica == (const void *)(g_srv_base + g_srv_rvas->rm3.vtbl_netcomp_rm3));
     if (is_nc) {
       uint64_t net_id = *(const uint64_t *)(replica + 0x08);
       int has_nid = (net_id != UINT64_MAX);
       int is_init = (*(void *const *)((const uint8_t *)lsr + 0x10) == NULL);
-      const uint8_t *nm = *(const uint8_t *const *)(g_srv_base + SRV_RVA_G_NETMGR);
+      const uint8_t *nm = *(const uint8_t *const *)(g_srv_base + g_srv_rvas->g_netmgr);
       int nm_cli = (!nm || nm[0x308] != 0u);
       const uint8_t *ent = *(const uint8_t *const *)(replica - 0x08);
       int ent_inv = (!ent || ent[0x20c] != 0u);
@@ -10309,7 +9799,11 @@ static int sj_srv_install_opt14_rm3(int want_v3, int want_full,
   };
   static const uint8_t sig_post[16] = {
     0x40, 0x55, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b,
-    0x05, 0xa3, 0x72, 0x4c, 0x00, 0x48, 0x8b, 0xe9
+    0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xe9
+  };
+  static const uint8_t mask_post[16] = {
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff
   };
   static const uint8_t sig_ent_ser[8]  = {0x48, 0x89, 0x5c, 0x24, 0x18, 0x48, 0x89, 0x6c};
   static const uint8_t sig_ent_post[8] = {0x40, 0x53, 0x48, 0x83, 0xec, 0x40, 0x80, 0xb9};
@@ -10324,66 +9818,88 @@ static int sj_srv_install_opt14_rm3(int want_v3, int want_full,
   };
   static const uint8_t sig_bs_reall[8] = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x57, 0x48, 0x83};
   static const uint8_t sig_bs_wbs[8]   = {0x48, 0x83, 0xec, 0x28, 0x44, 0x8b, 0x02, 0x8b};
-  static const uint8_t sig_bsw1[5]     = {0xe8, 0x5a, 0xd9, 0xff, 0xff};
-  static const uint8_t sig_bsw2[5]     = {0xe8, 0xc3, 0xd8, 0xff, 0xff};
-  static const uint8_t sig_bsw3[5]     = {0xe8, 0x40, 0xd8, 0xff, 0xff};
-  static const uint8_t sig_bsw4[5]     = {0xe8, 0xd8, 0xd7, 0xff, 0xff};
+  uintptr_t bsw_rvas[4] = {
+    g_srv_rvas->rm3.ssic_bsw_1, g_srv_rvas->rm3.ssic_bsw_2,
+    g_srv_rvas->rm3.ssic_bsw_3, g_srv_rvas->rm3.ssic_bsw_4
+  };
+  uint8_t sig_bsw[4][5];
+  uintptr_t nc_getnetid_rva = g_srv_rvas->is_client ? 0x2d1c80UL : 0x27c5e0UL;
+  uintptr_t nc_queryser_rva = g_srv_rvas->is_client ? 0x0a85f0UL : 0x09d040UL;
   uintptr_t orig = 0;
   int ok_c = 0, ok_s = 0, ok_p = 0, ok_t = 0, ok_b = 0;
+  int bi;
+
+  for (bi = 0; bi < 4; bi++) {
+    int32_t rel = (int32_t)((intptr_t)g_srv_rvas->rm3.bs_write_bs -
+                            (intptr_t)(bsw_rvas[bi] + 5));
+    sig_bsw[bi][0] = 0xe8;
+    memcpy(&sig_bsw[bi][1], &rel, 4);
+  }
 
   g_srv_rm3_full_enabled = (want_v3 && want_full) ? 1 : 0;
 
-  if (!sj_srv_verify_vtable_slot(SRV_RVA_VTBL_NETCOMP_RM3, 3, 0x27c5e0UL, "NetComp::GetNetID") ||
-      !sj_srv_verify_vtable_slot(SRV_RVA_VTBL_NETCOMP_RM3, 0x98 / 8, 0x09d040UL, "NetComp::QuerySer") ||
-      !sj_srv_verify_vtable_slot(SRV_RVA_VTBL_NETCOMP_RM3, 0xa0 / 8, 0x09d150UL, "NetComp::PostSer") ||
-      !sj_srv_verify_vtable_slot(SRV_RVA_VTBL_NETCOMP_RM3, 0xa8 / 8, 0x09d620UL, "NetComp::Serialize")) {
+  if (!sj_srv_verify_vtable_slot(g_srv_rvas->rm3.vtbl_netcomp_rm3, 3, nc_getnetid_rva, "NetComp::GetNetID") ||
+      !sj_srv_verify_vtable_slot(g_srv_rvas->rm3.vtbl_netcomp_rm3, 0x98 / 8, nc_queryser_rva, "NetComp::QuerySer") ||
+      !sj_srv_verify_vtable_slot(g_srv_rvas->rm3.vtbl_netcomp_rm3, 0xa0 / 8, g_srv_rvas->rm3.netcomp_postser, "NetComp::PostSer") ||
+      !sj_srv_verify_vtable_slot(g_srv_rvas->rm3.vtbl_netcomp_rm3, 0xa8 / 8, g_srv_rvas->rm3.netcomp_serialize, "NetComp::Serialize")) {
     *out_clean = 0; *out_ser = 0; *out_post = 0; *out_tags = 0; *out_bsw = 0;
     return 0;
   }
-  if (sj_srv_install_detour(SRV_RVA_RM3_SEND_SER_IF_CHG, sig_ss, sizeof(sig_ss), 12,
+  if (sj_srv_install_detour(g_srv_rvas->rm3.send_ser_if_chg, sig_ss, sizeof(sig_ss), 12,
                             (uintptr_t)sj_srv_rm3_sendser_hook, &orig,
                             "Connection_RM3::SendSerializeIfChanged")) {
     g_srv_orig_rm3_sendser = (srv_rm3_sendser_fn)orig;
     ok_c = 1;
   }
   if (want_v3 &&
-      sj_srv_verify_bytes(SRV_RVA_COMP_GETNET_NULL, sig_gn_null, 3, "cComp::GetNet_Null") &&
-      sj_srv_verify_bytes(SRV_RVA_COMP_USES32_FALSE, sig_u32_f, 3, "cComp::Uses32_False") &&
-      sj_srv_verify_bytes(SRV_RVA_COMP_USES32_TRUE, sig_u32_t, 3, "cComp::Uses32_True") &&
-      sj_srv_verify_bytes(SRV_RVA_ENT_SERIALIZE_FN, sig_ent_ser, 8, "cEntity::Serialize") &&
-      sj_srv_verify_bytes(SRV_RVA_ENT_POSTSER_FN, sig_ent_post, 8, "cEntity::PostSerialize") &&
-      sj_srv_verify_bytes(SRV_RVA_BS_WRITE_BITS, sig_bs_wb, 8, "BitStream::WriteBits") &&
-      sj_srv_verify_bytes(SRV_RVA_BS_RESET, sig_bs_rst, 8, "BitStream::Reset")) {
+      sj_srv_verify_bytes(g_srv_rvas->rm3.comp_getnet_null, sig_gn_null, 3, "cComp::GetNet_Null") &&
+      sj_srv_verify_bytes(g_srv_rvas->rm3.comp_uses32_false, sig_u32_f, 3, "cComp::Uses32_False") &&
+      sj_srv_verify_bytes(g_srv_rvas->rm3.comp_uses32_true, sig_u32_t, 3, "cComp::Uses32_True") &&
+      sj_srv_verify_bytes(g_srv_rvas->rm3.ent_serialize_fn, sig_ent_ser, 8, "cEntity::Serialize") &&
+      sj_srv_verify_bytes(g_srv_rvas->rm3.ent_postser_fn, sig_ent_post, 8, "cEntity::PostSerialize") &&
+      sj_srv_verify_bytes(g_srv_rvas->rm3.bs_write_bits, sig_bs_wb, 8, "BitStream::WriteBits") &&
+      sj_srv_verify_bytes(g_srv_rvas->rm3.bs_reset, sig_bs_rst, 8, "BitStream::Reset")) {
     orig = 0;
-    if (sj_srv_install_detour(SRV_RVA_NETCOMP_SERIALIZE, sig_ser, sizeof(sig_ser), 10,
+    if (sj_srv_install_detour(g_srv_rvas->rm3.netcomp_serialize, sig_ser, sizeof(sig_ser), 10,
                               (uintptr_t)sj_srv_netcomp_serialize_hook, &orig,
                               "cNetworkComponent::Serialize")) {
       g_srv_orig_nc_serialize = (srv_netcomp_ser_fn)orig;
       ok_s = 1;
     }
     orig = 0;
-    if (sj_srv_install_detour(SRV_RVA_NETCOMP_POSTSER, sig_post, sizeof(sig_post), 6,
-                              (uintptr_t)sj_srv_netcomp_postser_hook, &orig,
-                              "cNetworkComponent::PostSerialize")) {
-      g_srv_orig_nc_postser = (srv_netcomp_postser_fn)orig;
-      ok_p = 1;
+    {
+      int32_t nm_disp = 0;
+      uintptr_t nm_tgt;
+      memcpy(&nm_disp, (const uint8_t *)(g_srv_base + g_srv_rvas->rm3.netcomp_postser) + 9, 4);
+      nm_tgt = (uintptr_t)((intptr_t)(g_srv_rvas->rm3.netcomp_postser + 13) + (intptr_t)nm_disp);
+      if (nm_tgt == g_srv_rvas->g_netmgr &&
+          sj_srv_install_detour_masked(g_srv_rvas->rm3.netcomp_postser, sig_post, mask_post,
+                                       sizeof(sig_post), 6,
+                                       (uintptr_t)sj_srv_netcomp_postser_hook, &orig,
+                                       "cNetworkComponent::PostSerialize")) {
+        g_srv_orig_nc_postser = (srv_netcomp_postser_fn)orig;
+        ok_p = 1;
+      } else if (nm_tgt != g_srv_rvas->g_netmgr && g_srv_log) {
+        g_srv_log("SrvOpt skip cNetworkComponent::PostSerialize: g_netmgr disp mismatch (got 0x%llx exp 0x%llx)",
+                  (unsigned long long)nm_tgt, (unsigned long long)g_srv_rvas->g_netmgr);
+      }
     }
   }
   /* Opt 14 v4: Zero-alloc cEntity::SerializeTags + 4x fast BitStream::Write(BitStream*). */
   if (want_full) {
     orig = 0;
-    if (sj_srv_verify_bytes(SRV_RVA_BS_ADD_BITS_REALLOC, sig_bs_reall, 8, "BitStream::AddBitsRealloc") &&
-        sj_srv_install_detour(SRV_RVA_ENT_SERIALIZE_TAGS, sig_ser_tags, sizeof(sig_ser_tags), 13,
+    if (sj_srv_verify_bytes(g_srv_rvas->rm3.bs_add_bits_realloc, sig_bs_reall, 8, "BitStream::AddBitsRealloc") &&
+        sj_srv_install_detour(g_srv_rvas->rm3.ent_serialize_tags, sig_ser_tags, sizeof(sig_ser_tags), 13,
                               (uintptr_t)sj_srv_ent_serialize_tags_hook, &orig,
                               "cEntity::SerializeTags")) {
       g_srv_orig_ent_ser_tags = (srv_ent_ser_tags_fn)orig;
       ok_t = 1;
     }
-    if (sj_srv_verify_bytes(SRV_RVA_BS_WRITE_BS, sig_bs_wbs, 8, "BitStream::WriteBS") &&
-        sj_srv_verify_bytes(SRV_RVA_RM3_SSIC_BSW_1, sig_bsw1, 5, "SSIC::BSWrite1") &&
-        sj_srv_verify_bytes(SRV_RVA_RM3_SSIC_BSW_2, sig_bsw2, 5, "SSIC::BSWrite2") &&
-        sj_srv_verify_bytes(SRV_RVA_RM3_SSIC_BSW_3, sig_bsw3, 5, "SSIC::BSWrite3") &&
-        sj_srv_verify_bytes(SRV_RVA_RM3_SSIC_BSW_4, sig_bsw4, 5, "SSIC::BSWrite4")) {
+    if (sj_srv_verify_bytes(g_srv_rvas->rm3.bs_write_bs, sig_bs_wbs, 8, "BitStream::WriteBS") &&
+        sj_srv_verify_bytes(bsw_rvas[0], sig_bsw[0], 5, "SSIC::BSWrite1") &&
+        sj_srv_verify_bytes(bsw_rvas[1], sig_bsw[1], 5, "SSIC::BSWrite2") &&
+        sj_srv_verify_bytes(bsw_rvas[2], sig_bsw[2], 5, "SSIC::BSWrite3") &&
+        sj_srv_verify_bytes(bsw_rvas[3], sig_bsw[3], 5, "SSIC::BSWrite4")) {
       uint8_t *stub = sj_srv_alloc_island_bytes(16);
       if (stub) {
         uintptr_t target = (uintptr_t)sj_srv_bs_write_bs_fast;
@@ -10392,10 +9908,10 @@ static int sj_srv_install_opt14_rm3(int want_v3, int want_full,
         memcpy(stub + 6, &target, sizeof(target));
         stub[14] = 0x90; stub[15] = 0x90;
         FlushInstructionCache(GetCurrentProcess(), stub, 16);
-        if (sj_srv_patch_call_rel32_to_stub(SRV_RVA_RM3_SSIC_BSW_1, sig_bsw1, stub, "SSIC::BSWrite1")) ok_b++;
-        if (sj_srv_patch_call_rel32_to_stub(SRV_RVA_RM3_SSIC_BSW_2, sig_bsw2, stub, "SSIC::BSWrite2")) ok_b++;
-        if (sj_srv_patch_call_rel32_to_stub(SRV_RVA_RM3_SSIC_BSW_3, sig_bsw3, stub, "SSIC::BSWrite3")) ok_b++;
-        if (sj_srv_patch_call_rel32_to_stub(SRV_RVA_RM3_SSIC_BSW_4, sig_bsw4, stub, "SSIC::BSWrite4")) ok_b++;
+        if (sj_srv_patch_call_rel32_to_stub(bsw_rvas[0], sig_bsw[0], stub, "SSIC::BSWrite1")) ok_b++;
+        if (sj_srv_patch_call_rel32_to_stub(bsw_rvas[1], sig_bsw[1], stub, "SSIC::BSWrite2")) ok_b++;
+        if (sj_srv_patch_call_rel32_to_stub(bsw_rvas[2], sig_bsw[2], stub, "SSIC::BSWrite3")) ok_b++;
+        if (sj_srv_patch_call_rel32_to_stub(bsw_rvas[3], sig_bsw[3], stub, "SSIC::BSWrite4")) ok_b++;
       }
     }
   }
@@ -10420,7 +9936,7 @@ static void sj_srv_em_update_fast(void *em_ptr, float dt)
   const uint8_t *sim = *(const uint8_t *const *)(em + 0x10);
   const uint8_t *st = sim ? *(const uint8_t *const *)(sim + 0xb8) : NULL;
   uint32_t mode = st ? *(const uint32_t *)(st + 0x20) : 0u;
-  void *noop_fn = (void *)(g_srv_base + SRV_RVA_COMP_POSTUPDATE_NOOP);
+  void *noop_fn = (void *)(g_srv_base + g_srv_rvas->core.comp_postupdate_noop);
 
   if (mode != 1u && mode != 2u) {
     uint8_t **lb = *(uint8_t ***)(em + 0x40);
@@ -10461,7 +9977,7 @@ static void sj_srv_em_update_fast(void *em_ptr, float dt)
     }
     em[0x268] = 1;
   }
-  ((flush_fn_t)(g_srv_base + SRV_RVA_EM_FLUSH_PENDING))(em);
+  ((flush_fn_t)(g_srv_base + g_srv_rvas->core.em_flush_pending))(em);
 }
 
 static void sj_srv_em_wallupdate_fast(void *em_ptr, float dt)
@@ -10471,7 +9987,7 @@ static void sj_srv_em_wallupdate_fast(void *em_ptr, float dt)
   const uint8_t *sim = *(const uint8_t *const *)(em + 0x10);
   const uint8_t *st = sim ? *(const uint8_t *const *)(sim + 0xb8) : NULL;
   uint32_t mode = st ? *(const uint32_t *)(st + 0x20) : 0u;
-  void *noop_fn = (void *)(g_srv_base + SRV_RVA_COMP_POSTUPDATE_NOOP);
+  void *noop_fn = (void *)(g_srv_base + g_srv_rvas->core.comp_postupdate_noop);
 
   if (mode != 1u && mode != 2u) {
     uint8_t **lb = *(uint8_t ***)(em + 0x60);
@@ -10516,7 +10032,11 @@ static int sj_srv_install_opt15_em_updates(int *out_upd, int *out_wupd)
 {
   static const uint8_t sig_upd[16] = {
     0x40, 0x55, 0x48, 0x83, 0xec, 0x50, 0x48, 0x8b,
-    0xe9, 0x4c, 0x8d, 0x05, 0xb0, 0x7d, 0x34, 0x00
+    0xe9, 0x4c, 0x8d, 0x05, 0x00, 0x00, 0x00, 0x00
+  };
+  static const uint8_t mask_upd[16] = {
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00
   };
   static const uint8_t sig_wupd[16] = {
     0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c,
@@ -10527,13 +10047,14 @@ static int sj_srv_install_opt15_em_updates(int *out_upd, int *out_wupd)
   };
   int ok_u = 0, ok_w = 0;
 
-  if (sj_srv_verify_bytes(SRV_RVA_EM_FLUSH_PENDING, sig_flush, 8, "cEM::FlushPending") &&
-      sj_srv_install_detour(SRV_RVA_EM_UPDATE, sig_upd, sizeof(sig_upd), 9,
-                            (uintptr_t)sj_srv_em_update_fast, NULL,
-                            "cEntityManager::Update")) {
+  if (sj_srv_verify_bytes(g_srv_rvas->core.em_flush_pending, sig_flush, 8, "cEM::FlushPending") &&
+      sj_srv_install_detour_masked(g_srv_rvas->core.em_update, sig_upd, mask_upd,
+                                   sizeof(sig_upd), 9,
+                                   (uintptr_t)sj_srv_em_update_fast, NULL,
+                                   "cEntityManager::Update")) {
     ok_u = 1;
   }
-  if (sj_srv_install_detour(SRV_RVA_EM_WALLUPDATE, sig_wupd, sizeof(sig_wupd), 10,
+  if (sj_srv_install_detour(g_srv_rvas->core.em_wallupdate, sig_wupd, sizeof(sig_wupd), 10,
                             (uintptr_t)sj_srv_em_wallupdate_fast, NULL,
                             "cEntityManager::WallUpdate")) {
     ok_w = 1;
@@ -10556,35 +10077,35 @@ static int sj_srv_nv_set_dispatch(void *nv_ptr, lua_State *L, int is_local)
 
   if (L->top > L->base) {
     const TValue *tv = L->base;
-    if (v_rva == SRV_RVA_NV_VTBL_FLOAT && tvisnum(tv)) {
+    if (v_rva == g_srv_rvas->luna[SJ_WIN64_LUNA_NV_FLOAT].vtbl_rva && tvisnum(tv)) {
       if (sj_srv_nv_apply_f32(nv, (float)numV(tv), is_local))
         sj_srv_nv_mark_dirty(nv);
       return 0;
     }
-    if ((v_rva == SRV_RVA_NV_VTBL_BYTE || v_rva == SRV_RVA_NV_VTBL_TINYBYTE ||
-         v_rva == SRV_RVA_NV_VTBL_SMALLBYTE) && tvisnum(tv)) {
+    if ((v_rva == g_srv_rvas->luna[SJ_WIN64_LUNA_NV_BYTE].vtbl_rva || v_rva == g_srv_rvas->luna[SJ_WIN64_LUNA_NV_TINYBYTE].vtbl_rva ||
+         v_rva == g_srv_rvas->luna[SJ_WIN64_LUNA_NV_SMALLBYTE].vtbl_rva) && tvisnum(tv)) {
       if (sj_srv_nv_apply_u8(nv, (uint8_t)(int64_t)numV(tv), is_local))
         sj_srv_nv_mark_dirty(nv);
       return 0;
     }
-    if ((v_rva == SRV_RVA_NV_VTBL_SHORTINT || v_rva == SRV_RVA_NV_VTBL_USHORTINT) &&
+    if ((v_rva == g_srv_rvas->luna[SJ_WIN64_LUNA_NV_SHORTINT].vtbl_rva || v_rva == g_srv_rvas->luna[SJ_WIN64_LUNA_NV_USHORTINT].vtbl_rva) &&
         tvisnum(tv)) {
       if (sj_srv_nv_apply_u16(nv, (uint16_t)(int64_t)numV(tv), is_local))
         sj_srv_nv_mark_dirty(nv);
       return 0;
     }
-    if ((v_rva == SRV_RVA_NV_VTBL_INT || v_rva == SRV_RVA_NV_VTBL_UINT) &&
+    if ((v_rva == g_srv_rvas->luna[SJ_WIN64_LUNA_NV_INT].vtbl_rva || v_rva == g_srv_rvas->luna[SJ_WIN64_LUNA_NV_UINT].vtbl_rva) &&
         tvisnum(tv)) {
       if (sj_srv_nv_apply_u32(nv, (uint32_t)(int64_t)numV(tv), is_local))
         sj_srv_nv_mark_dirty(nv);
       return 0;
     }
-    if (v_rva == SRV_RVA_NV_VTBL_BOOL && tvisbool(tv)) {
+    if (v_rva == g_srv_rvas->luna[SJ_WIN64_LUNA_NV_BOOL].vtbl_rva && tvisbool(tv)) {
       if (sj_srv_nv_apply_u8(nv, tvistrue(tv) ? 1 : 0, is_local))
         sj_srv_nv_mark_dirty(nv);
       return 0;
     }
-    if (v_rva == SRV_RVA_NV_VTBL_HASH && (tvisstr(tv) || tvisnum(tv))) {
+    if (v_rva == g_srv_rvas->luna[SJ_WIN64_LUNA_NV_HASH].vtbl_rva && (tvisstr(tv) || tvisnum(tv))) {
       uint32_t h;
       if (tvisstr(tv)) {
         const GCstr *s = strV(tv);
@@ -10607,7 +10128,7 @@ static int sj_srv_nv_set_dispatch(void *nv_ptr, lua_State *L, int is_local)
       }
       return 0;
     }
-    if (v_rva == SRV_RVA_NV_VTBL_STRING && !is_local && tvisstr(tv)) {
+    if (v_rva == g_srv_rvas->luna[SJ_WIN64_LUNA_NV_STRING].vtbl_rva && !is_local && tvisstr(tv)) {
       /* Unchanged net_string fast-skip (zero temporary RakString alloc!) */
       const uint8_t *ss = *(const uint8_t *const *)(nv + 0x40);
       if (ss && (nv[0x08] & 0x04u) == 0u) {
@@ -10636,16 +10157,16 @@ static int sj_srv_install_opt16_nv_fast(void)
 {
   static const uint8_t sig_sl[8] = {0x48, 0x8b, 0x01, 0xff, 0x60, 0x30, 0xcc, 0xcc};
   static const uint8_t sig_st[8] = {0x48, 0x8b, 0x01, 0xff, 0x60, 0x38, 0xcc, 0xcc};
-  static const uint8_t sig_md[8] = {0xc6, 0x41, 0x08, 0x0b, 0x48, 0x8b, 0x15, 0xa5};
+  static const uint8_t sig_md[7] = {0xc6, 0x41, 0x08, 0x0b, 0x48, 0x8b, 0x15};
   int ok = 0;
 
-  if (!sj_srv_verify_bytes(SRV_RVA_NV_MARK_DIRTY, sig_md, 8, "cNetVar::MarkDirty"))
+  if (!sj_srv_verify_bytes(g_srv_rvas->nv.mark_dirty, sig_md, sizeof(sig_md), "cNetVar::MarkDirty"))
     return 0;
-  if (sj_srv_install_detour(SRV_RVA_NV_SET_LOCAL_THUNK, sig_sl, sizeof(sig_sl), 6,
+  if (sj_srv_install_detour(g_srv_rvas->nv.set_local_thunk, sig_sl, sizeof(sig_sl), 6,
                             (uintptr_t)sj_srv_nv_set_local_hook, NULL,
                             "cNetVar::set_local"))
     ok++;
-  if (sj_srv_install_detour(SRV_RVA_NV_SET_THUNK, sig_st, sizeof(sig_st), 6,
+  if (sj_srv_install_detour(g_srv_rvas->nv.set_thunk, sig_st, sizeof(sig_st), 6,
                             (uintptr_t)sj_srv_nv_set_hook, NULL,
                             "cNetVar::set"))
     ok++;
@@ -10912,28 +10433,28 @@ static int sj_srv_install_opt17_bt_step_fast(void)
   int n = 0;
 
   memset(&g_srv_bt_damp_cache, 0, sizeof(g_srv_bt_damp_cache));
-  if (sj_srv_install_detour(SRV_RVA_BT_APPLY_DAMPING, sig_damp, sizeof(sig_damp), 9,
+  if (sj_srv_install_detour(g_srv_rvas->bullet.apply_damping, sig_damp, sizeof(sig_damp), 9,
                             (uintptr_t)sj_srv_bt_apply_damping_hook, &orig,
                             "btRigidBody::applyDamping")) {
     g_srv_orig_bt_apply_damp = (srv_bt_apply_damp_fn)orig;
     n++;
   }
   orig = 0;
-  if (sj_srv_install_detour(SRV_RVA_BT_PREDICT_INTEGRATED, sig_pred_i, sizeof(sig_pred_i), 7,
+  if (sj_srv_install_detour(g_srv_rvas->bullet.predict_integrated, sig_pred_i, sizeof(sig_pred_i), 7,
                             (uintptr_t)sj_srv_bt_pred_integ_hook, &orig,
                             "btRigidBody::predictIntegratedTransform")) {
     g_srv_orig_bt_pred_integ = (srv_bt_pred_integ_fn)orig;
     n++;
   }
   orig = 0;
-  if (sj_srv_install_detour(SRV_RVA_BT_CREATE_PRED_CONT, sig_pred_c, sizeof(sig_pred_c), 8,
+  if (sj_srv_install_detour(g_srv_rvas->bullet.create_pred_cont, sig_pred_c, sizeof(sig_pred_c), 8,
                             (uintptr_t)sj_srv_bt_create_pred_contacts_hook, &orig,
                             "btDiscreteDynamicsWorld::createPredictiveContacts")) {
     g_srv_orig_bt_create_pred = (srv_bt_create_pred_fn)orig;
     n++;
   }
   orig = 0;
-  if (sj_srv_install_detour(SRV_RVA_BT_UF_SORT_ISLANDS, sig_uf, sizeof(sig_uf), 6,
+  if (sj_srv_install_detour(g_srv_rvas->bullet.uf_sort_islands, sig_uf, sizeof(sig_uf), 6,
                             (uintptr_t)sj_srv_bt_uf_sort_islands_hook, &orig,
                             "btUnionFind::sortIslands")) {
     g_srv_orig_bt_uf_sort = (srv_bt_uf_sort_fn)orig;
@@ -11134,8 +10655,8 @@ static void sj_srv_bt_integrate_transforms_hook(void *world_ptr, float dt)
       if (g_srv_orig_bt_pred_integ)
         g_srv_orig_bt_pred_integ(body, dt, pred_tr);
       else
-        ((srv_bt_pred_integ_fn)(g_srv_base + SRV_RVA_BT_PREDICT_INTEGRATED))(body, dt, pred_tr);
-      ((srv_bt_proceed_fn)(g_srv_base + SRV_RVA_BT_PROCEED_TO_TR))(body, pred_tr);
+        ((srv_bt_pred_integ_fn)(g_srv_base + g_srv_rvas->bullet.predict_integrated))(body, dt, pred_tr);
+      ((srv_bt_proceed_fn)(g_srv_base + g_srv_rvas->bullet.proceed_to_tr))(body, pred_tr);
     }
   }
 }
@@ -11159,8 +10680,8 @@ static void sj_srv_bt_update_activation_hook(void *world_ptr, float dt)
   if (n <= 0)
     return;
   bodies = *(uint8_t ***)(w + 0x150);
-  disable_deact = *(const uint8_t *)(g_srv_base + SRV_RVA_BT_DISABLE_DEACT_B);
-  deact_time = *(const float *)(g_srv_base + SRV_RVA_BT_DEACT_TIME_F32);
+  disable_deact = *(const uint8_t *)(g_srv_base + g_srv_rvas->bullet.disable_deact_b);
+  deact_time = *(const float *)(g_srv_base + g_srv_rvas->bullet.deact_time_f32);
 
   for (i = 0; i < n; i++) {
     uint8_t *body = bodies[i];
@@ -11192,23 +10713,23 @@ static int sj_srv_install_opt18_bt_integ_fast(void)
   uintptr_t orig = 0;
   int n = 0;
 
-  if (sj_srv_verify_bytes(SRV_RVA_BT_PROCEED_TO_TR, sig_proceed, sizeof(sig_proceed),
+  if (sj_srv_verify_bytes(g_srv_rvas->bullet.proceed_to_tr, sig_proceed, sizeof(sig_proceed),
                           "btRigidBody::proceedToTransform") &&
-      sj_srv_install_detour(SRV_RVA_BT_INTEG_TRANSFORMS, sig_integ, sizeof(sig_integ), 11,
+      sj_srv_install_detour(g_srv_rvas->bullet.integ_transforms, sig_integ, sizeof(sig_integ), 11,
                             (uintptr_t)sj_srv_bt_integrate_transforms_hook, &orig,
                             "btDDW::integrateTransforms")) {
     g_srv_orig_bt_integ_tr = (srv_bt_integ_tr_fn)orig;
     n++;
   }
   orig = 0;
-  if (sj_srv_install_detour(SRV_RVA_BT_UPDATE_INERTIA, sig_inert, sizeof(sig_inert), 10,
+  if (sj_srv_install_detour(g_srv_rvas->bullet.update_inertia, sig_inert, sizeof(sig_inert), 10,
                             (uintptr_t)sj_srv_bt_update_inertia_hook, &orig,
                             "btRigidBody::updateInertiaTensor")) {
     g_srv_orig_bt_upd_inert = (srv_bt_upd_inert_fn)orig;
     n++;
   }
   orig = 0;
-  if (sj_srv_install_detour(SRV_RVA_BT_UPDATE_ACT_STATE, sig_act, sizeof(sig_act), 10,
+  if (sj_srv_install_detour(g_srv_rvas->bullet.update_act_state, sig_act, sizeof(sig_act), 10,
                             (uintptr_t)sj_srv_bt_update_activation_hook, &orig,
                             "btDDW::updateActivationState")) {
     g_srv_orig_bt_upd_act = (srv_bt_upd_act_fn)orig;
@@ -11277,8 +10798,8 @@ static void sj_srv_bt_compound_calc_inertia_hook(const void *shape, float mass,
   int32_t n_children = *(const int32_t *)(s + 0x1c);
 
   if (n_children > 0 &&
-      vt[1] == (g_srv_base + SRV_RVA_BT_COMP_GET_AABB) &&
-      vt[11] == (g_srv_base + SRV_RVA_BT_COMP_GET_MARGIN)) {
+      vt[1] == (g_srv_base + g_srv_rvas->bullet.comp_get_aabb) &&
+      vt[11] == (g_srv_base + g_srv_rvas->bullet.comp_get_margin)) {
     sj_srv_bt_compound_calc_inertia((const float *)(s + 0x40),
                                     (const float *)(s + 0x50),
                                     *(const float *)(s + 0x6c),
@@ -11290,17 +10811,30 @@ static void sj_srv_bt_compound_calc_inertia_hook(const void *shape, float mass,
 
 static int sj_srv_install_opt19_phys_setshape_fast(void)
 {
-  static const uint8_t exp_dup[39] = {
+  static const uint8_t exp_dup_tmpl[39] = {
     0x48, 0x8b, 0x8b, 0x88, 0x00, 0x00, 0x00, /* mov rcx, [rbx+0x88] */
     0x48, 0x8b, 0x01,                         /* mov rax, [rcx] */
     0xff, 0x50, 0x38,                         /* call [rax+0x38] */
     0x48, 0x8b, 0x4b, 0x78,                   /* mov rcx, [rbx+0x78] */
     0x4c, 0x8d, 0x44, 0x24, 0x20,             /* lea r8, [rsp+0x20] */
     0x0f, 0x28, 0xcf,                         /* movaps xmm1, xmm7 */
-    0xe8, 0x77, 0x7d, 0x2d, 0x00,             /* call btRigidBody::setMassProps */
+    0xe8, 0x00, 0x00, 0x00, 0x00,             /* call btRigidBody::setMassProps (masked) */
     0x48, 0x8b, 0x4b, 0x78,                   /* mov rcx, [rbx+0x78] */
-    0xe8, 0xee, 0x8a, 0x2d, 0x00              /* call btRigidBody::updateInertiaTensor */
+    0xe8, 0x00, 0x00, 0x00, 0x00              /* call btRigidBody::updateInertiaTensor (computed) */
   };
+  static const uint8_t mask_dup[39] = {
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff,
+    0xff, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff
+  };
+  uint8_t exp_dup[39];
+  int32_t rel_upd_iner;
   static const uint8_t patch_dup[39] = {
     0x48, 0x8b, 0x4b, 0x78,                   /* mov rcx, [rbx+0x78] */
     0x8b, 0x81, 0xe8, 0x00, 0x00, 0x00,       /* mov eax, [rcx+0xe8] */
@@ -11316,17 +10850,22 @@ static int sj_srv_install_opt19_phys_setshape_fast(void)
   uintptr_t orig = 0;
   int n = 0;
 
-  if (sj_srv_patch_bytes(SRV_RVA_PHYS_SETSHAPE_DUP, exp_dup, sizeof(exp_dup),
-                         0, patch_dup, sizeof(patch_dup),
-                         "cPhysics::SetShape_dup"))
+  memcpy(exp_dup, exp_dup_tmpl, sizeof(exp_dup));
+  rel_upd_iner = (int32_t)((intptr_t)g_srv_rvas->bullet.update_inertia -
+                           (intptr_t)(g_srv_rvas->bullet.phys_setshape_dup + 39));
+  memcpy(exp_dup + 35, &rel_upd_iner, 4);
+
+  if (sj_srv_patch_bytes_masked(g_srv_rvas->bullet.phys_setshape_dup, exp_dup, mask_dup,
+                                sizeof(exp_dup), 0, patch_dup, sizeof(patch_dup),
+                                "cPhysics::SetShape_dup"))
     n++;
 
-  if (sj_srv_verify_vtable_slot(SRV_RVA_BT_COMP_SHAPE_VTBL, 1,
-                                SRV_RVA_BT_COMP_GET_AABB, "btCompound::getAabb") &&
-      sj_srv_verify_vtable_slot(SRV_RVA_BT_COMP_SHAPE_VTBL, 11,
-                                SRV_RVA_BT_COMP_GET_MARGIN, "btCompound::getMargin") &&
-      sj_srv_patch_vtable_slot(SRV_RVA_BT_COMP_SHAPE_VTBL, 7,
-                               SRV_RVA_BT_COMP_CALC_INER,
+  if (sj_srv_verify_vtable_slot(g_srv_rvas->bullet.comp_shape_vtbl, 1,
+                                g_srv_rvas->bullet.comp_get_aabb, "btCompound::getAabb") &&
+      sj_srv_verify_vtable_slot(g_srv_rvas->bullet.comp_shape_vtbl, 11,
+                                g_srv_rvas->bullet.comp_get_margin, "btCompound::getMargin") &&
+      sj_srv_patch_vtable_slot(g_srv_rvas->bullet.comp_shape_vtbl, 7,
+                               g_srv_rvas->bullet.comp_calc_iner,
                                (uintptr_t)sj_srv_bt_compound_calc_inertia_hook,
                                &orig, "btCompound::calcLocalInertia")) {
     g_srv_orig_bt_comp_calc_iner = (srv_bt_comp_calc_iner_fn)orig;
@@ -11496,10 +11035,10 @@ static void sj_srv_bt_predict_uncon_hook(void *world, float dt)
     return;
   apply_damp = g_srv_orig_bt_apply_damp
       ? g_srv_orig_bt_apply_damp
-      : (srv_bt_apply_damp_fn)(g_srv_base + SRV_RVA_BT_APPLY_DAMPING);
+      : (srv_bt_apply_damp_fn)(g_srv_base + g_srv_rvas->bullet.apply_damping);
   pred_tr = g_srv_orig_bt_pred_integ
       ? g_srv_orig_bt_pred_integ
-      : (srv_bt_pred_integ_fn)(g_srv_base + SRV_RVA_BT_PREDICT_INTEGRATED);
+      : (srv_bt_pred_integ_fn)(g_srv_base + g_srv_rvas->bullet.predict_integrated);
 
   for (i = 0; i < n; i++) {
     uint8_t *body = bodies[i];
@@ -11676,9 +11215,9 @@ static int sj_srv_install_opt20_bt_phys_w5(void)
   memset(&g_srv_bt_pred_damp_cache, 0, sizeof(g_srv_bt_pred_damp_cache));
 
   /* 20A: btDiscreteDynamicsWorld::predictUnconstrainedMotion (vtable 0x4b9470 slot 22) */
-  if (sj_srv_verify_bytes(SRV_RVA_BT_PRED_UNCON, sig_pred_u, sizeof(sig_pred_u),
+  if (sj_srv_verify_bytes(g_srv_rvas->bullet.pred_uncon, sig_pred_u, sizeof(sig_pred_u),
                           "btDDW::predictUnconstrainedMotion") &&
-      sj_srv_patch_vtable_slot(SRV_RVA_BT_DDW_VTABLE, 22, SRV_RVA_BT_PRED_UNCON,
+      sj_srv_patch_vtable_slot(g_srv_rvas->bullet.ddw_vtable, 22, g_srv_rvas->bullet.pred_uncon,
                                (uintptr_t)sj_srv_bt_predict_uncon_hook, &orig,
                                "btDDW::predictUnconVt")) {
     g_srv_orig_bt_pred_uncon = (srv_bt_pred_uncon_fn)orig;
@@ -11687,12 +11226,12 @@ static int sj_srv_install_opt20_bt_phys_w5(void)
 
   /* 20B: SpatialHash::UpdateEntityPosition + cEntityManager::UpdateEntityPosition */
   orig = 0;
-  if (sj_srv_install_detour(SRV_RVA_SH_UPD_ENT_POS, sig_sh_pos, sizeof(sig_sh_pos), 10,
+  if (sj_srv_install_detour(g_srv_rvas->spatial.sh_upd_ent_pos, sig_sh_pos, sizeof(sig_sh_pos), 10,
                             (uintptr_t)sj_srv_sh_update_ent_pos_hook, &orig,
                             "SpatialHash::UpdateEntityPosition")) {
     g_srv_orig_sh_upd_pos = (srv_sh_upd_pos_fn)orig;
     orig = 0;
-    if (sj_srv_install_detour(SRV_RVA_EM_UPD_ENT_POS, sig_em_pos, sizeof(sig_em_pos), 10,
+    if (sj_srv_install_detour(g_srv_rvas->spatial.em_upd_ent_pos, sig_em_pos, sizeof(sig_em_pos), 10,
                               (uintptr_t)sj_srv_em_update_ent_pos_hook, &orig,
                               "cEntityManager::UpdateEntityPosition")) {
       g_srv_orig_em_upd_pos = (srv_em_upd_pos_fn)orig;
@@ -11701,15 +11240,15 @@ static int sj_srv_install_opt20_bt_phys_w5(void)
   }
 
   /* 20C: btDbvtBroadphase::collide SSE2 cleanup mid-jmp trampoline (0x391c88 -> 0x391d17) */
-  if (sj_srv_verify_bytes(SRV_RVA_BT_DBVT_CLEAN_SITE, sig_dbvt_cln,
+  if (sj_srv_verify_bytes(g_srv_rvas->bullet.dbvt_clean_site, sig_dbvt_cln,
                           sizeof(sig_dbvt_cln), "btDbvt::cleanup_site")) {
     uint8_t *stub = sj_srv_alloc_island_bytes(64);
     if (stub) {
-      uint8_t *site = (uint8_t *)(g_srv_base + SRV_RVA_BT_DBVT_CLEAN_SITE);
+      uint8_t *site = (uint8_t *)(g_srv_base + g_srv_rvas->bullet.dbvt_clean_site);
       intptr_t rel = (intptr_t)(stub - (site + 5));
       if (rel >= INT32_MIN && rel <= INT32_MAX) {
         uintptr_t fn_addr = (uintptr_t)sj_srv_bt_dbvt_cleanup_pairs;
-        uintptr_t end_addr = g_srv_base + SRV_RVA_BT_DBVT_CLEAN_END;
+        uintptr_t end_addr = g_srv_base + g_srv_rvas->bullet.dbvt_clean_end;
         int32_t rel32 = (int32_t)rel;
         uint8_t jmp8[8];
         memset(stub, 0x90, 64);
@@ -11736,7 +11275,7 @@ static int sj_srv_install_opt20_bt_phys_w5(void)
         jmp8[0] = 0xe9;
         memcpy(jmp8 + 1, &rel32, 4);
         jmp8[5] = 0x90; jmp8[6] = 0x90; jmp8[7] = 0x90;
-        if (sj_srv_patch_bytes(SRV_RVA_BT_DBVT_CLEAN_SITE, sig_dbvt_cln,
+        if (sj_srv_patch_bytes(g_srv_rvas->bullet.dbvt_clean_site, sig_dbvt_cln,
                                sizeof(sig_dbvt_cln), 0, jmp8, sizeof(jmp8),
                                "btDbvt::cleanup_midjmp"))
           n++;
@@ -11913,10 +11452,10 @@ static int sj_srv_phys_update_proxy_inplace(uint8_t *comp, uint8_t *body,
   dw = *(uint8_t **)(pw + 0x30);
   if (!dw) return 0;
   bp = *(uint8_t **)(dw + 0x60);
-  if (!bp || *(void **)bp != (void *)(g_srv_base + SRV_RVA_BT_DBVT_BP_VTBL))
+  if (!bp || *(void **)bp != (void *)(g_srv_base + g_srv_rvas->bullet.dbvt_bp_vtbl))
     return 0;
   pc = *(uint8_t **)(bp + 0xe0);
-  if (!pc || *(void **)pc != (void *)(g_srv_base + SRV_RVA_BT_CACHE_VTABLE))
+  if (!pc || *(void **)pc != (void *)(g_srv_base + g_srv_rvas->bullet.cache_vtable))
     return 0;
   if (*(void *const *)(pc + 0x28) != NULL)
     return 0; /* custom m_overlapFilterCallback -> stock path */
@@ -12004,7 +11543,7 @@ static int sj_srv_phys_update_proxy_inplace(uint8_t *comp, uint8_t *body,
           node = next;
         }
         if (rem_cnt > 0u) {
-          int32_t *g_overlap = (int32_t *)(g_srv_base + SRV_RVA_BT_G_OVERLAPPING);
+          int32_t *g_overlap = (int32_t *)(g_srv_base + g_srv_rvas->bullet.g_overlapping);
           for (ri = 0u; ri < rem_cnt; ri++) {
             int32_t prev_sz = cache->m_size;
             (void)sj_srv_bt_rm_hook(pc, proxy, rem_list[ri], disp);
@@ -12079,9 +11618,9 @@ static inline void sj_srv_phys_apply_filter_change(uint8_t *comp)
   if (sj_srv_phys_update_proxy_inplace(comp, body, proxy, stays))
     return;
 
-  ((phys_world_fn)(g_srv_base + SRV_RVA_PHYS_REM_FROM_WORLD))(comp);
+  ((phys_world_fn)(g_srv_base + g_srv_rvas->bullet.phys_rem_from_world))(comp);
   if (stays)
-    ((phys_world_fn)(g_srv_base + SRV_RVA_PHYS_ADD_TO_WORLD))(comp);
+    ((phys_world_fn)(g_srv_base + g_srv_rvas->bullet.phys_add_to_world))(comp);
 }
 
 static void sj_srv_phys_cpp_set_cmask_hook(void *comp_ptr, uint16_t mask)
@@ -12115,14 +11654,20 @@ static void sj_srv_phys_cpp_set_cgroup_hook(void *comp_ptr, uint16_t grp)
 
 static int sj_srv_install_opt21_phys_mask_inplace(void)
 {
-  static const uint8_t sig_cm[16] = {
+  static const uint8_t sig_cm_srv[16] = {
     0x40,0x53, 0x48,0x83,0xec,0x20, 0x48,0x8b,0xd9, 0x66,0x39,0x91,0xac,0x00,0x00,0x00
+  };
+  static const uint8_t sig_cm_cli[16] = {
+    0x48,0x89,0x5c,0x24,0x08, 0x57, 0x48,0x83,0xec,0x20, 0x0f,0xb7,0xfa, 0x48,0x8b,0xd9
   };
   static const uint8_t sig_co[16] = {
     0x40,0x53, 0x48,0x83,0xec,0x20, 0x48,0x8b,0xd9, 0x66,0x39,0x91,0xae,0x00,0x00,0x00
   };
-  static const uint8_t sig_cg[16] = {
+  static const uint8_t sig_cg_srv[16] = {
     0x40,0x53, 0x48,0x83,0xec,0x20, 0x48,0x8b,0xd9, 0x66,0x39,0x91,0xb0,0x00,0x00,0x00
+  };
+  static const uint8_t sig_cg_cli[16] = {
+    0x48,0x89,0x5c,0x24,0x08, 0x57, 0x48,0x83,0xec,0x20, 0x0f,0xb7,0xfa, 0x48,0x8b,0xd9
   };
   static const uint8_t sig_add[16] = {
     0x40,0x53, 0x48,0x83,0xec,0x20, 0x48,0x8b,0x51,0x78, 0x48,0x8b,0xd9, 0x48,0x85,0xd2
@@ -12130,22 +11675,26 @@ static int sj_srv_install_opt21_phys_mask_inplace(void)
   static const uint8_t sig_rem[16] = {
     0x40,0x53, 0x48,0x83,0xec,0x20, 0x48,0x8b,0x41,0x78, 0x48,0x8b,0xd9, 0x48,0x85,0xc0
   };
+  const uint8_t *sig_cm = g_srv_rvas->is_client ? sig_cm_cli : sig_cm_srv;
+  const uint8_t *sig_cg = g_srv_rvas->is_client ? sig_cg_cli : sig_cg_srv;
+  size_t len_cm = g_srv_rvas->is_client ? 10u : 9u;
+  size_t len_cg = g_srv_rvas->is_client ? 10u : 9u;
   uintptr_t o1 = 0, o2 = 0, o3 = 0;
   int n = 0;
 
-  if (!sj_srv_verify_bytes(SRV_RVA_PHYS_ADD_TO_WORLD, sig_add, sizeof(sig_add), "cPhys::AddToWorld") ||
-      !sj_srv_verify_bytes(SRV_RVA_PHYS_REM_FROM_WORLD, sig_rem, sizeof(sig_rem), "cPhys::RemoveFromWorld"))
+  if (!sj_srv_verify_bytes(g_srv_rvas->bullet.phys_add_to_world, sig_add, sizeof(sig_add), "cPhys::AddToWorld") ||
+      !sj_srv_verify_bytes(g_srv_rvas->bullet.phys_rem_from_world, sig_rem, sizeof(sig_rem), "cPhys::RemoveFromWorld"))
     return 0;
 
-  if (sj_srv_install_detour(SRV_RVA_PHYS_SET_CMASK_CPP, sig_cm, sizeof(sig_cm), 9,
+  if (sj_srv_install_detour(g_srv_rvas->bullet.phys_set_cmask_cpp, sig_cm, 16, len_cm,
                             (uintptr_t)sj_srv_phys_cpp_set_cmask_hook, &o1,
                             "cPhys::SetCollisionMask"))
     n++;
-  if (sj_srv_install_detour(SRV_RVA_PHYS_SET_COLLIDES_CPP, sig_co, sizeof(sig_co), 9,
+  if (sj_srv_install_detour(g_srv_rvas->bullet.phys_set_collides_cpp, sig_co, sizeof(sig_co), 9,
                             (uintptr_t)sj_srv_phys_cpp_set_collides_hook, &o2,
                             "cPhys::SetCollidesMask"))
     n++;
-  if (sj_srv_install_detour(SRV_RVA_PHYS_SET_CGROUP_CPP, sig_cg, sizeof(sig_cg), 9,
+  if (sj_srv_install_detour(g_srv_rvas->bullet.phys_set_cgroup_cpp, sig_cg, 16, len_cg,
                             (uintptr_t)sj_srv_phys_cpp_set_cgroup_hook, &o3,
                             "cPhys::SetCollisionGroup"))
     n++;
@@ -12262,8 +11811,8 @@ static inline void sj_srv_bt_sync_setpos_fast(uint8_t *tr, uint8_t *ent,
                               g_srv_fe_last_cell_sz);
       em[0x269] = 1u;
       if (listener)
-        ((tr_listener_fn)(g_srv_base + SRV_RVA_TR_SET_LISTENER))(listener, (const float *)(tr + 0x90));
-      ((em_upd_pos_fn)(g_srv_base + SRV_RVA_EM_UPD_ENT_POS))(em, ent, old_wpos, (const float *)(tr + 0x50));
+        ((tr_listener_fn)(g_srv_base + g_srv_rvas->bullet.tr_set_listener))(listener, (const float *)(tr + 0x90));
+      ((em_upd_pos_fn)(g_srv_base + g_srv_rvas->spatial.em_upd_ent_pos))(em, ent, old_wpos, (const float *)(tr + 0x50));
       return;
     }
   }
@@ -12275,10 +11824,10 @@ static void sj_srv_bt_sync_motion_states_hook(void *world)
   typedef void (*sync_single_fn)(void *world, void *body);
   typedef void (*tr_setpos_fn)(void *tr, const float pos[3]);
   uint8_t *w = (uint8_t *)world;
-  void *motion_vtbl = (void *)(g_srv_base + SRV_RVA_PHYS_MOTION_VTBL);
-  uint8_t threaded = *(const uint8_t *)(g_srv_base + SRV_RVA_PHYS_THREADED_FLAG);
-  sync_single_fn sync_single = (sync_single_fn)(g_srv_base + SRV_RVA_BT_SYNC_SINGLE_MOTION);
-  tr_setpos_fn set_pos = (tr_setpos_fn)(g_srv_base + SRV_RVA_TR_SETPOS_INNER);
+  void *motion_vtbl = (void *)(g_srv_base + g_srv_rvas->bullet.phys_motion_vtbl);
+  uint8_t threaded = *(const uint8_t *)(g_srv_base + g_srv_rvas->bullet.phys_threaded_flag);
+  sync_single_fn sync_single = (sync_single_fn)(g_srv_base + g_srv_rvas->bullet.sync_single_motion);
+  tr_setpos_fn set_pos = (tr_setpos_fn)(g_srv_base + g_srv_rvas->bullet.tr_setpos_inner);
   float local_time = *(const float *)(w + 0x170);
   int lat_comp = (w[0x1a4] != 0u);
   float fts = *(const float *)(w + 0x174);
@@ -12380,13 +11929,13 @@ static int sj_srv_install_opt22_bt_sync_motion(void)
   };
   uintptr_t orig = 0;
 
-  if (!sj_srv_verify_vtable_slot(SRV_RVA_BT_DDW_VTABLE, 7, SRV_RVA_BT_SYNC_MOTION_STATES, "btDDW::syncMotionStates_vt") ||
-      !sj_srv_verify_bytes(SRV_RVA_BT_SYNC_SINGLE_MOTION, sig_ssm, sizeof(sig_ssm), "btDDW::syncSingleMotion") ||
-      !sj_srv_verify_bytes(SRV_RVA_TR_SETPOS_INNER, sig_pos, sizeof(sig_pos), "cTransform::SetPos_inner") ||
-      !sj_srv_verify_bytes(SRV_RVA_TR_SET_LISTENER, sig_lst, sizeof(sig_lst), "cTransform::SetListener"))
+  if (!sj_srv_verify_vtable_slot(g_srv_rvas->bullet.ddw_vtable, 7, g_srv_rvas->bullet.sync_motion_states, "btDDW::syncMotionStates_vt") ||
+      !sj_srv_verify_bytes(g_srv_rvas->bullet.sync_single_motion, sig_ssm, sizeof(sig_ssm), "btDDW::syncSingleMotion") ||
+      !sj_srv_verify_bytes(g_srv_rvas->bullet.tr_setpos_inner, sig_pos, sizeof(sig_pos), "cTransform::SetPos_inner") ||
+      !sj_srv_verify_bytes(g_srv_rvas->bullet.tr_set_listener, sig_lst, sizeof(sig_lst), "cTransform::SetListener"))
     return 0;
 
-  return sj_srv_install_detour(SRV_RVA_BT_SYNC_MOTION_STATES, sig_sms, sizeof(sig_sms), 15,
+  return sj_srv_install_detour(g_srv_rvas->bullet.sync_motion_states, sig_sms, sizeof(sig_sms), 15,
                                (uintptr_t)sj_srv_bt_sync_motion_states_hook, &orig,
                                "btDDW::synchronizeMotionStates");
 }
@@ -12422,6 +11971,12 @@ SJ_SRV_API int sj_srv_rm3_vismask_plan(uint64_t new_mask, uint64_t changed_bits,
   return removes + inserts;
 }
 
+typedef void (*srv_rm3_set_vismask_fn)(void *rm_ptr, void *replica,
+                                       uint64_t new_mask, uint64_t changed_bits);
+typedef void (*srv_rm3_remove_all_maps_fn)(void *rm_ptr, void *replica);
+static srv_rm3_set_vismask_fn     g_srv_orig_rm3_set_vismask = NULL;
+static srv_rm3_remove_all_maps_fn g_srv_orig_rm3_remove_all_maps = NULL;
+
 static void sj_srv_rm3_set_vismask_hook(void *rm_ptr, void *replica,
                                         uint64_t new_mask, uint64_t changed_bits)
 {
@@ -12429,10 +11984,37 @@ static void sj_srv_rm3_set_vismask_hook(void *rm_ptr, void *replica,
   typedef void (*vis_ins_fn)(void *list, void **rep_ptr, void **rep_ptr2);
   uint8_t *rm = (uint8_t *)rm_ptr;
   uint8_t *rep = (uint8_t *)replica;
-  vis_rem_fn rem_fn = (vis_rem_fn)(g_srv_base + SRV_RVA_RM3_VIS_REMOVE);
-  vis_ins_fn ins_fn = (vis_ins_fn)(g_srv_base + SRV_RVA_RM3_VIS_INSERT);
-  uint64_t rem = changed_bits;
-  void *rep_local = replica;
+  vis_rem_fn rem_fn;
+  vis_ins_fn ins_fn;
+  uint64_t rem;
+  void *rep_local;
+
+  /* Unified Client Opt 2 / Server Opt 23 dispatch:
+     On pure client (when ClientVis is enabled), short-circuit dead OrderedList
+     writes unless draining stale host entries after a host -> client transition. */
+  if (g_srv_rvas->is_client) {
+    if (g_srv_client_vis_opt_enabled && sj_srv_is_pure_client()) {
+      if (g_srv_opt2_host_dirty) {
+        if (sj_srv_opt2_rm_has_any_entries(rm_ptr)) {
+          g_srv_orig_rm3_set_vismask(rm_ptr, replica, new_mask, changed_bits);
+          return;
+        }
+        g_srv_opt2_host_dirty = 0;
+      }
+      *(uint64_t *)(rep + 0x190) = new_mask;
+      return;
+    }
+    g_srv_opt2_host_dirty = 1;
+    if (!g_srv_rm3_vismask_opt_enabled) {
+      g_srv_orig_rm3_set_vismask(rm_ptr, replica, new_mask, changed_bits);
+      return;
+    }
+  }
+
+  rem_fn = (vis_rem_fn)(g_srv_base + g_srv_rvas->rm3.vis_remove);
+  ins_fn = (vis_ins_fn)(g_srv_base + g_srv_rvas->rm3.vis_insert);
+  rem = changed_bits;
+  rep_local = replica;
 
   *(uint64_t *)(rep + 0x190) = new_mask;
   while (rem != 0ULL) {
@@ -12449,11 +12031,34 @@ static void sj_srv_rm3_set_vismask_hook(void *rm_ptr, void *replica,
   }
 }
 
-static int sj_srv_install_opt23_rm3_vismask(void)
+static void sj_srv_rm3_remove_all_maps_hook(void *rm_ptr, void *replica)
+{
+  if (g_srv_client_vis_opt_enabled && sj_srv_is_pure_client()) {
+    if (g_srv_opt2_host_dirty) {
+      if (sj_srv_opt2_rm_has_any_entries(rm_ptr)) {
+        g_srv_orig_rm3_remove_all_maps(rm_ptr, replica);
+        return;
+      }
+      g_srv_opt2_host_dirty = 0;
+    }
+    return;
+  }
+  g_srv_opt2_host_dirty = 1;
+  g_srv_orig_rm3_remove_all_maps(rm_ptr, replica);
+}
+
+static int sj_srv_install_opt23_rm3_vismask(int want_rm3_vismask,
+                                            int want_client_vis,
+                                            int *out_vismask,
+                                            int *out_clivis)
 {
   static const uint8_t sig_vm[16] = {
     0x48,0x89,0x5c,0x24,0x08, 0x48,0x89,0x6c,0x24,0x18,
     0x48,0x89,0x74,0x24,0x20, 0x57
+  };
+  static const uint8_t sig_rm_maps[16] = {
+    0x48,0x89,0x5c,0x24,0x08, 0x48,0x89,0x54,0x24,0x10,
+    0x57, 0x48,0x83,0xec,0x20, 0x48
   };
   static const uint8_t sig_rem[12] = {
     0x48,0x89,0x5c,0x24,0x08, 0x48,0x89,0x74,0x24,0x10, 0x48,0x89
@@ -12461,15 +12066,43 @@ static int sj_srv_install_opt23_rm3_vismask(void)
   static const uint8_t sig_ins[12] = {
     0x48,0x89,0x5c,0x24,0x08, 0x48,0x89,0x6c,0x24,0x10, 0x48,0x89
   };
-  uintptr_t orig = 0;
+  uintptr_t orig_vm = 0, orig_rm = 0;
+  int vis_ready = 0, clivis_ready = 0;
+  int vm_ok = 0, rm_ok = 0;
 
-  if (!sj_srv_verify_bytes(SRV_RVA_RM3_VIS_REMOVE, sig_rem, sizeof(sig_rem), "RM3::VisRemove") ||
-      !sj_srv_verify_bytes(SRV_RVA_RM3_VIS_INSERT, sig_ins, sizeof(sig_ins), "RM3::VisInsert"))
-    return 0;
+  if (want_rm3_vismask &&
+      sj_srv_verify_bytes(g_srv_rvas->rm3.vis_remove, sig_rem, sizeof(sig_rem), "RM3::VisRemove") &&
+      sj_srv_verify_bytes(g_srv_rvas->rm3.vis_insert, sig_ins, sizeof(sig_ins), "RM3::VisInsert")) {
+    vis_ready = 1;
+  }
+  if (want_client_vis && g_srv_rvas->is_client && g_srv_rvas->rm3.remove_all_maps &&
+      sj_srv_verify_bytes(g_srv_rvas->rm3.remove_all_maps, sig_rm_maps, sizeof(sig_rm_maps),
+                          "RemoveReplicaFromAllMaps")) {
+    clivis_ready = 1;
+  }
 
-  return sj_srv_install_detour(SRV_RVA_RM3_SET_VISMASK, sig_vm, sizeof(sig_vm), 15,
-                               (uintptr_t)sj_srv_rm3_set_vismask_hook, &orig,
-                               "RM3::SetVisibilityMask");
+  if (vis_ready || clivis_ready) {
+    if (sj_srv_install_detour(g_srv_rvas->rm3.set_vismask, sig_vm, sizeof(sig_vm), 15,
+                              (uintptr_t)sj_srv_rm3_set_vismask_hook, &orig_vm,
+                              "RM3::SetVisibilityMask")) {
+      g_srv_orig_rm3_set_vismask = (srv_rm3_set_vismask_fn)orig_vm;
+      vm_ok = 1;
+    }
+  }
+  if (vm_ok && clivis_ready) {
+    if (sj_srv_install_detour(g_srv_rvas->rm3.remove_all_maps, sig_rm_maps, sizeof(sig_rm_maps), 10,
+                              (uintptr_t)sj_srv_rm3_remove_all_maps_hook, &orig_rm,
+                              "RemoveReplicaFromAllMaps")) {
+      g_srv_orig_rm3_remove_all_maps = (srv_rm3_remove_all_maps_fn)orig_rm;
+      rm_ok = 1;
+    }
+  }
+
+  g_srv_rm3_vismask_opt_enabled = (vm_ok && vis_ready) ? 1 : 0;
+  g_srv_client_vis_opt_enabled  = (vm_ok && rm_ok) ? 1 : 0;
+  if (out_vismask) *out_vismask = g_srv_rm3_vismask_opt_enabled;
+  if (out_clivis)  *out_clivis  = g_srv_client_vis_opt_enabled;
+  return (g_srv_rm3_vismask_opt_enabled || g_srv_client_vis_opt_enabled);
 }
 
 /* =========================================================================
@@ -12534,10 +12167,15 @@ static void sj_srv_em_flush_hook_w7(void *em)
 
 static int sj_srv_install_opt26_fe_v5(void)
 {
-  static const uint8_t sig_add[16] = {
+  static const uint8_t sig_add_srv[16] = {
     0x48,0x89,0x5c,0x24,0x10, 0x48,0x89,0x6c,0x24,0x18,
     0x57, 0x41,0x54, 0x41,0x55, 0x48
   };
+  static const uint8_t sig_add_cli[16] = {
+    0x48,0x89,0x5c,0x24,0x08, 0x48,0x89,0x6c,0x24,0x10,
+    0x48,0x89,0x74,0x24,0x18, 0x57
+  };
+  const uint8_t *sig_add = g_srv_rvas->is_client ? sig_add_cli : sig_add_srv;
   static const uint8_t sig_rem[16] = {
     0x4c,0x8b,0x41,0x30, 0x8b,0x41,0x40, 0x44,0x8b,0x12,
     0x4d,0x8d,0x0c,0x80, 0x4c,0x8b
@@ -12548,32 +12186,37 @@ static int sj_srv_install_opt26_fe_v5(void)
   };
   static const uint8_t sig_fl[16] = {
     0x40,0x56, 0x48,0x83,0xec,0x50, 0x48,0x8b,0xf1,
-    0x4c,0x8d,0x05,0x90,0x96,0x34,0x00
+    0x4c,0x8d,0x05,0x00,0x00,0x00,0x00
+  };
+  static const uint8_t mask_fl[16] = {
+    0xff,0xff, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,
+    0xff,0xff,0xff,0x00,0x00,0x00,0x00
   };
   uintptr_t o_add = 0, o_rem = 0, o_ucp = 0, o_fl = 0;
   int n = 0;
 
-  if (sj_srv_install_detour(SRV_RVA_TAGSET_ADD_TAG, sig_add, sizeof(sig_add), 10,
+  if (sj_srv_install_detour(g_srv_rvas->spatial.tagset_add_tag, sig_add, 16, 10,
                             (uintptr_t)sj_srv_ts_add_hook_w7, &o_add,
                             "cTagSet::AddTag_inval")) {
     g_srv_orig_ts_add_w7 = (srv_tagset_mut_fn)o_add;
     n++;
   }
-  if (sj_srv_install_detour(SRV_RVA_TAGSET_REM_TAG, sig_rem, sizeof(sig_rem), 10,
+  if (sj_srv_install_detour(g_srv_rvas->spatial.tagset_rem_tag, sig_rem, sizeof(sig_rem), 10,
                             (uintptr_t)sj_srv_ts_rem_hook_w7, &o_rem,
                             "cTagSet::RemoveTag_inval")) {
     g_srv_orig_ts_rem_w7 = (srv_tagset_mut_fn)o_rem;
     n++;
   }
-  if (sj_srv_install_detour(SRV_RVA_ENT_UPD_CACHED_POS, sig_ucp, sizeof(sig_ucp), 9,
+  if (sj_srv_install_detour(g_srv_rvas->spatial.ent_upd_cached_pos, sig_ucp, sizeof(sig_ucp), 9,
                             (uintptr_t)sj_srv_ent_ucp_hook_w7, &o_ucp,
                             "cEnt::UpdateCachedPos_inval")) {
     g_srv_orig_ent_ucp_w7 = (srv_ent_ucp_fn)o_ucp;
     n++;
   }
-  if (sj_srv_install_detour(SRV_RVA_EM_FLUSH_PENDING, sig_fl, sizeof(sig_fl), 9,
-                            (uintptr_t)sj_srv_em_flush_hook_w7, &o_fl,
-                            "cEM::FlushPending_inval")) {
+  if (sj_srv_install_detour_masked(g_srv_rvas->core.em_flush_pending, sig_fl, mask_fl,
+                                   sizeof(sig_fl), 9,
+                                   (uintptr_t)sj_srv_em_flush_hook_w7, &o_fl,
+                                   "cEM::FlushPending_inval")) {
     g_srv_orig_em_flush_w7 = (srv_em_flush_fn)o_fl;
     n++;
   }
@@ -12583,42 +12226,70 @@ static int sj_srv_install_opt26_fe_v5(void)
 }
 
 /* =========================================================================
-** Public Initialization Entrypoint
+** Client Coordination Helpers & Unified Dual-Profile Initialization
 ** ========================================================================= */
 
-void sj_dst_opt_win64_server_init(uintptr_t exe_base, uint32_t timestamp,
-                                  lua_State *L_or_null,
+void sj_dst_opt_win64_server_set_sim_gc_cb(sj_dst_opt_sim_gc_cb_fn cb)
+{
+  g_srv_sim_gc_client_cb = cb;
+}
+
+void sj_dst_opt_win64_server_on_rm3_dtor(void)
+{
+  g_srv_opt2_host_dirty = 0;
+  sj_srv_rm3_preser_on_reset();
+}
+
+int sj_dst_opt_win64_server_rm3_deref_hooks_active(void)
+{
+  return g_srv_opt31_deref_hooked;
+}
+
+void sj_dst_opt_win64_engine_init(uintptr_t exe_base, uint32_t timestamp,
+                                  int is_client, lua_State *L_or_null,
                                   sj_dst_opt_srv_log_fn log_fn)
 {
+  const SjWin64EngineRvas *R;
   int want_bullet, want_slab, want_jit_reset, want_mat4, want_strhash;
   int want_postupd, want_getent, want_spatial, want_luna, want_direct, want_loadlua;
   int want_anim_cache, want_proxies, want_rm3, want_rm3_v3, want_rm3_full, want_em_upd, want_nv_fast;
   int want_bt_step, want_bt_integ, want_phys_shape, want_bt_w5;
-  int want_phys_mask, want_bt_sync, want_rm3_vismask, want_fe_v5, want_rm3_preser;
+  int want_phys_mask, want_bt_sync, want_rm3_vismask, want_client_vis, want_fe_v5, want_rm3_preser;
   int opt1_adj = 0, opt1_defer = 0, opt1_phys = 0, opt1_sub = 0, opt1_slab = 0;
-  int opt2_jit = 0, opt3_mul = 0, opt3_tr = 0, opt4_hash = 0;
+  int opt2_upd_gc = 0, opt2_jit = 0, opt3_mul = 0, opt3_tr = 0, opt4_hash = 0;
   int opt5_pu = 0, opt6_ge = 0, opt7_sh = 0, opt8_fe = 0;
   int opt9_luna = 0, opt10_db = 0, opt10_reg = 0, opt11_zlib = 0;
   int opt12_bld = 0, opt12_anm = 0, opt13_prx = 0;
   int opt14_clean = 0, opt14_ser = 0, opt14_post = 0, opt14_tags = 0, opt14_bsw = 0;
   int opt15_upd = 0, opt15_wupd = 0, opt16_nv = 0, opt17_btstep = 0;
   int opt18_btinteg = 0, opt19_shape = 0, opt20_btw5 = 0;
-  int opt21_pmask = 0, opt22_btsync = 0, opt23_vismask = 0, opt26_fev5 = 0;
+  int opt21_pmask = 0, opt22_btsync = 0, opt23_vismask = 0, opt23_clivis = 0, opt26_fev5 = 0;
   int opt31_preser = 0;
   const char *sub_env;
 
-  if (!exe_base || timestamp != SJ_DST_WIN64_SRV_TIMESTAMP_765779)
+  R = sj_dst_win64_rvas_for_timestamp(timestamp, is_client ? 1 : 0);
+  if (!exe_base || !R)
     return;
 
+  g_srv_rvas = R;
   g_srv_base = exe_base;
   g_srv_verified = 1;
   g_srv_log = log_fn;
+  g_srv_jit_reset_enabled = 0;
+  g_srv_client_vis_opt_enabled = 0;
+  g_srv_rm3_vismask_opt_enabled = 0;
+  g_srv_opt2_host_dirty = 0;
+  g_srv_opt6_getent_hooked = 0;
+  g_srv_opt31_deref_hooked = 0;
 
   if (sj_srv_env_is_disabled("STARVEJIT_DST_ENGINE_OPT")) {
     if (g_srv_log)
-      g_srv_log("Server engine opts: disabled (STARVEJIT_DST_ENGINE_OPT=0)");
+      g_srv_log("%s engine opts: disabled (STARVEJIT_DST_ENGINE_OPT=0)",
+                R->is_client ? "Client" : "Server");
     return;
   }
+
+  sj_srv_init_luna_tables();
 
   want_bullet     = !sj_srv_env_is_disabled("STARVEJIT_DST_BULLET_OPT");
   want_slab       = want_bullet && !sj_srv_env_is_disabled("STARVEJIT_DST_BULLET_SLAB");
@@ -12649,6 +12320,7 @@ void sj_dst_opt_win64_server_init(uintptr_t exe_base, uint32_t timestamp,
   want_phys_mask  = want_bullet && !sj_srv_env_is_disabled("STARVEJIT_DST_PHYS_MASK_INPLACE_OPT");
   want_bt_sync    = want_bullet && !sj_srv_env_is_disabled("STARVEJIT_DST_BT_SYNC_MOTION_OPT");
   want_rm3_vismask = want_rm3 && !sj_srv_env_is_disabled("STARVEJIT_DST_RM3_VISMASK_OPT");
+  want_client_vis  = R->is_client && !sj_srv_env_is_disabled("STARVEJIT_DST_CLIENT_VIS_OPT");
   want_rm3_preser  = want_rm3 && !sj_srv_env_is_disabled("STARVEJIT_DST_RM3_PRESER_OPT");
   want_fe_v5      = want_spatial && !sj_srv_env_is_disabled("STARVEJIT_DST_FINDENTS_V5_OPT");
 #if defined(STARVEJIT_HAS_JIT_FRAME_BUDGET) && defined(STARVEJIT_HAS_R32_BRIDGE_HELPERS)
@@ -12656,25 +12328,29 @@ void sj_dst_opt_win64_server_init(uintptr_t exe_base, uint32_t timestamp,
 #endif
 
   g_srv_bt_max_substeps = 1;
+  g_srv_bt_max_substeps_explicit = 0;
   sub_env = getenv("STARVEJIT_DST_BT_MAX_SUBSTEPS");
   if (sub_env && sub_env[0] != '\0') {
     char *endp = NULL;
     long val = strtol(sub_env, &endp, 10);
-    if (endp != sub_env && val > 0 && val <= 16)
+    if (endp != sub_env && val > 0 && val <= 16) {
       g_srv_bt_max_substeps = (int)val;
-    else
+      g_srv_bt_max_substeps_explicit = 1;
+    } else {
       g_srv_bt_max_substeps = 0;
+    }
   }
 
   if (want_bullet)
     sj_srv_install_opt1_bullet(want_slab, &opt1_adj, &opt1_defer,
                                &opt1_phys, &opt1_sub, &opt1_slab);
-#ifdef STARVEJIT_HAS_JIT_FRAME_BUDGET
-  if (want_jit_reset)
-    opt2_jit = sj_srv_install_opt2_jit_reset();
-#else
-  (void)opt2_jit;
-#endif
+  /* Always install UpdateGC on client so Opt 3 pacing / host-dirty tracking
+     stays decoupled from STARVEJIT_DST_JIT_FRAME_BUDGET. */
+  if (want_jit_reset || R->is_client) {
+    opt2_upd_gc = sj_srv_install_opt2_jit_reset();
+    g_srv_jit_reset_enabled = (want_jit_reset && opt2_upd_gc) ? 1 : 0;
+    opt2_jit = g_srv_jit_reset_enabled;
+  }
   if (want_mat4)
     sj_srv_install_opt3_mat4(&opt3_mul, &opt3_tr);
   if (want_strhash)
@@ -12718,8 +12394,9 @@ void sj_dst_opt_win64_server_init(uintptr_t exe_base, uint32_t timestamp,
     opt21_pmask = sj_srv_install_opt21_phys_mask_inplace();
   if (want_bt_sync)
     opt22_btsync = sj_srv_install_opt22_bt_sync_motion();
-  if (want_rm3_vismask)
-    opt23_vismask = sj_srv_install_opt23_rm3_vismask();
+  if (want_rm3_vismask || want_client_vis)
+    sj_srv_install_opt23_rm3_vismask(want_rm3_vismask, want_client_vis,
+                                     &opt23_vismask, &opt23_clivis);
   if (want_rm3_preser)
     opt31_preser = sj_srv_install_opt31_rm3_preser(opt14_clean);
   if (want_fe_v5)
@@ -12728,14 +12405,25 @@ void sj_dst_opt_win64_server_init(uintptr_t exe_base, uint32_t timestamp,
   sj_srv_seal_island();
 
   if (g_srv_log) {
-    g_srv_log("Server engine opts (Win64 Wave 8): Bullet(adj=%s,defer=%s,phys=%s,sub=%s,slab=%s,step=%d/4,integ=%d/3,shape=%d/2,w5=%d/3,mask=%d/3,sync=%s) "
+    char sub_buf[32];
+    if (!want_bullet || g_srv_bt_max_substeps <= 0)
+      snprintf(sub_buf, sizeof(sub_buf), "OFF");
+    else if (!opt1_sub)
+      snprintf(sub_buf, sizeof(sub_buf), "SKIP");
+    else if (R->is_client && !g_srv_bt_max_substeps_explicit && g_srv_bt_max_substeps < 2)
+      snprintf(sub_buf, sizeof(sub_buf), "%d(host>=2)", g_srv_bt_max_substeps);
+    else
+      snprintf(sub_buf, sizeof(sub_buf), "%d", g_srv_bt_max_substeps);
+
+    g_srv_log("%s engine opts (Win64 Unified Wave 8): Bullet(adj=%s,defer=%s,phys=%s,sub=%s,slab=%s,step=%d/4,integ=%d/3,shape=%d/2,w5=%d/3,mask=%d/3,sync=%s) "
               "JitReset=%s Mat4(mul=%s,tr=%s) StrHash=%s PostUpd=%s(ent=%s) GetEnt=%s "
               "Spatial=%s FindEnt=%s(v5.5=%d/4,snap=%s) LunaThunk=%d/%d DirectBridge=%s(reg=%d) LoadLuaV2=%s "
-              "AnimCache(b=%s,a=%s) Proxies=%d/9 RM3(clean=%s,ser=%s,post=%s,tags=%s,bsw=%d/4,vis=%s,preser=%s) EM(upd=%s,wupd=%s) NvFast=%s",
+              "AnimCache(b=%s,a=%s) Proxies=%d/9 RM3(clean=%s,ser=%s,post=%s,tags=%s,bsw=%d/4,vis=%s,clivis=%s,preser=%s) EM(upd=%s,wupd=%s) NvFast=%s",
+              R->is_client ? "Client" : "Server",
               !want_bullet ? "OFF" : (opt1_adj   ? "ON" : "SKIP"),
               !want_bullet ? "OFF" : (opt1_defer ? "ON" : "SKIP"),
               !want_bullet ? "OFF" : (opt1_phys  ? "ON" : "SKIP"),
-              !want_bullet ? "OFF" : (opt1_sub   ? "ON" : "SKIP"),
+              sub_buf,
               !want_slab   ? "OFF" : (opt1_slab  ? "ON" : "SKIP"),
               opt17_btstep,
               opt18_btinteg,
@@ -12767,9 +12455,18 @@ void sj_dst_opt_win64_server_init(uintptr_t exe_base, uint32_t timestamp,
               !want_rm3_full ? "OFF" : (opt14_tags  ? "ON" : "SKIP"),
               opt14_bsw,
               !want_rm3_vismask ? "OFF" : (opt23_vismask ? "ON" : "SKIP"),
+              !want_client_vis  ? "OFF" : (opt23_clivis  ? "ON" : "SKIP"),
               !want_rm3_preser  ? "OFF" : (opt31_preser  ? "ON" : "SKIP"),
               !want_em_upd ? "OFF" : (opt15_upd ? "ON" : "SKIP"),
               !want_em_upd ? "OFF" : (opt15_wupd ? "ON" : "SKIP"),
               !want_nv_fast ? "OFF" : (opt16_nv ? "ON" : "SKIP"));
   }
+}
+
+void sj_dst_opt_win64_server_init(uintptr_t exe_base, uint32_t timestamp,
+                                  lua_State *L_or_null,
+                                  sj_dst_opt_srv_log_fn log_fn)
+{
+  int is_client = (timestamp == SJ_DST_WIN64_CLI_TIMESTAMP_765779) ? 1 : 0;
+  sj_dst_opt_win64_engine_init(exe_base, timestamp, is_client, L_or_null, log_fn);
 }

@@ -1,19 +1,18 @@
-# Build the optional Windows-only monitor. The DSN must be a public client key,
+# Build the Windows and Proton reporter without an external SDK. The DSN must be a public client key,
 # never a Sentry auth token. Output is ignored by git and used by both packagers.
 param(
     [string] $Dsn = $env:SENTRY_DSN,
-    [string] $SdkSource,
     [string] $Generator = "Visual Studio 17 2022"
 )
 $ErrorActionPreference = 'Stop'
-if ($Dsn -cnotmatch '^https://[a-zA-Z0-9]+@[a-zA-Z0-9.-]+/[0-9]+$') {
+if (-not $Dsn) { $Dsn = (Get-Content -Raw (Join-Path $PSScriptRoot '../dst/reporter/dsn.txt')).Trim() }
+if ($Dsn -cnotmatch '^https://[a-zA-Z0-9]+@[a-zA-Z0-9.-]+(:[0-9]{1,5})?/[0-9]+$') {
     throw 'Set SENTRY_DSN to an HTTPS public project DSN.'
 }
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root 'build/reporter'
 $prefix = Join-Path $root 'lib/win64'
 $options = @('-DSJ_REPORTER_TESTS=OFF')
-if ($SdkSource) { $options += "-DFETCHCONTENT_SOURCE_DIR_SENTRY=$((Resolve-Path $SdkSource).Path)" }
 cmake -S "$root/dst/reporter" -B $build -G $Generator -A x64 @options
 if ($LASTEXITCODE) { throw 'Reporter configure failed' }
 cmake --build $build --config RelWithDebInfo --parallel 6

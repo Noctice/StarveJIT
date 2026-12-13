@@ -23,6 +23,7 @@ fi
 if [ $# -lt 1 ]; then
     echo "Usage: $0 <path-to-dontstarve_dedicated_server_nullrenderer_x64> [server args...]" >&2
     echo "Environment options:" >&2
+    echo "  STARVEJIT_REPORTS=0        Disable automatic fault reports (logs, locals, telemetry and stacks)" >&2
     echo "  STARVEJIT_DST_JIT=0        Disable JIT compiler (interpreter fallback)" >&2
     echo "  STARVEJIT_DST_OWN_ALLOC=1  Use StarveJIT's allocator instead of DST's" >&2
     echo "  STARVEJIT_DST_DISABLE=1    Bypass StarveJIT injection" >&2

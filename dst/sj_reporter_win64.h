@@ -1,41 +1,183 @@
-/* Start the optional out-of-process reporter once, outside DllMain.
- * Pass the log location, never the command line (which may contain passwords).
- * No exception filters, network calls, or per-frame callbacks in the VM. */
+/*
+** StarveJIT Win64/Proton Out-of-Process Crash Reporter Launcher & Telemetry
+**
+** - Default ON; opt-out via STARVEJIT_REPORTS=0 or %LOCALAPPDATA%\StarveJIT\reporting.disabled.
+** - Launches StarveJITReporter.exe once at first lua_newstate (outside DllMain).
+** - Maintains a 4 KB memory-mapped SJSharedTelemetry page with zero hot-path overhead
+**   (cold-path JIT mcode slab ranges, periodic GC/trace stats, panic text, active patches).
+** - Never replaces Klei's SEH crash handler.
+*/
 #ifndef SJ_REPORTER_WIN64_H
 #define SJ_REPORTER_WIN64_H
 
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wchar.h>
+#include "luajit.h"
+#include "sj_telemetry.h"
+
+#ifndef SJ_ENGINE_VERSION
+#define SJ_ENGINE_VERSION "1.1.2"
+#endif
+
+#include "sj_win_crash.h"
+static HANDLE g_sj_telem_map = NULL;
+static HANDLE g_sj_telem_file = NULL;
+static wchar_t g_sj_telem_path[MAX_PATH + 64] = {0};
+
+static int sj_report_env_disabled(const char *v)
+{
+  if (!v || !*v) return 0;
+  return strcmp(v, "0") == 0 || _stricmp(v, "false") == 0 ||
+         _stricmp(v, "off") == 0 || _stricmp(v, "no") == 0;
+}
+
+static int sj_report_env_enabled(const char *v)
+{
+  if (!v || !*v) return 0;
+  return strcmp(v, "1") == 0 || _stricmp(v, "true") == 0 ||
+         _stricmp(v, "on") == 0 || _stricmp(v, "yes") == 0;
+}
+
+static int sj_report_is_enabled_win64(void)
+{
+  const char *opt = getenv("STARVEJIT_REPORTS");
+  if (opt && *opt) {
+    if (sj_report_env_disabled(opt)) return 0;
+    if (sj_report_env_enabled(opt)) return 1;
+  }
+  {
+    const wchar_t *local = _wgetenv(L"LOCALAPPDATA");
+    wchar_t marker[1024];
+    int n;
+    if (local && *local) {
+      n = swprintf(marker, 1024, L"%ls\\StarveJIT\\reporting.disabled", local);
+      if (n > 0 && n < 1024 && GetFileAttributesW(marker) != INVALID_FILE_ATTRIBUTES)
+        return 0;
+    }
+  }
+  return 1; /* Default ON */
+}
+
+#include "sj_telemetry_vm.h"
+
+static int sj_injector_log_path(wchar_t *path, DWORD count)
+{
+  const wchar_t *override = _wgetenv(L"STARVEJIT_DST_LOG");
+  DWORD n;
+  if (override && *override) {
+    n = GetFullPathNameW(override, count, path, NULL);
+    return n > 0 && n < count;
+  }
+  n = GetTempPathW(count, path);
+  if (!n || n + 32 >= count) return 0;
+  wcscat(path, L"starvejit_dst.log");
+  return 1;
+}
+
+static void sj_telemetry_init_win64(int client, int jit, int own_alloc, int auto_gc,
+                                    uintptr_t exe_base, uintptr_t self_base,
+                                    uintptr_t tramp_base, size_t tramp_size,
+                                    const char *patches)
+{
+  wchar_t tmp[MAX_PATH];
+  DWORD n;
+  DWORD pid = GetCurrentProcessId();
+  HANDLE hf, hm;
+  void *view;
+  if (g_sj_telem) return;
+  n = GetTempPathW(MAX_PATH, tmp);
+  if (n == 0 || n >= MAX_PATH) return;
+  swprintf(g_sj_telem_path, MAX_PATH + 64, L"%lsstarvejit_rt_%lu.bin",
+           tmp, (unsigned long)pid);
+  hf = CreateFileW(g_sj_telem_path, GENERIC_READ | GENERIC_WRITE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                   NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (hf == INVALID_HANDLE_VALUE) {
+    g_sj_telem_path[0] = 0;
+    return;
+  }
+  {
+    LARGE_INTEGER sz;
+    sz.QuadPart = 4096;
+    if (!SetFilePointerEx(hf, sz, NULL, FILE_BEGIN) || !SetEndOfFile(hf)) {
+      CloseHandle(hf);
+      DeleteFileW(g_sj_telem_path);
+      g_sj_telem_path[0] = 0;
+      return;
+    }
+  }
+  hm = CreateFileMappingW(hf, NULL, PAGE_READWRITE, 0, 4096, NULL);
+  if (!hm) {
+    CloseHandle(hf);
+    DeleteFileW(g_sj_telem_path);
+    g_sj_telem_path[0] = 0;
+    return;
+  }
+  view = MapViewOfFile(hm, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, 4096);
+  if (!view) {
+    CloseHandle(hm);
+    CloseHandle(hf);
+    DeleteFileW(g_sj_telem_path);
+    g_sj_telem_path[0] = 0;
+    return;
+  }
+  memset(view, 0, 4096);
+  g_sj_telem_file = hf;
+  g_sj_telem_map = hm;
+  g_sj_telem = (SJSharedTelemetry *)view;
+  g_sj_telem->magic = SJ_TELEMETRY_MAGIC;
+  g_sj_telem->version = SJ_TELEMETRY_VERSION;
+  g_sj_telem->pid = (uint32_t)pid;
+  g_sj_telem->is_client = client ? 1u : 0u;
+  g_sj_telem->jit_requested = jit ? 1u : 0u;
+  g_sj_telem->own_alloc = own_alloc ? 1u : 0u;
+  g_sj_telem->auto_gc = auto_gc ? 1u : 0u;
+  g_sj_telem->exe_base = (uint64_t)exe_base;
+  g_sj_telem->self_base = (uint64_t)self_base;
+  sj_telemetry_copy_str(g_sj_telem->engine_version,
+                        sizeof(g_sj_telem->engine_version), SJ_ENGINE_VERSION);
+  sj_telemetry_copy_str(g_sj_telem->dst_build,
+                        sizeof(g_sj_telem->dst_build), "765779");
+  sj_telemetry_copy_str(g_sj_telem->active_patches,
+                        sizeof(g_sj_telem->active_patches), patches);
+  {
+    wchar_t path[1024];
+    if (sj_injector_log_path(path, 1024))
+      WideCharToMultiByte(CP_UTF8, 0, path, -1, g_sj_telem->starvejit_log_path,
+                          sizeof(g_sj_telem->starvejit_log_path), NULL, NULL);
+  }
+  if (tramp_base && tramp_size)
+    sj_telemetry_add_range(g_sj_telem, (uint64_t)tramp_base,
+                           (uint64_t)tramp_size, SJ_RANGE_TRAMPOLINE);
+  starvejit_set_code_range_hook(sj_telemetry_on_code_range);
+}
 
 static const wchar_t *sj_report_arg(int argc, wchar_t **argv,
                                     const wchar_t *key, const wchar_t *fallback)
 {
   for (int i = 1; i + 1 < argc; i++)
-    if (_wcsicmp(argv[i], key) == 0) return argv[i+1];
+    if (_wcsicmp(argv[i], key) == 0) return argv[i + 1];
   return fallback;
 }
 
-static void sj_report_start(int client, int jit)
+static void sj_report_start(int client, int jit, int own_alloc, int auto_gc,
+                            uintptr_t exe_base, uintptr_t self_base,
+                            uintptr_t tramp_base, size_t tramp_size,
+                            const char *patches)
 {
   static volatile LONG started;
   wchar_t exe[1024], dir[1024], root[1024], log[2048], cmd[4096];
   wchar_t *sep, **argv;
   int argc, n;
-  const char *opt;
   STARTUPINFOW startup = {0};
   PROCESS_INFORMATION child = {0};
-  if (InterlockedExchange(&started, 1)) return;
-  opt = getenv("STARVEJIT_REPORTS");
-  if (opt) {
-    if (strcmp(opt, "1") != 0) return;
-  } else {
-    const wchar_t *local = _wgetenv(L"LOCALAPPDATA");
-    if (!local) return;
-    n = swprintf(dir, 1024, L"%ls\\StarveJIT\\reporting.enabled", local);
-    if (n <= 0 || n >= 1024 || GetFileAttributesW(dir) == INVALID_FILE_ATTRIBUTES)
-      return;
+
+  if (InterlockedExchange(&started, 1)) {
+    if (g_sj_telem) g_sj_telem->lua_states_created++;
+    return;
   }
+  if (!sj_report_is_enabled_win64()) return;
 
   n = (int)GetModuleFileNameW(NULL, dir, 1024);
   if (n <= 0 || n >= 1024 || !(sep = wcsrchr(dir, L'\\'))) return;
@@ -45,6 +187,7 @@ static void sj_report_start(int client, int jit)
     return;
   wcscpy(dir, exe);
   *wcsrchr(dir, L'\\') = 0;
+
   argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   if (!argv) return;
   const wchar_t *storage = sj_report_arg(argc, argv, L"-persistent_storage_root", NULL);
@@ -66,15 +209,28 @@ static void sj_report_start(int client, int jit)
                  sj_report_arg(argc, argv, L"-shard", L"Master"));
   LocalFree(argv);
   if (n <= 0 || n >= 2048 || wcschr(log, L'"')) return;
-  n = swprintf(cmd, 4096, L"\"%ls\" --watch %lu \"%ls\" %ls %ls",
-               exe, GetCurrentProcessId(), log, client ? L"client" : L"server",
-               jit ? L"on" : L"off");
+  sj_telemetry_init_win64(client, jit, own_alloc, auto_gc,
+                          exe_base, self_base, tramp_base, tramp_size, patches);
+  if (g_sj_telem) g_sj_telem->lua_states_created = 1;
+  if (g_sj_telem_path[0] && !wcschr(g_sj_telem_path, L'"')) {
+    n = swprintf(cmd, 4096, L"\"%ls\" --watch %lu \"%ls\" %ls %ls \"%ls\"",
+                 exe, GetCurrentProcessId(), log, client ? L"client" : L"server",
+                 jit ? L"on" : L"off", g_sj_telem_path);
+  } else {
+    n = swprintf(cmd, 4096, L"\"%ls\" --watch %lu \"%ls\" %ls %ls",
+                 exe, GetCurrentProcessId(), log, client ? L"client" : L"server",
+                 jit ? L"on" : L"off");
+  }
   if (n <= 0 || n >= 4096) return;
   startup.cb = sizeof(startup);
   if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
                      NULL, dir, &startup, &child)) {
+    if (g_sj_telem) g_sj_exception_observer = AddVectoredExceptionHandler(0, sj_observe_exception);
     CloseHandle(child.hThread);
     CloseHandle(child.hProcess);
+  } else if (g_sj_telem_path[0]) {
+    DeleteFileW(g_sj_telem_path);
   }
 }
-#endif
+
+#endif /* SJ_REPORTER_WIN64_H */

@@ -535,6 +535,21 @@ print("REQUIRE_LUAC_OK")
     print("  [PASS] FR-2 require() loading precompiled .luac module via package.loaders")
 
 
+def test_reporter_launcher():
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "starvejit-reporter")
+        run(["gcc", "-O2", "-I" + os.path.join(ROOT, "vm", "src"), "-I" + os.path.join(ROOT, "dst"),
+             os.path.join(ROOT, "tests", "reporter", "test_launcher.c"),
+             os.path.join(ROOT, "lib", "libstarvejit.a"), "-lm", "-ldl", "-o", exe])
+        env = dict(os.environ, TMPDIR=td, HOME=td, STARVEJIT_REPORTS="1", STARVEJIT_DST_LOG="")
+        for mode in ("closed-stdin", "stale"):
+            assert "LAUNCHER_OK" in run([exe, mode], env=env)
+        old, = [name for name in os.listdir(td) if name.startswith("starvejit_rt_") and name.endswith(".bin")]
+        with open(os.path.join(td, old), "rb") as f:
+            assert f.read() == b"stale"
+    print("  [PASS] Linux reporter launcher with closed stdin and stale PID file")
+
+
 def test_dst_bindings():
     src = os.path.join(ROOT, "tests", "dst", "test_dst_bindings.c")
     vm_inc = os.path.join(ROOT, "vm", "src")
@@ -921,6 +936,7 @@ def main():
     test_require_luac()
     test_260k_constants()
     test_c_api_embed()
+    test_reporter_launcher()
     if jit_compiled:
         test_recff_c()
     else:

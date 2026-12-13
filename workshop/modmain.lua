@@ -105,15 +105,14 @@ local function GetStatusSummary()
     }
 end
 
--- Apply configured JIT mode when StarveJIT is active
+-- Apply configured JIT mode when StarveJIT is active.
+-- StarveJIT initializes JIT ON unless disabled via STARVEJIT_DST_JIT=0;
+-- only call sj.off() when "Interpreter Only" is selected so env overrides
+-- are never clobbered back on.
 do
     local sj = GetStarveJIT()
-    if sj then
-        if JIT_ENABLED and type(sj.on) == "function" then
-            pcall(sj.on)
-        elseif (not JIT_ENABLED) and type(sj.off) == "function" then
-            pcall(sj.off)
-        end
+    if sj and (not JIT_ENABLED) and type(sj.off) == "function" then
+        pcall(sj.off)
     end
 
     if LOG_STATUS then

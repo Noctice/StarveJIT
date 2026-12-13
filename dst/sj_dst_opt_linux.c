@@ -42640,6 +42640,15 @@ void sj_dst_opt_on_lua_close(struct lua_State *L)
 ** Entrypoint
 ** ========================================================================= */
 
+static char g_opt_summary[3072] = "not initialized";
+
+const char *sj_dst_opt_linux_summary(uintptr_t *trampoline, size_t *used)
+{
+  *trampoline = (uintptr_t)g_opt_tramp;
+  *used = g_opt_tramp_used;
+  return g_opt_summary;
+}
+
 void sj_dst_opt_linux_init(uintptr_t pie_base)
 {
   int en_qt, en_mat4, en_contact, en_pu, en_bullet, en_sh, en_guid, en_vismask;
@@ -42705,11 +42714,12 @@ void sj_dst_opt_linux_init(uintptr_t pie_base)
   int ok_empu_pd_rm3_r31 = 0, ok_findents_v5_r31 = 0, ok_empu_rm3_r31 = 0;
   int ok_prefault_idle_r33 = 0;
   int ok_opt75a_r34 = 0, ok_opt75c_r34 = 0, ok_opt75d2_r34 = 0;
-  char summary[3072];
+  char summary[sizeof(g_opt_summary)];
   size_t pos = 0;
 
   if (!pie_base) return;
   if (!env_enabled_default_on("STARVEJIT_DST_ENGINE_OPT")) {
+    strcpy(g_opt_summary, "disabled via STARVEJIT_DST_ENGINE_OPT=0");
     fprintf(stderr, "[StarveJIT] Engine opts (Linux Server): disabled via STARVEJIT_DST_ENGINE_OPT=0\n");
     return;
   }
@@ -42721,6 +42731,7 @@ void sj_dst_opt_linux_init(uintptr_t pie_base)
 #endif
   g_opt_tramp = opt_alloc_near_trampoline(pie_base + 0x200000UL, 32768);
   if (!g_opt_tramp) {
+    strcpy(g_opt_summary, "skipped: failed to mmap near trampoline");
     fprintf(stderr, "[StarveJIT] Engine opts skipped: failed to mmap near trampoline\n");
     return;
   }
@@ -43236,6 +43247,6 @@ void sj_dst_opt_linux_init(uintptr_t pie_base)
   }
 #undef APPEND_OPT
 
-  fprintf(stderr, "[StarveJIT] Engine opts (Linux Server 765779): %s\n",
-          pos ? summary : "none");
+  snprintf(g_opt_summary, sizeof(g_opt_summary), "%s", pos ? summary : "none");
+  fprintf(stderr, "[StarveJIT] Engine opts (Linux Server 765779): %s\n", g_opt_summary);
 }

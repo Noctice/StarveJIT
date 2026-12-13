@@ -1,50 +1,79 @@
-# Windows 故障上报 / Windows crash reporting
+# StarveJIT 故障上报 / Crash reporting
 
-## 玩家设置
+## 上报内容与关闭方法
 
-仅适用于包含上报程序的 Windows 64 位 StarveJIT 安装包。默认关闭。双击游戏目录中的 `bin64\StarveJIT\StarveJITReporter.exe`，选「是」开启，选「否」关闭，选「取消」保持设置。重启游戏后生效。无需管理员权限。无需开启入站网络访问。此选项独立于 Steam 伴生模组和 Klei 的崩溃报告。
+安装包含上报程序的引擎后，Windows 64 位客户端、自建房、专服，Linux / Steam Deck 上的 Proton 客户端及原生 Linux 64 位专服均**默认开启故障上报**。仅订阅工坊伴生模组不会启动上报程序。游戏启动和安装时没有授权弹窗。StarveJIT 的上报独立于 Klei 的崩溃报告。
 
-开启后，StarveJIT 会为使用该 Windows 用户设置的受支持客户端和专服启动一个独立进程，向构建配置指定的 Sentry 项目发送以下数据。
+故障发生时，独立进程会向本构建指定的 StarveJIT Sentry 项目发送诊断信息。**日志和错误文本未做隐私过滤**，可能包含聊天、账号标识、本机路径、模组打印的内容及其他个人信息。Windows 小型转储还可能包含内存片段。接收方可见来源 IP。请在启动游戏或专服前决定是否关闭。
 
-- Windows 版本、CPU 型号、内存总量、主显示适配器与可用的驱动版本
-- DST 构建号、客户端或专服、引擎和伴生模组版本、JIT 状态、运行时长
-- 当前日志中识别出的创意工坊模组 ID 和可识别的数字版本号，最多 256 个
-- 筛选后的诊断记录、Lua 脚本相对路径和行号、断言位置或 Windows 异常码。有匹配的游戏转储时，可包含故障模块、相对偏移和调试标识符
+| 环境 | 关闭方式 |
+|---|---|
+| Windows | 双击游戏目录下的 `bin64\StarveJIT\StarveJITReporter.exe`，选择「否」。也可在终端执行该程序并加 `--disable`。 |
+| Proton / Steam Deck | 在 Steam 的游戏启动选项里填写 `STARVEJIT_REPORTS=0 %command%`。已有启动参数时，请在原命令前加环境变量。 |
+| 原生 Linux 专服 | 在专服安装包目录运行 `./StarveJIT/starvejit-reporter --disable`，或在专服服务配置中设置 `STARVEJIT_REPORTS=0`。 |
 
-上报程序不会上传原始日志、转储文件、聊天记录、命令行、存档、截图、Steam ID 或 Klei 账号。脚本文件名和模组列表仍有辨识性。与其他 HTTPS 服务一样，接收方可以看到连接来源 IP。不要在脚本文件名中放敏感内容。
+两个上报程序都支持 `--status`、`--enable`、`--disable`。Windows 的设置窗口显示当前状态，「是」开启，「否」关闭，「取消」保持原值。建议重启游戏或相关分片。环境变量优先级最高，`0/false/off/no` 禁用，`1/true/on/yes` 强制开启，忽略大小写。没有覆盖设置且不存在关闭标记时自动开启。
 
-设置和未发送的事件保存在 `%LOCALAPPDATA%\StarveJIT`。网络连接失败时，SDK 会缓存报告并重试。每个环境的缓存限制为 20 项、2 MiB 和 7 天，启动时清理。HTTP 拒绝（例如 403）不保证重试。关闭后不会在下次启动时发送缓存。若要在重新启用前清空缓存，关闭游戏和上报程序后删除该目录下的 `production` 和 `development` 子目录。卸载不删除用户设置。
+- Windows 和 Proton 使用该 Windows 用户的 `%LOCALAPPDATA%\StarveJIT\reporting.disabled`。Proton 的这个路径在游戏前缀中。
+- Linux 使用 `$XDG_CONFIG_HOME/StarveJIT/reporting.disabled`，未设置时使用 `~/.config/StarveJIT/reporting.disabled`。
+- 关闭后停止发送及重试。卸载和关闭均保留设置和离线缓存。若不希望以后重试，请在游戏和上报程序退出后删除相应的缓存目录。
 
-## What the monitor can detect
+### 一次报告的内容
 
-The DLL starts one monitor at the first Lua state, outside DllMain. The monitor watches only its parent game process and its client or shard log. It does not replace Klei's crash handler. Launching it without arguments shows the opt-in dialog. Set `STARVEJIT_REPORTS=0` to override consent for a process or `1` to opt in for an automated run. An explicit environment setting takes precedence over the dialog.
+- 运行环境包括系统、CPU、可用与总内存、客户端 GPU 与驱动、Wine 版本、游戏和引擎版本、角色、分片、加载阶段、模组名及版本（最多 512 项）。
+- 运行状态包括运行时长、内存和 CPU 使用情况、已启用补丁、GC、跟踪编译和方法编译统计、最近跟踪位置、异常状态与故障代码区。
+- Lua 错误保留错误文本、调用栈、函数名及日志中可见的局部变量。断言保留表达式。错误文本中的地址和长编号只在分组键中归一化。
+- 附件包括本次会话的 `client_log.txt` 或 `server_log.txt`（折叠后的开头 80 行和最近至多 256 KiB）、存在时的当前进程 `starvejit.log`（最多 64 KiB）。连续重复和 2–3 行循环只保留计数及末次时间。
+- Windows / Proton 优先使用匹配进程的游戏小型转储（最多 16 MiB）。上报器只在日志所在目录查找，优先读取日志列出的文件，再按客户端或 Master、Caves 分片探测。文件时间和转储内的进程 ID 必须匹配。窗口卡死或断言后仍在运行且无可用转储时，尝试现场捕获。Linux 专服原生崩溃使用信号、调用栈、模块及 ELF Build ID。卡死时另附线程内核栈和可执行映射摘要。系统权限或缺少展开信息可导致部分栈缺失。
 
-| Event | Signal |
-| --- | --- |
-| LuaError | DST's Lua traceback marker and up to 24 recognized Lua frames |
-| DSTAssertion | Engine assertion in the current session log |
-| NativeCrash | Fresh dump notification, matching minidump exception record, or an exception exit status |
-| UnexpectedExit | Other nonzero exits without a normal shutdown marker or an earlier diagnosis |
-| GameHang | A visible client window stops answering for 60 seconds after a 90-second startup grace period |
+### 离线缓存
 
-A hang is a suspicion. A long load can look like one. The monitor does not stop the game. Dedicated servers have no UI hang check. The monitor cannot observe a failure before it starts, a power cut, or every forced termination. A crash outside StarveJIT may have only a Windows exception code. The monitor extracts a fault location from a matching dump of up to 64 MiB, never a complete native stack. Runtime-generated JIT traces are not symbolicated. Reports describe the affected session and do not assign blame to any mod. Duplicate reports in a process are suppressed, with a maximum of eight distinct reports per session.
+仅网络故障、HTTP 429 和 5xx 进入重试队列。下次启用状态启动时重试。每个环境最多保留 20 件、32 MiB、7 天，启动和写入时清理。Windows 缓存位于 `%LOCALAPPDATA%\StarveJIT\<环境>\cache`，Linux 位于 `$XDG_CACHE_HOME/StarveJIT/<环境>/cache`，缺省为 `~/.cache/StarveJIT/<环境>/cache`。环境为 `production` 或 `development`。
 
-## Build and package
+## Operation and event contract
 
-1. Build the matching MinGW DLL via `make dst-win64`. Keep its build ID and unstripped symbols. The native helper uses MSVC separately.
-2. From the same revision on Windows, use Visual Studio 2022 with the C++ workload, CMake 3.24+ and PowerShell. Supply a public project DSN as `SENTRY_DSN` and run `./tools/build_reporter.ps1`. This fetches the pinned, SHA-256-checked Sentry Native SDK, builds it statically with WinHTTP and no crash backend, and stages only the executable, license, public DSN and version in `lib/win64/StarveJIT/`. Use `-SdkSource` for an already verified SDK checkout. Never put an auth token in the DSN or a package.
-3. Run `tools/package_release.sh` and `tools/package_workshop.sh`. Both pick up the staged directory. For a separate Linux packaging checkout set `SJ_REPORTER_DIR` to the absolute path of the staged directory. Without a staged reporter both scripts still support runtime-only builds. An explicitly configured missing or mismatched reporter fails packaging. Use the Windows installer or copy the whole StarveJIT directory alongside the DLL. The Windows helper is not installed by the Proton scripts.
-4. For each DLL build, use `py tools/reporter_symbols.py lib/win64/dbghelp.dll build/StarveJIT.sym`, then `sentry debug-files upload --no-sources --wait build/StarveJIT.sym` in the intended Sentry organization and project. This uploads names and addresses for symbolication without source files. Requires LLVM tools and authenticated Sentry CLI. Keep the exact DLL and symbols together.
+**Enabled by default** for installations that include the reporter. Use `STARVEJIT_REPORTS=0` before starting the game or server. On Proton set Steam launch options to `STARVEJIT_REPORTS=0 %command%`. For persistent settings run `bin64\StarveJIT\StarveJITReporter.exe --disable` on Windows or `./StarveJIT/starvejit-reporter --disable` in the Linux server package. Use `--enable` to restore reporting and `--status` to inspect the effective setting. An explicit environment setting overrides the per-user marker. The single Windows settings dialog appears only on manual launch.
 
-The installed `dsn.txt` takes precedence over the development environment. With no such file, explicitly opt in with `STARVEJIT_REPORTS=1` and set `SENTRY_DSN`. Only HTTPS is accepted except a development loopback receiver. Use `SENTRY_ENVIRONMENT=development` for isolated runs. The default is production. Each detected fault emits an error, a sanitized text attachment and a structured log. Transactions measure report processing only, sampled at 100% in development and 10% in production. Healthy sessions send no routine gameplay events. On networks that block the regional ingest host, validate your project's endpoint with a development event before distribution.
+Reports sent to Sentry can include **unfiltered game logs, paths, chat, identifiers, mod names, Lua locals, runtime and hardware information, Windows memory fragments and Linux stacks**. Network failures, HTTP 429 and server errors are cached locally for up to seven days as described above. Disabled processes never send or replay events. Healthy sessions may retry earlier failures.
 
-## Isolated tests
+The monitor starts at the first Lua state. It cannot report a power loss or a fault before it starts. It waits up to three seconds for related evidence. An assertion takes precedence over a native fault, followed by Lua errors and an unexplained nonzero exit. A terminal event includes pending Lua failures once. A standalone Lua error carries the original message and bottom-to-top stack. Repeated errors in one collection window carry a count. Later repeats with the same fingerprint are suppressed. Up to six Lua events, one suspected hang and one terminal report can be sent per process. Each envelope has one event and its attachments. Native stacks come from the dump when present. No synthetic duplicate, transaction, log event or separate timeline is sent.
 
-```powershell
-cmake -S dst/reporter -B build/reporter-tests -G "Visual Studio 17 2022" -A x64 -DSJ_REPORTER_TESTS=ON
-cmake --build build/reporter-tests --config RelWithDebInfo --parallel 6
-py tests/reporter/test_reporter.py
+On Windows the observer checks the logged dump name and the client or Master/Caves filenames in the log directory. It verifies the dump time and the process ID from MiscInfoStream. It passes exceptions on to the existing game handlers. If no dump is available and the exit status matches a recorded hardware fault, the reporter uses the fault address, any available frames and cached module identities. Handled exceptions alone generate no event.
+
+A visible client window must stop responding for 60 seconds after a 90-second startup grace period. A ready, unpaused Linux server must have a valid heartbeat that stops advancing for 90 seconds. A long load can look like a hang. The reporter does not terminate the game. Live dump capture or reading Linux kernel stacks can fail under platform restrictions. Linux stack depth depends on available unwind information and frame pointers. Static symbol files cannot resolve dynamically compiled Lua to source automatically.
+
+## Build and verify
+
+Use C++17. Linux uses dynamically loaded libcurl 4 for HTTPS. The x86-64 signal recorder loads libunwind.so.8 at runtime, including when built without development headers. If the runtime is missing, only the fault PC and a best-effort frame-pointer walk are available. MinGW builds use static C++ runtime libraries and system WinHTTP. Windows builds can also use Visual Studio 2022 x64, CMake 3.24+ and `./tools/build_reporter.ps1`. No Sentry SDK download is needed.
+
+```sh
+make dst
+make dst-win64
+make package-release
+make package-workshop
 ```
 
-These tests use an HTTP receiver bound to 127.0.0.1, temporary storage and a disposable test process. No game, account, administrator access or live Sentry DSN is required. The test-only build accepts the fixture process and shortens the hang timeout. Do not distribute it. Production builds do not include that path.
+The PGO/LTO build stages the matching Linux helper under `<output>/StarveJIT`. A pre-v2 `pgo_out` without a reporter is skipped by automatic packaging. Rebuild it before selecting it explicitly with `--pgo-dir`.
 
+The standalone targets are `make reporter-linux` and `make reporter-win64`. Packagers take matching production directories from `lib/StarveJIT` and `lib/win64/StarveJIT` or the overrides `SJ_REPORTER_LINUX_DIR` and `SJ_REPORTER_DIR`. Keep the whole StarveJIT directory next to the installed DLL or Linux libraries. A public client DSN is staged as `dsn.txt`. Only when absent will the reporter use `SENTRY_DSN`. Never use an auth token as a project DSN. HTTPS is required except for a development receiver on 127.0.0.1. The test build rejects all other destinations.
+
+Generate one Breakpad symbol file per matching DLL or ELF build with LLVM tools. Preserve the original unstripped binaries. Stripped shared objects may expose only dynamic symbols.
+
+```sh
+python3 tools/reporter_symbols.py lib/win64/dbghelp.dll build/dbghelp.sym
+python3 tools/reporter_symbols.py lib/libstarvejit.so build/starvejit.sym
+python3 tools/reporter_symbols.py lib/libstarvejit_dst.so build/starvejit_dst.sym
+```
+
+The integration suite uses disposable child processes and an isolated HTTP receiver. Use a dedicated Wine prefix when cross-testing. Never distribute fixture builds.
+
+```sh
+cmake -S dst/reporter -B build/reporter-tests -DSJ_REPORTER_TESTS=ON
+cmake --build build/reporter-tests --config RelWithDebInfo --parallel 4
+python3 tests/reporter/test_reporter.py
+cmake -S dst/reporter -B build/reporter-wine -DSJ_REPORTER_TESTS=ON -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++
+cmake --build build/reporter-wine --parallel 4
+WINEPREFIX="$PWD/build/test-prefix" SJ_REPORTER_TEST_BIN=build/reporter-wine SJ_REPORTER_WINE=1 python3 tests/reporter/test_reporter.py
+```
+
+For native Windows, select the x64 generator and RelWithDebInfo configuration and run `py tests/reporter/test_reporter.py`.

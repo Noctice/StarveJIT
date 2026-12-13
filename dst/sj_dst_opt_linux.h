@@ -18,6 +18,7 @@
 /* Install enabled Linux dedicated-server C++ engine optimizations for
    DST build 765779 at the verified PIE load address pie_base. */
 void sj_dst_opt_linux_init(uintptr_t pie_base);
+const char *sj_dst_opt_linux_summary(uintptr_t *trampoline, size_t *used);
 
 /* Register verified direct-to-native C++ JIT intrinsics on a newly created
    Lua state (no-op if STARVEJIT_DST_DIRECT_BRIDGE=0 or build unverified).

@@ -31,7 +31,7 @@
 **        - STARVEJIT_DST_DISABLE=1    Bypass StarveJIT injection
 **        - STARVEJIT_DST_JIT=0        Disable JIT compiler (interpreter mode)
 **        - STARVEJIT_DST_OWN_ALLOC=0  Use DST's allocator instead of StarveJIT's (default: 1)
-**        - STARVEJIT_DST_DEBUG=1      Verbose panic/pcall/crash diagnostics
+**        - STARVEJIT_DST_DEBUG=1      Verbose panic/pcall diagnostics
 **        - STARVEJIT_DST_LOG=<path>   Override log file path
 */
 
@@ -168,6 +168,8 @@ static const DstProfile g_profiles[] = {
 };
 
 static uintptr_t g_exe_base = 0;
+static uintptr_t g_tramp_base = 0;
+static size_t g_tramp_size = 0;
 static const DstProfile *g_profile = NULL;
 static int g_dst_hooked = 0;
 static int g_dst_debug = 0;
@@ -197,18 +199,8 @@ static void sj_log(const char *fmt, ...)
   OutputDebugStringA(line);
 
   {
-    const char *log_env = getenv("STARVEJIT_DST_LOG");
-    char path[MAX_PATH + 64];
-    FILE *fp = NULL;
-    if (log_env && log_env[0]) {
-      fp = fopen(log_env, "ab");
-    } else {
-      DWORD n = GetTempPathA((DWORD)sizeof(path) - 32, path);
-      if (n > 0 && n < sizeof(path) - 32) {
-        strcat(path, "starvejit_dst.log");
-        fp = fopen(path, "ab");
-      }
-    }
+    wchar_t path[1024];
+    FILE *fp = sj_injector_log_path(path, 1024) ? _wfopen(path, L"ab") : NULL;
     if (fp) {
       fputs(line, fp);
       fclose(fp);
@@ -228,40 +220,47 @@ static int sj_env_is_false(const char *name)
   return (v && strcmp(v, "0") == 0);
 }
 
-static LONG WINAPI sj_crash_filter(EXCEPTION_POINTERS *ep)
-{
-  if (ep && ep->ExceptionRecord && ep->ContextRecord) {
-    DWORD code = ep->ExceptionRecord->ExceptionCode;
-    if (code == EXCEPTION_ACCESS_VIOLATION ||
-        code == EXCEPTION_ILLEGAL_INSTRUCTION ||
-        code == EXCEPTION_PRIV_INSTRUCTION ||
-        code == EXCEPTION_INT_DIVIDE_BY_ZERO ||
-        code == EXCEPTION_STACK_OVERFLOW) {
-      uintptr_t rip = (uintptr_t)ep->ContextRecord->Rip;
-      uintptr_t rsp = (uintptr_t)ep->ContextRecord->Rsp;
-      void *addr = ep->ExceptionRecord->ExceptionAddress;
-      sj_log("CRASH exc=0x%08lx addr=%p RIP=0x%llx (exe+0x%llx) RSP=0x%llx",
-             (unsigned long)code, addr,
-             (unsigned long long)rip,
-             (unsigned long long)(rip >= g_exe_base ? rip - g_exe_base : 0),
-             (unsigned long long)rsp);
-    }
-  }
-  return EXCEPTION_CONTINUE_SEARCH;
-}
-
 /* --- Klei custom wrappers ------------------------------------------------ */
+
+static void sj_build_win64_patches(int is_client, char *buf, size_t sz)
+{
+  if (sj_env_is_false("STARVEJIT_DST_ENGINE_OPT")) {
+    snprintf(buf, sz, "disabled");
+    return;
+  }
+  if (is_client) {
+    int bullet = !sj_env_is_false("STARVEJIT_DST_BULLET_OPT");
+    int vis = !sj_env_is_false("STARVEJIT_DST_CLIENT_VIS_OPT");
+    int net = !sj_env_is_false("STARVEJIT_DST_CLIENT_NET_BUDGET_MS");
+    snprintf(buf, sz, "%s%s%s%s%s",
+             bullet ? "bullet" : "",
+             (bullet && (vis || net)) ? "," : "",
+             vis ? "client_vis" : "",
+             (vis && net) ? "," : "",
+             net ? "net_pacing" : "");
+    if (!buf[0]) snprintf(buf, sz, "none");
+  } else {
+    snprintf(buf, sz, "win64_server_opts");
+  }
+}
 
 static lua_State *sj_dst_newstate(lua_Alloc f, void *ud)
 {
   lua_State *L = NULL;
   const char *jit_env = getenv("STARVEJIT_DST_JIT");
-  sj_report_start(g_profile->is_client, !jit_env || strcmp(jit_env, "0") != 0);
+  int jit_on = !jit_env || strcmp(jit_env, "0") != 0;
+  int own_alloc = !sj_env_is_false("STARVEJIT_DST_OWN_ALLOC");
+  int auto_gc = sj_env_is_true("STARVEJIT_DST_AUTO_GC");
+  char patches[128];
+  sj_build_win64_patches(g_profile ? g_profile->is_client : 0, patches, sizeof(patches));
+  sj_report_start(g_profile ? g_profile->is_client : 0, jit_on, own_alloc, auto_gc,
+                  g_exe_base, (uintptr_t)g_self_module,
+                  g_tramp_base, g_tramp_size, patches);
 
   if (g_dst_debug)
     sj_log("sj_dst_newstate(f=%p, ud=%p)", (void *)f, ud);
 
-  if (!sj_env_is_false("STARVEJIT_DST_OWN_ALLOC")) {
+  if (own_alloc) {
     L = luaL_newstate();
   } else {
     L = lua_newstate(f, ud);
@@ -278,7 +277,7 @@ static lua_State *sj_dst_newstate(lua_Alloc f, void *ud)
     starvejit_set_rodata_range(L, g_exe_base + g_profile->off_rdata, g_profile->sz_rdata);
 #endif
 #ifdef STARVEJIT_HAS_DIRECT_CFUNC
-  if (L && g_exe_base && g_profile && !g_profile->is_client)
+  if (L && g_exe_base && g_profile)
     sj_dst_opt_win64_server_register_direct(L);
 #endif
 
@@ -419,6 +418,7 @@ static void sj_dst_openlibs(lua_State *L)
   if (jit_env && strcmp(jit_env, "0") == 0) {
     luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF);
   }
+  sj_telemetry_sync_lua(L);
 
   if (g_dst_debug)
     sj_log("sj_dst_openlibs done");
@@ -426,10 +426,11 @@ static void sj_dst_openlibs(lua_State *L)
 
 static int sj_dst_panic_wrap(lua_State *L)
 {
+  int top = lua_gettop(L);
+  const char *msg = (top > 0 && lua_type(L, -1) == LUA_TSTRING)
+                      ? lua_tostring(L, -1) : NULL;
+  sj_telemetry_record_panic(L, msg);
   if (g_dst_debug) {
-    int top = lua_gettop(L);
-    const char *msg = (top > 0 && lua_type(L, -1) == LUA_TSTRING)
-                        ? lua_tostring(L, -1) : NULL;
     sj_log("PANIC: %s (top=%d)", msg ? msg : "(non-string)", top);
   }
   if (g_orig_panic)
@@ -457,6 +458,16 @@ static int sj_dst_pcall_hook(lua_State *L, int nargs, int nresults, int errfunc)
   return rc;
 }
 
+static void sj_dst_lua_close(lua_State *L)
+{
+  if (g_profile) {
+    if (g_profile->is_client)
+      sj_dst_opt_win64_on_lua_close(L);
+    sj_dst_opt_win64_server_on_lua_close(L);
+  }
+  lua_close(L);
+}
+
 static void sj_dst_set_gc_time_budget(float budget_sec)
 {
   g_dst_gc_budget_sec = budget_sec;
@@ -466,6 +477,7 @@ static void sj_dst_set_gc_time_budget(float budget_sec)
 static __attribute__((noinline)) int sj_dst_gc(lua_State *L, int what, int data)
 {
   uintptr_t ret_addr = (uintptr_t)__builtin_return_address(0);
+  sj_telemetry_on_gc_tick(L);
   /* Klei extension: what == 8 toggles persistent automatic GC gate (L+0xc0). */
   if (what == 8) {
     starvejit_gc_set_auto(L, data ? 1 : 0);
@@ -685,7 +697,7 @@ static const WinHookEntry g_hooks_765779[] = {
 
   /* lstate.obj & linit.obj */
   { 0x48a060, 0x4231f0, {0x48, 0x89, 0x5c, 0x24}, (void *)sj_dst_newstate,       "lua_newstate" },
-  { 0x48a240, 0x4233d0, {0x48, 0x89, 0x5c, 0x24}, (void *)lua_close,             "lua_close" },
+  { 0x48a240, 0x4233d0, {0x48, 0x89, 0x5c, 0x24}, (void *)sj_dst_lua_close,      "lua_close" },
   { 0x48a2d0, 0x423460, {0x8a, 0x81, 0xc1, 0x00}, (void *)sj_dst_is_io_sandboxed,"lua_is_io_sandboxed" },
   { 0x48a2e0, 0x423470, {0x48, 0x89, 0x5c, 0x24}, (void *)sj_dst_openlibs,       "luaL_openlibs" }
 };
@@ -893,6 +905,8 @@ static void starvejit_dst_inject_init(void)
 
   VirtualProtect(tramp, nhooks * 16, PAGE_EXECUTE_READ, &old_prot);
   FlushInstructionCache(GetCurrentProcess(), tramp, nhooks * 16);
+  g_tramp_base = (uintptr_t)tramp;
+  g_tramp_size = nhooks * 16;
 
   /* 4. Route StarveJIT's math.random / math.randomseed through Klei's
         thread-local PCG32 PRNG (shared with WorldSim) for 100% seed parity. */
@@ -903,7 +917,6 @@ static void starvejit_dst_inject_init(void)
 
   if (sj_env_is_true("STARVEJIT_DST_DEBUG")) {
     g_dst_debug = 1;
-    SetUnhandledExceptionFilter(sj_crash_filter);
   }
 
   g_dst_hooked = 1;
@@ -929,20 +942,21 @@ static void starvejit_dst_inject_init(void)
            prof->name, nhooks, jit_on ? "ON" : "OFF");
   }
 
-  /* 5. Install Win64 DST Client or Dedicated Server native C++ engine optimizations. */
+  /* 5. Install Win64 DST unified C++ engine optimizations FIRST (client & server),
+        then client-only render & network-pacing hooks (Opt 3 / Opt 7 / Opt 8) SECOND. */
+  sj_dst_opt_win64_engine_init(g_exe_base, prof->timestamp, prof->is_client, NULL, sj_log);
   if (prof->is_client)
     sj_dst_opt_win64_install(g_exe_base, prof->is_client, sj_log);
-  else
-    sj_dst_opt_win64_server_init(g_exe_base, prof->timestamp, NULL, sj_log);
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
 {
-  (void)lpvReserved;
   if (fdwReason == DLL_PROCESS_ATTACH) {
     g_self_module = (HMODULE)hinstDLL;
     DisableThreadLibraryCalls(hinstDLL);
     starvejit_dst_inject_init();
+  } else if (fdwReason == DLL_PROCESS_DETACH && !lpvReserved && g_sj_exception_observer) {
+    RemoveVectoredExceptionHandler(g_sj_exception_observer);
   }
   return TRUE;
 }

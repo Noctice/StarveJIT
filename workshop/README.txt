@@ -1,4 +1,10 @@
 StarveJIT v1.1.2 — Installation Guide / 安装说明
+
+故障上报默认开启。游戏或专服发生故障时，向 Sentry 发送未经隐私过滤的日志、Lua 局部变量、模组、硬件、运行数据，以及 Windows / Proton 小型转储或 Linux 调用栈。可能包含聊天、个人信息和内存片段。关闭可设置 STARVEJIT_REPORTS=0，Proton 启动选项使用 STARVEJIT_REPORTS=0 %command%。
+
+Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, mods, hardware, telemetry and Windows/Proton minidumps or Linux stacks on faults. These may include chat, personal data and memory fragments. Set STARVEJIT_REPORTS=0 to disable. On Proton use STARVEJIT_REPORTS=0 %command% in Steam Launch Options.
+https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
+
 ========================================================================
 
 [中文说明]
@@ -7,7 +13,7 @@ StarveJIT v1.1.2 — Installation Guide / 安装说明
 1. Windows 客户端 / 自建房 / 专用服：
    - 安装：双击运行 install_windows.bat
    - 卸载：双击运行 uninstall_windows.bat
-   - （手动方式：将 bin64\dbghelp.dll 复制到游戏根目录的 bin64\ 文件夹）
+   - （手动方式：将 bin64\dbghelp.dll 和 bin64\StarveJIT 目录复制到游戏根目录的 bin64\ 文件夹）
 
 2. Linux / Steam Deck (Proton) 客户端：
    - 安装：终端运行 ./install_proton.sh
@@ -26,7 +32,7 @@ This mod bundles StarveJIT native binaries for Don't Starve Together
 1. Windows Client / Self-Hosted / Dedicated Server:
    - Install:   Double-click install_windows.bat
    - Uninstall: Double-click uninstall_windows.bat
-   - (Manual: copy bin64\dbghelp.dll into <DST>\bin64\)
+   - (Manual: copy bin64\dbghelp.dll and the bin64\StarveJIT folder into <DST>\bin64\)
 
 2. Linux / Steam Deck (Proton):
    - Install:   ./install_proton.sh

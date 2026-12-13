@@ -162,17 +162,18 @@ if errorlevel 1 (
     goto :fail
 )
 
-rem Optional reporter, disabled until the user explicitly opts in.
+rem The reporter is enabled by default. Preserve the local opt-out on upgrade.
 for %%D in ("%PROXY_DLL%") do set "SJ_REPORT_SRC=%%~dpDStarveJIT"
 set "SJ_REPORT_DEST=%BIN64_DIR%\StarveJIT"
 if exist "!SJ_REPORT_SRC!\reporter.version" (
     if not exist "!SJ_REPORT_DEST!\" mkdir "!SJ_REPORT_DEST!"
-    for %%F in (StarveJITReporter.exe LICENSE-sentry.txt reporter.version dsn.txt) do (
+    for %%F in (StarveJITReporter.exe reporter.version dsn.txt) do (
         copy /y "!SJ_REPORT_SRC!\%%F" "!SJ_REPORT_DEST!\%%F" >nul
         if errorlevel 1 goto :fail
     )
-    echo [INFO] Optional crash reporting: bin64\StarveJIT\StarveJITReporter.exe
-    echo [信息] 如需开启或关闭故障上报，运行 bin64\StarveJIT\StarveJITReporter.exe
+    echo [INFO] Crash reports include logs, Lua locals, runtime data and minidumps by default.
+    echo [INFO] Disable with bin64\StarveJIT\StarveJITReporter.exe --disable or STARVEJIT_REPORTS=0
+    echo [信息] 默认上报日志、Lua 局部变量、运行数据和小型转储，关闭请运行 bin64\StarveJIT\StarveJITReporter.exe
 )
 echo [OK] Installed StarveJIT successfully!
 echo [成功] StarveJIT 安装完成！
@@ -225,8 +226,8 @@ echo.
 echo Manual install / 手动安装方法:
 echo   1. In Steam: Right-click Don't Starve Together -^> Manage -^> Browse local files
 echo      在 Steam 中右键《饥荒联机版》-^> 管理 -^> 浏览本地文件
-echo   2. Copy dbghelp.dll into the "bin64" folder inside it.
-echo      将本目录中的 dbghelp.dll 复制到游戏目录的 bin64 文件夹中。
+echo   2. Copy dbghelp.dll and the entire StarveJIT folder into "bin64".
+echo      将本目录中的 dbghelp.dll 和整个 StarveJIT 目录复制到游戏目录的 bin64 文件夹中。
 echo   Or drag the "Don't Starve Together" folder onto "%~nx0".
 echo   或者直接把 "Don't Starve Together" 文件夹拖到 %~nx0 图标上。
 

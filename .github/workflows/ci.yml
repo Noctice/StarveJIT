@@ -16,7 +16,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential lua5.1 gcc-mingw-w64-x86-64
+          sudo apt-get install -y build-essential lua5.1 gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 libunwind-dev
 
       - name: Build Linux VM & DST injector
         run: |
@@ -34,3 +34,21 @@ jobs:
           make vm-win64
           make dst-win64
           ls -lh bin/starvejit.exe lib/win64/dbghelp.dll
+
+  reporter:
+    name: Crash reporter (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux unwind runtime
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libunwind8
+      - name: Build reporter and disposable fixtures
+        run: |
+          cmake -S dst/reporter -B build/reporter-tests -DSJ_REPORTER_TESTS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build/reporter-tests --config RelWithDebInfo --parallel 3
+      - name: Test event envelopes against a local receiver
+        run: python tests/reporter/test_reporter.py

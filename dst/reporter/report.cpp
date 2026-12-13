@@ -1,250 +1,300 @@
+// One diagnostic -> one Sentry event and its attachments, in one envelope.
 #include "report.hpp"
-#include <windows.h>
-#include <sentry.h>
-#include <cstdio>
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <iomanip>
+#include <locale>
 #include <sstream>
+#include <string_view>
 
 using namespace std;
 
-static sentry_value_t text(const string &str)
+namespace {
+// Keep arbitrary UTF-8, including control characters in Lua strings. Replace
+// malformed byte sequences so a bad log encoding cannot invalidate an event.
+string quote_json(string_view s)
 {
-    return sentry_value_new_string_n(str.c_str(), str.size());
-}
-
-static void put(sentry_value_t obj, const char *key, const string &str)
-{
-    sentry_value_set_by_key(obj, key, text(str));
-}
-
-static string utf8(const wchar_t *s)
-{
-    if (!*s) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, nullptr, 0, nullptr, nullptr);
-    string out(n, 0);
-    if (n) WideCharToMultiByte(CP_UTF8, 0, s, -1, out.data(), n, nullptr, nullptr);
-    if (!out.empty()) out.pop_back();
-    return out;
-}
-
-static sentry_value_t system_specs()
-{
-    auto specs = sentry_value_new_object();
-    wchar_t model[160]{};
-    DWORD bytes = sizeof(model);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
-                     L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, model, &bytes) == ERROR_SUCCESS)
-        put(specs, "cpu", utf8(model));
-    MEMORYSTATUSEX mem{};
-    mem.dwLength = sizeof(mem);
-    if (GlobalMemoryStatusEx(&mem)) {
-        sentry_value_set_by_key(specs, "ram_mib", sentry_value_new_int64(mem.ullTotalPhys >> 20));
-        sentry_value_set_by_key(specs, "available_mib", sentry_value_new_int64(mem.ullAvailPhys >> 20));
-    }
-    sentry_value_set_by_key(specs, "logical_cpus",
-        sentry_value_new_int32(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
-    DISPLAY_DEVICEW display{};
-    display.cb = sizeof(display);
-    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &display, 0); ++i) {
-        if (display.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) {
-            put(specs, "display_adapter", utf8(display.DeviceString));
-            constexpr wchar_t prefix[] = L"\\Registry\\Machine\\";
-            if (!_wcsnicmp(display.DeviceKey, prefix, size(prefix)-1)) {
-                wchar_t version[64]{};
-                DWORD len = sizeof(version);
-                if (RegGetValueW(HKEY_LOCAL_MACHINE, display.DeviceKey + size(prefix)-1,
-                                 L"DriverVersion", RRF_RT_REG_SZ, nullptr, version, &len) == ERROR_SUCCESS
-                    && wcsspn(version, L"0123456789.") == wcslen(version)) {
-                    put(specs, "display_driver", utf8(version));
-                }
+    string out = "\"";
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = s[i++];
+        if (c == '"' || c == '\\') {
+            out += '\\'; out += char(c);
+        } else if (c < 0x20) {
+            char escaped[8];
+            snprintf(escaped, sizeof(escaped), "\\u%04x", unsigned(c));
+            out += escaped;
+        } else if (c < 0x80) {
+            out += char(c);
+        } else {
+            unsigned n = c < 0xc2 ? 0 : c <= 0xdf ? 1 : c <= 0xef ? 2 : c <= 0xf4 ? 3 : 0;
+            bool valid = n && s.size()-i >= n;
+            for (unsigned j = 0; valid && j < n; ++j) valid = (s[i+j] & 0xc0) == 0x80;
+            if (valid) {
+                unsigned char b = s[i];
+                valid = !((c == 0xe0 && b < 0xa0) || (c == 0xed && b >= 0xa0) ||
+                          (c == 0xf0 && b < 0x90) || (c == 0xf4 && b >= 0x90));
             }
-            break;
+            if (valid) {
+                out.append(s.data()+i-1, n+1);
+                i += n;
+            } else out += "\\ufffd";
         }
     }
-    return specs;
+    return out + '"';
 }
 
-// The reporter's own modules, paths and threads are unrelated to DST.
-static sentry_value_t clean(sentry_value_t event, void *)
-{
-    for (auto key : {"user", "server_name", "debug_meta", "threads", "modules", "request"})
-        sentry_value_remove_by_key(event, key);
-    auto contexts = sentry_value_get_by_key(event, "contexts");
-    for (auto key : {"app", "device"})
-        sentry_value_remove_by_key(contexts, key);
-    // The SDK adds the reporter's own image list during capture. Replace it
-    // with just the image containing DST's fault, if we know its debug ID.
-    auto extra = sentry_value_get_by_key(event, "extra");
-    auto meta = sentry_value_get_by_key(extra, "fault_image");
-    if (!sentry_value_is_null(meta)) {
-        sentry_value_set_by_key(event, "debug_meta", sentry_value_incref(meta));
-        sentry_value_remove_by_key(extra, "fault_image");
+struct Json {
+    string content;
+    void add(const string &value) {
+        if (!content.empty()) content += ',';
+        content += value;
     }
-    return event;
-}
-
-bool init_reporting(const string &dsn, const fs::path &cache, bool development, bool detailed)
-{
-    auto opts = sentry_options_new();
-    if (!opts) return false;
-    sentry_options_set_dsn(opts, dsn.c_str());
-    sentry_options_set_database_pathw(opts, cache.c_str());
-    sentry_options_set_release(opts, "starvejit@" SJ_RELEASE);
-    sentry_options_set_environment(opts, development ? "development" : "production");
-    sentry_options_set_symbolize_stacktraces(opts, 0);
-    sentry_options_set_auto_session_tracking(opts, 0);
-    sentry_options_set_attach_stacktrace(opts, 0);
-    sentry_options_set_before_send(opts, [](sentry_value_t event, sentry_hint_t *, void *) {
-        return clean(event, nullptr);
-    }, nullptr);
-    sentry_options_set_before_transaction(opts, clean, nullptr);
-    sentry_options_set_http_retry(opts, 1);
-    sentry_options_set_cache_max_items(opts, 20);
-    sentry_options_set_cache_max_size(opts, (detailed ? 32 : 2) * 1024 * 1024);
-    sentry_options_set_cache_max_age(opts, 7 * 86400);
-    sentry_options_set_traces_sample_rate(opts, development ? 1.0 : .1);
-    return sentry_init(opts) == 0;
-}
-
-void send_report(const Diagnostics &s, const string &kind, const string &reason, unsigned uptime, const LuaFault *lua)
-{
-    auto ctx = sentry_transaction_context_new("Process DST diagnostic", "crash.report");
-    auto tx = sentry_transaction_start(ctx, sentry_value_new_null());
-    if (tx) sentry_set_transaction_object(tx);
-    auto event = sentry_value_new_event();
-    put(event, "level", kind == "LuaError" || kind == "GameHang" ? "error" : "fatal");
-    auto tags = sentry_value_new_object();
-    put(tags, "dst.build", s.build);
-    put(tags, "dst.role", s.role);
-    put(tags, "jit", s.jit);
-    put(tags, "companion", s.companion);
-    put(tags, "fault", kind);
-    put(tags, "phase", s.phase);
-    if (!s.session.empty()) put(tags, "session", s.session);
-    if (!s.shard.empty()) put(tags, "shard", s.shard);
-    if (!s.threaded_renderer.empty()) put(tags, "threaded_renderer", s.threaded_renderer);
-    if (!s.steam_build.empty()) put(tags, "steam.build", s.steam_build);
-    if (!s.engine.empty() && s.engine != SJ_RELEASE) put(tags, "engine", s.engine);
-    if (!s.native.status.empty()) put(tags, "minidump", s.native.status);
-    sentry_value_set_by_key(event, "tags", tags);
-    auto extra = sentry_value_new_object();
-    sentry_value_set_by_key(extra, "hardware", system_specs());
-    sentry_value_set_by_key(extra, "uptime_sec", sentry_value_new_int64(uptime));
-    if (s.working_mib) sentry_value_set_by_key(extra, "working_set_mib", sentry_value_new_int64(s.working_mib));
-    if (s.peak_mib) sentry_value_set_by_key(extra, "peak_working_set_mib", sentry_value_new_int64(s.peak_mib));
-    if (s.cpu_seconds) sentry_value_set_by_key(extra, "cpu_seconds", sentry_value_new_int64(s.cpu_seconds));
-    if (s.hang_seconds) sentry_value_set_by_key(extra, "unresponsive_seconds", sentry_value_new_int64(s.hang_seconds));
-    if (!s.renderer.empty()) put(extra, "renderer", s.renderer);
-    if (!s.exit_code.empty()) put(extra, "exit_code", s.exit_code);
-    if (!s.native.reason.empty() && kind != "NativeCrash") put(extra, "native_fault", s.native.reason);
-    auto mods = sentry_value_new_object();
-    for (const auto &[id, mod] : s.mods) {
-        auto info = sentry_value_new_object();
-        put(info, "version", mod.version);
-        if (!mod.name.empty()) put(info, "name", mod.name);
-        sentry_value_set_by_key(mods, id.c_str(), info);
+    void raw(const string &key, const string &value) { add(quote_json(key) + ":" + value); }
+    void str(const string &key, const string &value) {
+        if (!value.empty()) raw(key, quote_json(value));
     }
-    sentry_value_set_by_key(extra, "mods", mods);
-    if (lua && lua->occurrences > 1)
-        sentry_value_set_by_key(extra, "traceback_count", sentry_value_new_int64(lua->occurrences));
-    if (!lua && !s.pending.empty()) {
-        auto traces = sentry_value_new_list();
+    void boolean(const string &key, bool value) { raw(key, value ? "true" : "false"); }
+    template <typename T> void num(const string &key, T value) { raw(key, to_string(value)); }
+    void scaled(const string &key, uint64_t value, double divisor) {
+        ostringstream format;
+        format.imbue(locale::classic());
+        format << fixed << setprecision(3) << (value / divisor);
+        raw(key, format.str());
+    }
+    string object() const { return "{" + content + "}"; }
+    string array() const { return "[" + content + "]"; }
+};
+
+string hexval(uint64_t n) {
+    ostringstream out;
+    out << "0x" << hex << n;
+    return out.str();
+}
+
+string lua_frames(const LuaFault &fault)
+{
+    Json frames;
+    for (auto it = fault.frames.rbegin(); it != fault.frames.rend(); ++it) {
+        Json frame, vars;
+        frame.str("filename", it->file);
+        frame.str("function", it->function);
+        frame.str("platform", "lua");
+        if (it->line > 0) frame.num("lineno", it->line);
+        if (!it->scope.empty()) {
+            Json data;
+            data.str("scope", it->scope);
+            frame.raw("data", data.object());
+        }
+        // A Lua scope may shadow an earlier local with the same name.
+        set<string> names;
+        for (const auto &[name, value] : it->vars) {
+            string key = name;
+            for (unsigned index = 2; !names.insert(key).second; ++index)
+                key = name + "#" + to_string(index);
+            vars.raw(key, quote_json(value));
+        }
+        if (!vars.content.empty()) frame.raw("vars", vars.object());
+        frames.add(frame.object());
+    }
+    return frames.array();
+}
+
+void native_stack(Json &event, Json &exception, const NativeSite &site)
+{
+    Json frames, images;
+    for (auto it = site.frames.rbegin(); it != site.frames.rend(); ++it) {
+        Json frame;
+        frame.str("instruction_addr", hexval(it->addr));
+        frame.str("package", it->module);
+        frame.str("function", it->symbol);
+        if (!it->region.empty()) {
+            Json data;
+            data.str("region", it->region);
+            data.str("offset", hexval(it->offset));
+            frame.raw("data", data.object());
+        }
+        frames.add(frame.object());
+    }
+    if (!frames.content.empty()) {
+        Json stack;
+        stack.raw("frames", frames.array());
+        exception.raw("stacktrace", stack.object());
+    }
+    for (const auto &img : site.images) {
+        Json image;
+        image.str("type", img.type);
+        image.str("code_file", img.code_file);
+        image.str("debug_id", img.debug_id);
+        image.str("code_id", img.code_id);
+        image.str("image_addr", hexval(img.image_addr));
+        image.str("arch", "x86_64");
+        image.num("image_size", img.image_size);
+        images.add(image.object());
+    }
+    if (!images.content.empty()) {
+        Json meta;
+        meta.raw("images", images.array());
+        event.raw("debug_meta", meta.object());
+    }
+}
+
+void context(Json &event, const Diagnostics &s, const string &kind, unsigned uptime)
+{
+    const auto &sys = s.sys;
+    const auto &t = s.telemetry;
+    bool client = s.role == "client";
+    Json tags, contexts, os, device, dst, sj;
+    tags.str("dst.build", s.build == "unknown" && !t.dst_build.empty() ? t.dst_build : s.build);
+    tags.str("dst.role", s.role);
+    tags.str("dst.platform", sys.platform_tag);
+    tags.str("jit", s.jit);
+    if (sys.platform_tag == "linux" && t.valid)
+        tags.str("mjit", t.mjit_enabled ? (t.mjit_active ? "active" : "enabled") : "off");
+    tags.str("companion", s.companion);
+    tags.str("fault", kind);
+    tags.str("phase", s.phase);
+    tags.str("session", s.session);
+    tags.str("shard", s.shard);
+    tags.str("minidump", s.native.status.empty() ? "none" : s.native.status);
+    tags.str("crash.region", s.native.region.empty() ? "unknown" : s.native.region);
+    event.raw("tags", tags.object());
+
+    os.str("name", sys.os_name);
+    os.str("version", sys.os_version);
+    os.str(sys.platform_tag == "linux" ? "kernel_version" : "build", sys.os_build);
+    os.str("wine_version", sys.wine_version);
+    contexts.raw("os", os.object());
+    device.str("arch", "x86_64");
+    device.str("cpu_description", sys.cpu_model);
+    device.num("processor_count", sys.logical_cpus);
+    device.num("memory_size", sys.ram_bytes);
+    device.num("free_memory", sys.avail_ram_bytes);
+    contexts.raw("device", device.object());
+    if (client) {
+        Json gpu;
+        gpu.str("name", s.gl_renderer.empty() ? sys.gpu_name : s.gl_renderer);
+        gpu.str("driver_version", sys.gpu_driver);
+        gpu.str("threaded_renderer", s.threaded_renderer);
+        if (!gpu.content.empty()) contexts.raw("gpu", gpu.object());
+    }
+    dst.str("steam_build", s.steam_build);
+    dst.num("uptime_sec", uptime);
+    dst.num("working_set_mib", s.working_mib);
+    dst.num("peak_working_set_mib", s.peak_mib);
+    dst.num("cpu_seconds", s.cpu_seconds);
+    if (kind == "GameHang") dst.num("unresponsive_seconds", s.hang_seconds);
+    dst.str("exit_code", s.exit_code);
+    dst.num("mod_count", s.mods.size());
+    dst.str("last_missing_asset", s.last_asset);
+    if (kind == "DSTAssertion" && !s.native.dump.empty()) dst.str("assertion", s.assertion);
+    contexts.raw("dst", dst.object());
+
+    sj.str("engine_version", t.engine_version.empty() ? s.engine : t.engine_version);
+    if (t.valid) {
+        sj.num("jit_flags", t.jit_flags);
+        sj.boolean("own_alloc", t.own_alloc);
+        sj.boolean("auto_gc", t.auto_gc);
+        sj.str("active_patches", t.active_patches);
+        sj.scaled("gc_total_mib", t.gc_total_bytes, 1048576.);
+        sj.num("traces_compiled", t.traces_compiled);
+        sj.num("live_traces", t.live_traces);
+        sj.num("traces_aborted", t.traces_aborted);
+        sj.num("traces_flushed", t.traces_flushed);
+        sj.scaled("mcode_used_kib", t.mcode_total_bytes - min(t.mcode_free_bytes,t.mcode_total_bytes), 1024.);
+        sj.scaled("mcode_total_kib", t.mcode_total_bytes, 1024.);
+        if (t.last_trace_no || !t.last_trace_loc.empty()) {
+            Json last;
+            last.num("number", t.last_trace_no);
+            last.str("location", t.last_trace_loc);
+            sj.raw("last_trace", last.object());
+        }
+        sj.num("last_abort_code", t.last_abort_code);
+        sj.num("mjit_compiled_funcs", t.mjit_compiled_funcs);
+        sj.num("mjit_failed_funcs", t.mjit_failed_funcs);
+        sj.scaled("mjit_mcode_kib", t.mjit_mcode_bytes, 1024.);
+        sj.num("mjit_arenas", t.mjit_arenas);
+        sj.str("panic_msg", t.panic_msg);
+        sj.str("crash_code_range", s.native.code_range);
+    }
+    if (!sj.content.empty()) contexts.raw("starvejit", sj.object());
+    event.raw("contexts", contexts.object());
+}
+
+void item(string &wire, const string &file, string_view bytes, const string &type = "event.attachment")
+{
+    Json meta;
+    meta.str("type", file.empty() ? "event" : "attachment");
+    meta.num("length", bytes.size());
+    if (!file.empty()) {
+        meta.str("filename", file);
+        meta.str("attachment_type", type);
+        meta.str("content_type", type == "event.minidump" ? "application/octet-stream" : "text/plain");
+    }
+    wire += meta.object() + "\n";
+    wire.append(bytes.data(), bytes.size());
+    wire += '\n';
+}
+} // namespace
+
+string envelope(const Diagnostics &s, const string &kind, const string &reason,
+                const string &key, unsigned uptime, const LuaFault *lua,
+                const string &id, const string &environment, const string &dsn)
+{
+    Json header, event, extra, mods, fingerprint;
+    header.str("event_id", id);
+    header.str("dsn", dsn);
+    event.str("event_id", id);
+    event.num("timestamp", chrono::duration_cast<chrono::seconds>(chrono::system_clock::now().time_since_epoch()).count());
+    event.str("platform", lua ? "other" : "native");
+    event.str("level", lua || kind == "GameHang" ? "error" : "fatal");
+    event.str("environment", environment);
+    event.str("release", "starvejit@" SJ_RELEASE);
+    context(event, s, kind, uptime);
+
+    for (const auto &[mod_id, mod] : s.mods)
+        mods.str(mod_id, mod.name.empty() || mod.name == mod_id ? mod.version : mod.name + " @ " + mod.version);
+    extra.raw("mods", mods.object());
+    if (lua && lua->occurrences > 1) extra.num("traceback_count", lua->occurrences);
+    if (!lua && kind != "GameHang") {
+        Json traces;
         for (const auto &fault : s.pending) {
-            auto trace = sentry_value_new_object();
-            put(trace, "error", fault.reason());
-            auto stack = sentry_value_new_list();
-            for (const auto &f : fault.frames) sentry_value_append(stack, text(f.location()));
-            sentry_value_set_by_key(trace, "frames", stack);
-            sentry_value_set_by_key(trace, "count", sentry_value_new_int64(fault.occurrences));
-            sentry_value_append(traces, trace);
+            if (s.sent_lua_keys.count(fault.fingerprint_key())) continue;
+            Json trace;
+            trace.str("error", fault.reason());
+            if (!fault.frames.empty()) trace.raw("frames", lua_frames(fault));
+            if (fault.occurrences > 1) trace.num("count", fault.occurrences);
+            traces.add(trace.object());
         }
-        sentry_value_set_by_key(extra, "related_lua", traces);
+        if (!traces.content.empty()) extra.raw("related_lua", traces.array());
     }
-    auto exception = sentry_value_new_exception(kind.c_str(), reason.c_str());
-    ostringstream excerpt;
-    for (const auto &entry : s.history) {
-        excerpt << entry.time << "  " << entry.message;
-        if (entry.count > 1) excerpt << " (x" << entry.count << ")";
-        excerpt << '\n';
-    }
-    if (s.native.dump.empty() && !s.native.debug_id.empty()) {
-        // Rebase to a constant address. Only the relative offset is relevant.
-        auto meta = sentry_value_new_object();
-        auto images = sentry_value_new_list();
-        auto image = sentry_value_new_object();
-        put(image, "type", "pe");
-        put(image, "code_file", s.native.image);
-        put(image, "debug_id", s.native.debug_id);
-        put(image, "image_addr", "0x10000000");
-        put(image, "arch", "x86_64");
-        sentry_value_set_by_key(image, "image_size", sentry_value_new_int64(s.native.size));
-        sentry_value_append(images, image);
-        sentry_value_set_by_key(meta, "images", images);
-        sentry_value_set_by_key(extra, "fault_image", meta);
-        auto stack = sentry_value_new_object();
-        auto frames = sentry_value_new_list();
-        auto frame = sentry_value_new_object();
-        char addr[32];
-        snprintf(addr, sizeof(addr), "0x%llx", 0x10000000ULL+s.native.offset);
-        put(frame, "instruction_addr", addr);
-        put(frame, "package", s.native.image);
-        sentry_value_append(frames, frame);
-        sentry_value_set_by_key(stack, "frames", frames);
-        sentry_value_set_by_key(exception, "stacktrace", stack);
-    } else if (lua && !lua->frames.empty()) {
-        auto stack = sentry_value_new_object();
-        auto frames = sentry_value_new_list();
-        for (auto it = lua->frames.rbegin(); it != lua->frames.rend(); ++it) {
-            auto frame = sentry_value_new_object();
-            put(frame, "filename", it->file);
-            if (!it->function.empty()) put(frame, "function", it->function);
-            put(frame, "platform", "lua");
-            sentry_value_set_by_key(frame, "lineno", sentry_value_new_int32(it->line));
-            sentry_value_append(frames, frame);
-        }
-        sentry_value_set_by_key(stack, "frames", frames);
-        sentry_value_set_by_key(exception, "stacktrace", stack);
-    }
-    sentry_value_set_by_key(event, "extra", extra);
-    // Sentry reconstructs the native exception and threads from event.minidump.
-    // Sending a second synthetic native stack would duplicate the same crash.
+    event.raw("extra", extra.object());
     if (s.native.dump.empty()) {
-        sentry_event_add_exception(event, exception);
+        Json exception, values, wrapper;
+        exception.str("type", kind);
+        exception.str("value", reason);
+        if (lua && !lua->frames.empty()) {
+            Json stack;
+            stack.raw("frames", lua_frames(*lua));
+            exception.raw("stacktrace", stack.object());
+        } else if (!lua) native_stack(event, exception, s.native);
+        values.add(exception.object());
+        wrapper.raw("values", values.array());
+        event.raw("exception", wrapper.object());
     } else {
-        sentry_value_decref(exception);
-        put(event, "message", reason);
+        event.str("message", kind == "DSTAssertion" ? "DST assertion" : reason);
     }
-    auto fingerprint = sentry_value_new_list();
-    sentry_value_append(fingerprint, text(kind));
-    // The status code alone would group unrelated faults outside known
-    // images. Let Sentry use the actual native stack in that case.
-    sentry_value_append(fingerprint, text(kind == "NativeCrash" && !s.native.dump.empty()
-        && s.native.image.empty() ? "{{ default }}" : reason));
-    sentry_value_set_by_key(event, "fingerprint", fingerprint);
-    const string timeline = excerpt.str();
-    vector<sentry_uuid_t> attachments;
-    if (!timeline.empty()) {
-        attachments.push_back(sentry_add_attachment(sentry_attachment_from_bytes(
-            timeline.data(), timeline.size(), "starvejit-timeline.txt")));
-    }
-    if (!s.native.dump.empty()) {
-        auto attachment = sentry_attachment_from_bytes(s.native.dump.data(),
-            s.native.dump.size(), "dst.dmp");
-        sentry_attachment_set_type(attachment, SENTRY_ATTACHMENT_TYPE_MINIDUMP);
-        attachments.push_back(sentry_add_attachment(attachment));
-    }
-    sentry_log_info("DST diagnostics: %s, %d mods, %d pending Lua errors",
-        kind.c_str(), static_cast<int>(s.mods.size()), static_cast<int>(s.pending.size()));
-    auto id = sentry_capture_event(event);
-    for (const auto &a : attachments) sentry_remove_attachment(a);
-    if (tx) sentry_transaction_finish(tx);
-    char uuid[37]{};
-    sentry_uuid_as_string(&id, uuid);
-    printf("StarveJIT reporter: %s %s\n", kind.c_str(), uuid);
-    fflush(stdout);
-}
+    fingerprint.add(quote_json(kind));
+    fingerprint.add(quote_json(key));
+    event.raw("fingerprint", fingerprint.array());
 
-void close_reporting()
-{
-    sentry_close();
+    string wire = header.object() + "\n";
+    item(wire, "", event.object());
+    if (!s.log.empty()) item(wire, s.role + "_log.txt", s.log.render());
+    if (!s.starvejit_log.empty()) item(wire, "starvejit.log", s.starvejit_log);
+    if (!s.native.dump.empty())
+        item(wire, "dst.dmp", {s.native.dump.data(), s.native.dump.size()}, "event.minidump");
+    if (!s.native.extra_attachment_text.empty())
+        item(wire, s.native.extra_attachment_name, s.native.extra_attachment_text);
+    return wire;
 }

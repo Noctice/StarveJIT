@@ -31,6 +31,10 @@ endef
 
 all: vm
 
+.PHONY: reporter-linux reporter-win64
+reporter-linux reporter-win64:
+	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) WIN64_CXX=$(WIN64_CROSS)g++ $@
+
 vm:
 	@if [ -f $(VM_DIR)/.target ] && [ "$$(cat $(VM_DIR)/.target)" != "linux" ]; then \
 		$(MAKE) -C $(VM_DIR) clean; \
@@ -68,7 +72,7 @@ vm-win64:
 	@echo "Built $(STARVEJIT_WIN64_EXE), $(STARVEJIT_WIN64_A)"
 
 dst-win64: vm-win64
-	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) WIN64_CC=$(WIN64_CROSS)gcc win64
+	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) WIN64_CC=$(WIN64_CROSS)gcc WIN64_CXX=$(WIN64_CROSS)g++ win64
 	@mkdir -p $(BIN_DIR) $(LIB_DIR)/win64
 	$(call atomic_install,$(DST_DIR)/win64_out/dbghelp.dll,$(STARVEJIT_WIN64_DLL))
 	$(call atomic_install_exec,$(DST_DIR)/starvejit-dst-win64-install,$(BIN_DIR)/starvejit-dst-win64-install)

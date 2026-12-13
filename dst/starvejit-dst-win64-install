@@ -102,6 +102,20 @@ BIN64_DIR="$DST_DIR/bin64"
 TARGET_DLL="$BIN64_DIR/dbghelp.dll"
 USER_REG="${COMPAT_DIR:+$COMPAT_DIR/pfx/user.reg}"
 
+REPORT_SRC="$(dirname "$PROXY_DLL")/StarveJIT"
+REPORT_DEST="$BIN64_DIR/StarveJIT"
+if [[ -f "$REPORT_SRC/reporter.version" ]]; then
+    for file in StarveJITReporter.exe dsn.txt reporter.version; do
+        [[ -s "$REPORT_SRC/$file" ]] || { echo "Missing reporter file: $file" >&2; exit 1; }
+    done
+    mkdir -p "$REPORT_DEST"
+    install -m 755 "$REPORT_SRC/StarveJITReporter.exe" "$REPORT_DEST/"
+    install -m 644 "$REPORT_SRC"/{dsn.txt,reporter.version} "$REPORT_DEST/"
+    echo "Crash reports (logs, Lua locals, telemetry and minidumps) are on by default."
+    echo "Disable in Steam Launch Options: STARVEJIT_REPORTS=0 %command%"
+    echo "默认上报故障日志、Lua 局部变量、运行数据和小型转储。关闭方式见上方启动参数。"
+fi
+
 # Non-destructive check: back up any pre-existing non-StarveJIT dbghelp.dll
 if [ -f "$TARGET_DLL" ] && ! grep -qa "StarveJIT" "$TARGET_DLL" 2>/dev/null; then
     if [ ! -f "$TARGET_DLL.bak" ]; then
@@ -180,4 +194,4 @@ echo "Environment toggles (optional):"
 echo "  STARVEJIT_DST_DISABLE=1    Bypass StarveJIT injection"
 echo "  STARVEJIT_DST_JIT=0        Disable JIT compiler (interpreter mode)"
 echo "  STARVEJIT_DST_OWN_ALLOC=0  Use DST's allocator instead of StarveJIT's"
-echo "  STARVEJIT_DST_DEBUG=1      Enable verbose panic/pcall/crash diagnostics"
+echo "  STARVEJIT_DST_DEBUG=1      Enable verbose panic and pcall diagnostics"

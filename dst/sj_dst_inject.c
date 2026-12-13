@@ -44,6 +44,7 @@
 #include "luajit.h"
 #include "sj_dst_bindings.h"
 #include "sj_dst_opt_linux.h"
+#include "sj_reporter_linux.h"
 
 /* DST Dedicated Server Linux x86-64 build 765779 GNU Build-ID */
 static const uint8_t DST_BUILD_ID_765779[20] = {
@@ -52,6 +53,8 @@ static const uint8_t DST_BUILD_ID_765779[20] = {
 };
 
 static uintptr_t g_pie_base = 0;
+static uintptr_t g_tramp_base = 0;
+static size_t g_tramp_size = 0;
 static int g_dst_hooked = 0;
 
 /* Klei original library openers (pure Lua 5.1 C API -> ABI-safe on StarveJIT) */
@@ -197,15 +200,36 @@ static void sj_segv_handler(int sig, siginfo_t *si, void *uctx)
 static lua_State *sj_dst_newstate(lua_Alloc f, void *ud)
 {
   lua_State *L = NULL;
-  const char *own_alloc = getenv("STARVEJIT_DST_OWN_ALLOC");
+  const char *own_alloc_env = getenv("STARVEJIT_DST_OWN_ALLOC");
   const char *jit_env = getenv("STARVEJIT_DST_JIT");
+  const char *auto_gc_env = getenv("STARVEJIT_DST_AUTO_GC");
+  int jit_on = !(jit_env && strcmp(jit_env, "0") == 0);
+  int own_alloc = (!own_alloc_env || strcmp(own_alloc_env, "0") != 0);
+  int auto_gc = (auto_gc_env && auto_gc_env[0] && strcmp(auto_gc_env, "0") != 0);
+  char patches[128];
+
+  {
+    const char *eopt = getenv("STARVEJIT_DST_ENGINE_OPT");
+    const char *db = getenv("STARVEJIT_DST_DIRECT_BRIDGE");
+    const char *nomo = getenv("STARVEJIT_NO_MALLOPT");
+    int has_opt = !(eopt && strcmp(eopt, "0") == 0);
+    int has_db = !(db && strcmp(db, "0") == 0);
+    int has_mo = !(nomo && nomo[0] && strcmp(nomo, "0") != 0);
+    snprintf(patches, sizeof(patches), "%s%s%s%s%s",
+             has_opt ? "linux_server_opts" : "disabled",
+             has_db ? ",direct_bridge" : "",
+             has_mo ? ",mallopt" : "",
+             "", "");
+  }
+  sj_report_start_linux(jit_on, own_alloc, auto_gc, g_pie_base,
+                        g_tramp_base, g_tramp_size, patches);
 
   if (g_dst_debug) fprintf(stderr, "[StarveJIT-DBG] sj_dst_newstate(f=%p, ud=%p)\n", (void*)f, ud);
 
   /* Default to StarveJIT's own allocator (luaL_newstate) unless explicitly
      opted out with STARVEJIT_DST_OWN_ALLOC=0: Klei's 0x1a4c60 realloc wrapper
      performs new[] + unconditional memcpy + delete[] on every allocation. */
-  if (!own_alloc || strcmp(own_alloc, "0") != 0) {
+  if (own_alloc) {
     L = luaL_newstate();
   } else {
     L = lua_newstate(f, ud);
@@ -298,7 +322,9 @@ static void sj_dst_openlibs(lua_State *L)
     }
   }
 
-  if (g_dst_debug) {
+  sj_telemetry_sync_lua(L);
+
+  if (g_dst_debug && !g_sj_crash_installed) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = sj_segv_handler;
@@ -308,18 +334,20 @@ static void sj_dst_openlibs(lua_State *L)
     sigaction(SIGABRT, &sa, NULL);
     fprintf(stderr, "[StarveJIT-DBG] sj_dst_openlibs done\n");
   }
+  sj_telemetry_install_signals_linux();
 }
 
 static lua_CFunction g_orig_panic = NULL;
 
 static int sj_dst_panic_wrap(lua_State *L)
 {
+  int top = lua_gettop(L);
+  const char *pmsg = (top > 0 && lua_type(L, -1) == LUA_TSTRING)
+                       ? lua_tostring(L, -1) : "(non-string)";
+  sj_telemetry_record_panic(L, pmsg);
   if (g_dst_debug) {
     void *bt[20];
     int n = backtrace(bt, 20);
-    int top = lua_gettop(L);
-    const char *pmsg = (top > 0 && lua_type(L, -1) == LUA_TSTRING)
-                         ? lua_tostring(L, -1) : "(non-string)";
     fprintf(stderr, "[StarveJIT-DBG] PANIC: %s (top=%d)\n", pmsg, top);
     for (int k = 1; k <= top; k++) {
       int t = lua_type(L, k);
@@ -379,6 +407,7 @@ static void sj_dst_set_gc_time_budget(float budget_sec)
 static __attribute__((noinline)) int sj_dst_gc(lua_State *L, int what, int data)
 {
   uintptr_t ret_addr = (uintptr_t)__builtin_return_address(0);
+  sj_telemetry_on_gc_tick(L);
   /* Klei extension: what == 8 toggles persistent automatic GC gate (L+0xc0). */
   if (what == 8) {
     starvejit_gc_set_auto(L, data ? 1 : 0);
@@ -783,6 +812,8 @@ static void starvejit_dst_inject_init(void)
   (void)prot_end;
   mprotect(tramp, ((nhooks * 16 + (size_t)pagesz - 1) & ~((size_t)pagesz - 1)),
            PROT_READ | PROT_EXEC);
+  g_tramp_base = (uintptr_t)tramp;
+  g_tramp_size = nhooks * 16;
 
   g_dst_hooked = 1;
   {

@@ -43,12 +43,12 @@ Tested builds (all default settings): Vanilla DST (Build 765779), HyperCore Serv
 
 ## Install & Uninstall
 
-Builds that include the [Windows crash reporter](docs/windows-crash-reporting.md) leave reporting off by default. Run `bin64\StarveJIT\StarveJITReporter.exe` to enable or disable it.
+Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, mods, hardware, telemetry and Windows/Proton minidumps or Linux stacks on faults. These may include chat, personal data and memory fragments. Set STARVEJIT_REPORTS=0 to disable. On Proton use STARVEJIT_REPORTS=0 %command% in Steam Launch Options. [Report contents, offline cache and controls](docs/windows-crash-reporting.md)
 
 ### Windows / Linux & Steam Deck (Client + Self-Hosted)
 
 - **Option 1 (Recommended)**: Subscribe and enable the [Steam Workshop companion mod](https://steamcommunity.com/sharedfiles/filedetails/?id=3853257361), then click **StarveJIT** next to the game build number and select **Open Downloads** to get `StarveJIT-*-win64-dst.zip` (or grab it directly from [Releases](https://github.com/f1sherb0y/StarveJIT/releases/latest)). Extract and run:
-  - Windows: double-click `install_windows.bat` (auto-detects custom Steam libraries with a folder picker / drag-and-drop fallback, or manually copy `dbghelp.dll` into `<DST>/bin64/`; uninstall: `uninstall_windows.bat` or delete `bin64/dbghelp.dll`)
+  - Windows: double-click `install_windows.bat` (auto-detects custom Steam libraries with a folder picker / drag-and-drop fallback, or manually copy `dbghelp.dll` and the entire `StarveJIT/` folder into `<DST>/bin64/`; uninstall: `uninstall_windows.bat`)
   - Linux / Steam Deck (Proton): run `./install_proton.sh` (uninstall: `./uninstall_proton.sh`)
 - **Option 2 (One-line installer)**:
   - Windows PowerShell: `irm https://raw.githubusercontent.com/f1sherb0y/StarveJIT/main/tools/install.ps1 | iex`

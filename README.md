@@ -43,12 +43,12 @@
 
 ## 安装与卸载
 
-包含 [Windows 故障上报程序](docs/windows-crash-reporting.md) 的构建默认关闭上报。运行 `bin64\StarveJIT\StarveJITReporter.exe` 可选择开启或关闭。安装程序和游戏启动时不会要求你授权上报。
+故障上报默认开启。游戏或专服发生故障时，向 Sentry 发送未经隐私过滤的日志、Lua 局部变量、模组、硬件、运行数据，以及 Windows / Proton 小型转储或 Linux 调用栈。可能包含聊天、个人信息和内存片段。关闭可设置 STARVEJIT_REPORTS=0，Proton 启动选项使用 STARVEJIT_REPORTS=0 %command%。 [上报内容、离线缓存和关闭方法](docs/windows-crash-reporting.md)
 
 ### Windows / Linux & Steam Deck（客户端 + 自建房）
 
 - **方式一（推荐）**：订阅并启用 [Steam 创意工坊伴生模组](https://steamcommunity.com/sharedfiles/filedetails/?id=3853257361)，在主菜单点击右下角版本号旁的 **StarveJIT** 文字，选择「打开下载页」，下载 `StarveJIT-*-win64-dst.zip`（或直接从 [Releases](https://github.com/f1sherb0y/StarveJIT/releases/latest) 下载），解压后运行：
-  - Windows：双击 `install_windows.bat`（支持自动识别自定义 Steam 库，未找到时可弹窗选择或拖入游戏目录；也可手动将压缩包内的 `dbghelp.dll` 复制到 `<游戏目录>/bin64/`；卸载：`uninstall_windows.bat` 或删除 `bin64/dbghelp.dll`）
+  - Windows：双击 `install_windows.bat`（支持自动识别自定义 Steam 库，未找到时可弹窗选择或拖入游戏目录；也可手动将压缩包内的 `dbghelp.dll` 和整个 `StarveJIT/` 目录复制到 `<游戏目录>/bin64/`；卸载：`uninstall_windows.bat`）
   - Linux / Steam Deck (Proton)：运行 `./install_proton.sh`（卸载：`./uninstall_proton.sh`）
 - **方式二（一行命令）**：
   - Windows PowerShell：`irm https://raw.githubusercontent.com/f1sherb0y/StarveJIT/main/tools/install.ps1 | iex`

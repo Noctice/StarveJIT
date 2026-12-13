@@ -1,26 +1,24 @@
 /*
-** StarveJIT Win64 DST Client C++ Engine Optimizations (build 765779)
+** StarveJIT Win64 DST Client-Only Render & Network Optimizations (build 765779)
 **
-** Cleanly isolated native C++ engine hooks installed into
+** Shared simulation, Bullet physics, SpatialHash/FindEntities, Luna thunk,
+** Direct-Bridge, mmap ZIP/zlib, AnimCache, NetVar, and RM3 optimizations are
+** unified in sj_dst_opt_win64_server.c (sj_dst_opt_win64_engine_init).
+**
+** This module installs ONLY client-exclusive hooks into
 ** dontstarve_steam_x64.exe (build 765779, ImageBase 0x140000000):
 **
-**   Opt 1: Bullet Physics 3-layer fix (450-550ms -> <2ms)
-**     - Layer A: Per-proxy O(degree) adjacency index on btHashedOverlappingPairCache
-**     - Layer B: Enable btDbvtBroadphase::m_deferedcollide = 1
-**     - Layer C: Fix Klei PhysicsComponent::Deserialize 0xac -> 0xb0 typo
+**   Opt 3: Client strictly-FIFO frame-budgeted OnFramePacket pacing + PhysDefer
+**   Opt 7: 100%-bit-identical Bloom Occluder Culling
+**   Opt 8: Shader Uniform Cache + FastAnim Bone Trim
 **
-**   Opt 2: Client dead OrderedList::Insert short-circuit (~15ms -> 0ms)
-**     - Bypass UpdateReplicaVisibilityMask / RemoveReplicaFromAllMaps on pure client
-**
-**   Opt 3: Client strictly-FIFO frame-budgeted OnFramePacket pacing
-**     - Pace large construction bursts (>16 replicas) across frames using a
-**       QPC budget (default 8.0ms) without PushBackPacket reordering
+** Call sj_dst_opt_win64_engine_init() FIRST, then sj_dst_opt_win64_install().
 **
 ** Environment toggles:
 **   STARVEJIT_DST_ENGINE_OPT=0            Disable all Win64 engine hooks
-**   STARVEJIT_DST_BULLET_OPT=0            Disable Opt 1 (Bullet 3-layer fix)
-**   STARVEJIT_DST_CLIENT_VIS_OPT=0        Disable Opt 2 (Client visibility short-circuit)
-**   STARVEJIT_DST_CLIENT_NET_BUDGET_MS=N  Opt 3 budget in ms (default 8.0; 0 disables)
+**   STARVEJIT_DST_CLIENT_NET_BUDGET_MS=N  Opt 3 budget in ms (default 5.0; 0 disables)
+**   STARVEJIT_DST_OPT_BLOOM_CULL=0        Disable Opt 7 (Bloom occluder culling)
+**   STARVEJIT_DST_OPT_UNIFORM_CACHE=0     Disable Opt 8 (Shader uniform cache)
 */
 
 #ifndef SJ_DST_OPT_WIN64_H
@@ -28,11 +26,17 @@
 
 #include <stdint.h>
 
+struct lua_State;
+
 typedef void (*sj_dst_opt_log_fn)(const char *fmt, ...);
 
 /* Install verified Win64 DST Client engine optimizations.
    No-ops cleanly when !is_client or STARVEJIT_DST_ENGINE_OPT=0. */
 void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
                               sj_dst_opt_log_fn log_fn);
+
+/* Clear cached Lua/cSimulation pointers and abort any active paced RM3 packet
+   when a Lua state closes (prevents UAF across StartNextInstance / shard switches). */
+void sj_dst_opt_win64_on_lua_close(struct lua_State *L);
 
 #endif /* SJ_DST_OPT_WIN64_H */

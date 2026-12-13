@@ -137,7 +137,7 @@ if exist "%TARGET_DLL%" (
 
 set "SJ_REPORT_DEST=%DST_DIR%\bin64\StarveJIT"
 if exist "!SJ_REPORT_DEST!\reporter.version" (
-    for %%F in (StarveJITReporter.exe LICENSE-sentry.txt dsn.txt reporter.version) do (
+    for %%F in (StarveJITReporter.exe dsn.txt reporter.version) do (
         if exist "!SJ_REPORT_DEST!\%%F" (
             del /f /q "!SJ_REPORT_DEST!\%%F"
             if errorlevel 1 goto :fail

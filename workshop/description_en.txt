@@ -1,5 +1,8 @@
 [h1]StarveJIT[/h1]
 
+Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, mods, hardware, telemetry and Windows/Proton minidumps or Linux stacks on faults. These may include chat, personal data and memory fragments. Set STARVEJIT_REPORTS=0 to disable. On Proton use STARVEJIT_REPORTS=0 %command% in Steam Launch Options.
+https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
+
 A performance engine replacement for [i]Don't Starve Together[/i], focused on high frame rates and broad mod compatibility.
 
 Supported build: [b]DST Build 765779 (64-bit)[/b] — Windows (Client & Self-Hosted), Linux / Steam Deck (Proton), and Linux Dedicated Servers.
@@ -82,7 +85,7 @@ Tested builds (all default settings): Vanilla DST (Build 765779), HyperCore Serv
 [*]Click [b]StarveJIT[/b] next to the game build number and select [b]Open Downloads[/b] to get [code]StarveJIT-*-win64-dst.zip[/code] (or directly from [url=https://github.com/f1sherb0y/StarveJIT/releases/latest]GitHub Releases[/url]).
 [*]Extract and run [code]install_windows.bat[/code] (auto-detects custom Steam libraries or lets you pick the DST folder; Linux / Steam Deck: [code]./install_proton.sh[/code]), then restart 64-bit DST.
 [/olist]
-Manual fallback: copy [code]dbghelp.dll[/code] from the archive into [code]<DST>/bin64/[/code].
-Uninstall: run [code]uninstall_windows.bat[/code] or delete [code]bin64/dbghelp.dll[/code].
+Manual fallback: copy [code]dbghelp.dll[/code] and the [code]StarveJIT/[/code] folder from the archive into [code]<DST>/bin64/[/code].
+Uninstall: run [code]uninstall_windows.bat[/code].
 
 Source & issues: [url=https://github.com/f1sherb0y/StarveJIT]https://github.com/f1sherb0y/StarveJIT[/url]

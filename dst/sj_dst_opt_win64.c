@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef SJ_BULLET_ADJ_UNIT_TEST
 /* =========================================================================
 ** Pure-C Bullet Per-Proxy O(degree) Adjacency Index (unit-testable on host)
 ** ========================================================================= */
@@ -286,6 +287,7 @@ static void sj_adj_remove_swap(SjBulletAdj *adj, int32_t idx, int32_t last,
   }
   adj->tracked_size = last;
 }
+#endif /* SJ_BULLET_ADJ_UNIT_TEST */
 
 /* =========================================================================
 ** Pure-C Opt 7 / Opt 8 / Opt 9A Logic Helpers (host unit-testable)
@@ -634,6 +636,45 @@ static inline int sj_bt_clamp_step_params(int max_sub_steps, float fixed_time_st
   return max_sub_steps;
 }
 
+/* Effective substep cap for dontstarve_steam_x64.exe:
+   - Pure client (net_mgr[0x309] == 0): default cap=1 keeps cosmetic physics at
+     1 substep/frame.
+   - Host / local master sim (net_mgr[0x309] != 0, e.g. Don't Starve Alone or
+     local host): physics is authoritative at 60 Hz (fixedTimeStep=1/60) while
+     cSimulation::Update clamps dt <= 1/30, so 30..60 FPS needs up to 2 substeps.
+     Floor default cap to >= 2 unless STARVEJIT_DST_BT_MAX_SUBSTEPS was explicitly
+     set, preserving exact 60 Hz physics speed while still capping hitch spirals. */
+static inline int sj_bt_effective_substep_cap(int cap, int explicit_cap,
+                                              int is_pure_client)
+{
+  if (cap <= 0)
+    return 0;
+  if (!is_pure_client && !explicit_cap && cap < 2)
+    return 2;
+  return cap;
+}
+
+/* --- Opt 2: cNetworkReplicaManager 3x64 OrderedList occupancy check ------ */
+/* Matches RemoveReplicaFromAllMaps (0x140240810): three 64-slot OrderedList
+   arrays at self+0x8a8, +0x12a8 (+0xa00), +0x1ca8 (+0x1400), stride 0x28,
+   with uint32_t OrderedList::size at slot+0x08. */
+static inline int sj_opt2_rm_has_any_entries(const void *self)
+{
+  const uint8_t *base;
+  uint32_t i;
+  if (!self)
+    return 0;
+  base = (const uint8_t *)self + 0x8a8;
+  for (i = 0; i < 64U; i++, base += 0x28) {
+    if (*(const uint32_t *)(base + 0x08) != 0U ||
+        *(const uint32_t *)(base + 0xa00 + 0x08) != 0U ||
+        *(const uint32_t *)(base + 0x1400 + 0x08) != 0U) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 #ifndef SJ_BULLET_ADJ_UNIT_TEST
 
 /* =========================================================================
@@ -647,6 +688,7 @@ static inline int sj_bt_clamp_step_params(int max_sub_steps, float fixed_time_st
 #include "lua.h"
 #include "luajit.h"
 #include "sj_dst_opt_win64.h"
+#include "sj_dst_opt_win64_server.h"
 
 /* --- Shared state & env helpers ----------------------------------------- */
 
@@ -790,28 +832,6 @@ static int sj_opt_patch_vtable_slot(uintptr_t vtable_rva, size_t slot_idx,
   return 1;
 }
 
-static int sj_opt_patch_bytes(uintptr_t rva, const uint8_t *expected,
-                              size_t verify_len, size_t patch_off,
-                              const uint8_t *patch_data, size_t patch_len,
-                              const char *name)
-{
-  uint8_t *site = (uint8_t *)(g_opt_exe_base + rva);
-  DWORD old_prot = 0;
-
-  if (!sj_opt_verify_bytes(rva, expected, verify_len, name))
-    return 0;
-  if (!VirtualProtect(site + patch_off, patch_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
-    if (g_opt_log)
-      g_opt_log("EngineOpt skip %s: VirtualProtect RWX failed (err=%lu)",
-                name, (unsigned long)GetLastError());
-    return 0;
-  }
-  memcpy(site + patch_off, patch_data, patch_len);
-  FlushInstructionCache(GetCurrentProcess(), site + patch_off, patch_len);
-  VirtualProtect(site + patch_off, patch_len, old_prot, &old_prot);
-  return 1;
-}
-
 /* Install a call-original detour for a Win64 function whose first `stolen_len`
    bytes are complete, RIP-free instructions (5 <= stolen_len <= 16). */
 static int sj_opt_install_detour(uintptr_t rva, const uint8_t *expected,
@@ -911,400 +931,12 @@ static void sj_opt_seal_island(void)
   }
 }
 
-/* =========================================================================
-** Opt 1: Bullet Physics 3-Layer Fix (450-550ms -> <2ms)
-** ========================================================================= */
-
-typedef struct SjBtPair {
-  void *p0;
-  void *p1;
-  void *algorithm;
-  void *internal_info1;
-} SjBtPair; /* 32 bytes */
-
-typedef struct SjBtHashedCache {
-  void     **vtable;      /* +0x00 */
-  int32_t    pad08;       /* +0x08 */
-  int32_t    m_size;      /* +0x0c */
-  int32_t    m_capacity;  /* +0x10 */
-  int32_t    pad14;       /* +0x14 */
-  SjBtPair  *m_data;      /* +0x18 */
-} SjBtHashedCache;
-
-static inline int32_t sj_bt_proxy_uid(const void *proxy)
-{
-  return *(const int32_t *)((const uint8_t *)proxy + 0x18);
-}
-
-typedef void     *(*bt_dtor_fn)(void *self, uint32_t flags);
-typedef SjBtPair *(*bt_add_pair_fn)(void *self, void *p0, void *p1);
-typedef void     *(*bt_remove_pair_fn)(void *self, void *p0, void *p1, void *disp);
-typedef void      (*bt_remove_containing_fn)(void *self, void *proxy, void *disp);
-typedef void      (*bt_clean_proxy_fn)(void *self, void *proxy, void *disp);
-typedef SjBtPair *(*bt_find_pair_fn)(void *self, void *p0, void *p1);
-typedef void      (*bt_clean_pair_fn)(void *self, SjBtPair *pair, void *disp);
-
-static bt_dtor_fn              g_orig_bt_dtor = NULL;
-static bt_add_pair_fn          g_orig_bt_add = NULL;
-static bt_remove_pair_fn       g_orig_bt_remove = NULL;
-static bt_remove_containing_fn g_orig_bt_remove_containing = NULL;
-static bt_clean_proxy_fn       g_orig_bt_clean_proxy = NULL;
-static bt_find_pair_fn         g_bt_find_pair = NULL;
-static bt_clean_pair_fn        g_bt_clean_pair = NULL;
-static int32_t                *g_bt_overlapping_pairs = NULL;
-
-#define SJ_BT_MAX_CACHES 16
-
-typedef struct SjBtSidecarSlot {
-  void       *cache_ptr;
-  SjBulletAdj adj;
-} SjBtSidecarSlot;
-
-static SjBtSidecarSlot g_bt_caches[SJ_BT_MAX_CACHES];
-
-static SjBulletAdj *sj_bt_get_sidecar(void *cache_ptr, int create)
-{
-  int i, free_idx = -1;
-  for (i = 0; i < SJ_BT_MAX_CACHES; i++) {
-    if (g_bt_caches[i].cache_ptr == cache_ptr)
-      return &g_bt_caches[i].adj;
-    if (free_idx < 0 && g_bt_caches[i].cache_ptr == NULL)
-      free_idx = i;
-  }
-  if (!create || free_idx < 0)
-    return NULL;
-  g_bt_caches[free_idx].cache_ptr = cache_ptr;
-  sj_adj_init(&g_bt_caches[free_idx].adj);
-  return &g_bt_caches[free_idx].adj;
-}
-
-static void sj_bt_free_sidecar(void *cache_ptr)
-{
-  int i;
-  for (i = 0; i < SJ_BT_MAX_CACHES; i++) {
-    if (g_bt_caches[i].cache_ptr == cache_ptr) {
-      sj_adj_free(&g_bt_caches[i].adj);
-      g_bt_caches[i].cache_ptr = NULL;
-      return;
-    }
-  }
-}
-
-static int sj_bt_rebuild_sidecar(SjBulletAdj *adj, const SjBtHashedCache *cache)
-{
-  int32_t i;
-  sj_adj_clear(adj);
-  if (cache->m_capacity > 0 && !sj_adj_ensure_links(adj, cache->m_capacity)) {
-    adj->valid = 0;
-    return 0;
-  }
-  for (i = 0; i < cache->m_size; i++) {
-    const SjBtPair *p = &cache->m_data[i];
-    if (!p->p0 || !p->p1 ||
-        !sj_adj_insert_pair(adj, i, sj_bt_proxy_uid(p->p0), sj_bt_proxy_uid(p->p1))) {
-      adj->valid = 0;
-      return 0;
-    }
-  }
-  adj->tracked_size = cache->m_size;
-  adj->valid = 1;
-  return 1;
-}
-
-static void *sj_bt_dtor_hook(void *self, uint32_t flags)
-{
-  sj_bt_free_sidecar(self);
-  return g_orig_bt_dtor(self, flags);
-}
-
-static SjBtPair *sj_bt_add_pair_hook(void *self, void *p0, void *p1)
-{
-  SjBtHashedCache *cache = (SjBtHashedCache *)self;
-  SjBulletAdj *adj = sj_bt_get_sidecar(self, 1);
-  int32_t old_size;
-  SjBtPair *ret;
-
-  if (adj && (!adj->valid || adj->tracked_size != cache->m_size))
-    sj_bt_rebuild_sidecar(adj, cache);
-
-  old_size = cache->m_size;
-  ret = g_orig_bt_add(self, p0, p1);
-
-  if (adj && adj->valid) {
-    if (ret && cache->m_size == old_size + 1) {
-      if ((cache->m_capacity > adj->links_cap && !sj_adj_ensure_links(adj, cache->m_capacity)) ||
-          !sj_adj_insert_pair(adj, old_size,
-                              sj_bt_proxy_uid(ret->p0), sj_bt_proxy_uid(ret->p1))) {
-        adj->valid = 0;
-      }
-    } else if (cache->m_size != old_size) {
-      sj_bt_rebuild_sidecar(adj, cache);
-    }
-  }
-  return ret;
-}
-
-static void *sj_bt_remove_pair_hook(void *self, void *p0, void *p1, void *disp)
-{
-  SjBtHashedCache *cache = (SjBtHashedCache *)self;
-  SjBulletAdj *adj = sj_bt_get_sidecar(self, 0);
-  SjBtPair *found;
-  int32_t size, idx, last;
-  int32_t rem_u0, rem_u1, last_u0, last_u1;
-  void *ret;
-
-  if (!adj || !adj->valid)
-    return g_orig_bt_remove(self, p0, p1, disp);
-  if (adj->tracked_size != cache->m_size) {
-    if (!sj_bt_rebuild_sidecar(adj, cache))
-      return g_orig_bt_remove(self, p0, p1, disp);
-  }
-
-  found = g_bt_find_pair(self, p0, p1);
-  if (!found)
-    return g_orig_bt_remove(self, p0, p1, disp);
-
-  size = cache->m_size;
-  idx = (int32_t)(found - cache->m_data);
-  last = size - 1;
-  if (idx < 0 || idx >= size) {
-    adj->valid = 0;
-    return g_orig_bt_remove(self, p0, p1, disp);
-  }
-
-  rem_u0  = sj_bt_proxy_uid(cache->m_data[idx].p0);
-  rem_u1  = sj_bt_proxy_uid(cache->m_data[idx].p1);
-  last_u0 = sj_bt_proxy_uid(cache->m_data[last].p0);
-  last_u1 = sj_bt_proxy_uid(cache->m_data[last].p1);
-
-  ret = g_orig_bt_remove(self, p0, p1, disp);
-
-  if (cache->m_size == last) {
-    sj_adj_remove_swap(adj, idx, last, rem_u0, rem_u1, last_u0, last_u1);
-  } else if (cache->m_size != size) {
-    sj_bt_rebuild_sidecar(adj, cache);
-  }
-  return ret;
-}
-
-static void sj_bt_clean_proxy_hook(void *self, void *proxy, void *disp)
-{
-  SjBtHashedCache *cache = (SjBtHashedCache *)self;
-  SjBulletAdj *adj;
-  int32_t uid, node;
-
-  if (!proxy || cache->m_size <= 0)
-    return;
-  adj = sj_bt_get_sidecar(self, 0);
-  if (!adj || !adj->valid) {
-    g_orig_bt_clean_proxy(self, proxy, disp);
-    return;
-  }
-  if (adj->tracked_size != cache->m_size) {
-    if (!sj_bt_rebuild_sidecar(adj, cache)) {
-      g_orig_bt_clean_proxy(self, proxy, disp);
-      return;
-    }
-  }
-
-  uid = sj_bt_proxy_uid(proxy);
-  node = sj_adj_head(adj, uid);
-  while (node != -1) {
-    int32_t next = adj->links[node].next;
-    int32_t idx = node >> 1;
-    if (idx < 0 || idx >= cache->m_size) {
-      adj->valid = 0;
-      g_orig_bt_clean_proxy(self, proxy, disp);
-      return;
-    }
-    SjBtPair *pair = &cache->m_data[idx];
-    if (pair->p0 == proxy || pair->p1 == proxy)
-      g_bt_clean_pair(self, pair, disp);
-    node = next;
-  }
-}
-
-static void sj_bt_remove_containing_hook(void *self, void *proxy, void *disp)
-{
-  SjBtHashedCache *cache = (SjBtHashedCache *)self;
-  SjBulletAdj *adj;
-  int32_t uid;
-
-  if (!proxy || cache->m_size <= 0)
-    return;
-  adj = sj_bt_get_sidecar(self, 0);
-  if (!adj || !adj->valid) {
-    g_orig_bt_remove_containing(self, proxy, disp);
-    return;
-  }
-  if (adj->tracked_size != cache->m_size) {
-    if (!sj_bt_rebuild_sidecar(adj, cache)) {
-      g_orig_bt_remove_containing(self, proxy, disp);
-      return;
-    }
-  }
-
-  uid = sj_bt_proxy_uid(proxy);
-  for (;;) {
-    int32_t node = sj_adj_head(adj, uid);
-    int32_t idx, before;
-    SjBtPair *p;
-
-    if (node == -1)
-      break;
-    idx = node >> 1;
-    if (idx < 0 || idx >= cache->m_size) {
-      adj->valid = 0;
-      g_orig_bt_remove_containing(self, proxy, disp);
-      return;
-    }
-    p = &cache->m_data[idx];
-    before = cache->m_size;
-    sj_bt_remove_pair_hook(self, p->p0, p->p1, disp);
-    if (cache->m_size < before) {
-      (*g_bt_overlapping_pairs)--;
-    } else {
-      /* Guard against infinite loop if removal failed unexpectedly. */
-      adj->valid = 0;
-      g_orig_bt_remove_containing(self, proxy, disp);
-      return;
-    }
-  }
-}
-
-static int sj_install_opt1_bullet(int *out_adj, int *out_defer, int *out_physfix)
-{
-  static const uint8_t sig_find_pair[8]   = {0x48, 0x89, 0x5c, 0x24, 0x08, 0xff, 0x05, 0x61};
-  static const uint8_t sig_clean_pair[8]  = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83};
-  static const uint8_t sig_defer[7]       = {0xc6, 0x83, 0x1d, 0x01, 0x00, 0x00, 0x00};
-  static const uint8_t sig_phys_deser[16] = {
-    0x66, 0x39, 0x83, 0xac, 0x00, 0x00, 0x00, 0x74,
-    0x0b, 0x66, 0x89, 0x83, 0xb0, 0x00, 0x00, 0x00
-  };
-  static const uint8_t byte_01[1] = {0x01};
-  static const uint8_t byte_b0[1] = {0xb0};
-
-  const uintptr_t vt_rva = 0x546ac0UL;
-  uintptr_t o0 = 0, o1 = 0, o2 = 0, o3 = 0, o9 = 0;
-  int adj_ok = 0, defer_ok = 0, phys_ok = 0;
-
-  /* Layer A: verify ALL 5 vtable slots + 2 helpers before patching anything. */
-  if (sj_opt_verify_vtable_slot(vt_rva, 0, 0x3fea40UL, "btCache::dtor") &&
-      sj_opt_verify_vtable_slot(vt_rva, 1, 0x3fe8c0UL, "btCache::addPair") &&
-      sj_opt_verify_vtable_slot(vt_rva, 2, 0x3fdd00UL, "btCache::removePair") &&
-      sj_opt_verify_vtable_slot(vt_rva, 3, 0x3fdc00UL, "btCache::removeContaining") &&
-      sj_opt_verify_vtable_slot(vt_rva, 9, 0x3fe010UL, "btCache::cleanProxy") &&
-      sj_opt_verify_bytes(0x3fdc30UL, sig_find_pair, sizeof(sig_find_pair), "btCache::findPair") &&
-      sj_opt_verify_bytes(0x3fdb60UL, sig_clean_pair, sizeof(sig_clean_pair), "btCache::cleanPair")) {
-    g_bt_find_pair         = (bt_find_pair_fn)(g_opt_exe_base + 0x3fdc30UL);
-    g_bt_clean_pair        = (bt_clean_pair_fn)(g_opt_exe_base + 0x3fdb60UL);
-    g_bt_overlapping_pairs = (int32_t *)(g_opt_exe_base + 0x68c990UL);
-
-    g_orig_bt_dtor              = (bt_dtor_fn)(g_opt_exe_base + 0x3fea40UL);
-    g_orig_bt_add               = (bt_add_pair_fn)(g_opt_exe_base + 0x3fe8c0UL);
-    g_orig_bt_remove            = (bt_remove_pair_fn)(g_opt_exe_base + 0x3fdd00UL);
-    g_orig_bt_remove_containing = (bt_remove_containing_fn)(g_opt_exe_base + 0x3fdc00UL);
-    g_orig_bt_clean_proxy       = (bt_clean_proxy_fn)(g_opt_exe_base + 0x3fe010UL);
-
-    if (sj_opt_patch_vtable_slot(vt_rva, 0, 0x3fea40UL, (uintptr_t)sj_bt_dtor_hook, &o0, "btCache[0]") &&
-        sj_opt_patch_vtable_slot(vt_rva, 1, 0x3fe8c0UL, (uintptr_t)sj_bt_add_pair_hook, &o1, "btCache[1]") &&
-        sj_opt_patch_vtable_slot(vt_rva, 2, 0x3fdd00UL, (uintptr_t)sj_bt_remove_pair_hook, &o2, "btCache[2]") &&
-        sj_opt_patch_vtable_slot(vt_rva, 3, 0x3fdc00UL, (uintptr_t)sj_bt_remove_containing_hook, &o3, "btCache[3]") &&
-        sj_opt_patch_vtable_slot(vt_rva, 9, 0x3fe010UL, (uintptr_t)sj_bt_clean_proxy_hook, &o9, "btCache[9]")) {
-      adj_ok = 1;
-    } else {
-      /* Roll back any partially patched slots. */
-      uintptr_t *vt = (uintptr_t *)(g_opt_exe_base + vt_rva);
-      DWORD old_prot = 0;
-      if (VirtualProtect(vt, 10 * sizeof(uintptr_t), PAGE_READWRITE, &old_prot)) {
-        if (o0) vt[0] = o0;
-        if (o1) vt[1] = o1;
-        if (o2) vt[2] = o2;
-        if (o3) vt[3] = o3;
-        if (o9) vt[9] = o9;
-        VirtualProtect(vt, 10 * sizeof(uintptr_t), old_prot, &old_prot);
-      }
-    }
-  }
-
-  /* Layer B: Enable btDbvtBroadphase::m_deferedcollide = 1 (ctor + resetPool). */
-  if (sj_opt_verify_bytes(0x3f7af4UL, sig_defer, sizeof(sig_defer), "btDbvt::ctor_defer") &&
-      sj_opt_verify_bytes(0x3f7a29UL, sig_defer, sizeof(sig_defer), "btDbvt::reset_defer")) {
-    int b1 = sj_opt_patch_bytes(0x3f7af4UL, sig_defer, sizeof(sig_defer), 6, byte_01, 1, "btDbvt::ctor_defer");
-    int b2 = sj_opt_patch_bytes(0x3f7a29UL, sig_defer, sizeof(sig_defer), 6, byte_01, 1, "btDbvt::reset_defer");
-    defer_ok = (b1 && b2);
-  }
-
-  /* Layer C: 1-byte fix for Klei's PhysicsComponent::Deserialize 0xac -> 0xb0 typo. */
-  phys_ok = sj_opt_patch_bytes(0x0a7e6bUL, sig_phys_deser, sizeof(sig_phys_deser),
-                               3, byte_b0, 1, "PhysicsComponent::Deserialize");
-
-  *out_adj = adj_ok;
-  *out_defer = defer_ok;
-  *out_physfix = phys_ok;
-  return (adj_ok || defer_ok || phys_ok);
-}
-
-/* =========================================================================
-** Opt 2: Client Dead OrderedList::Insert Short-Circuit (~15ms -> 0.00ms)
-** ========================================================================= */
-
-typedef void (*rm_update_vis_mask_fn)(void *self, void *replica,
-                                      uint64_t new_mask, uint64_t diff_mask);
-typedef void (*rm_remove_all_maps_fn)(void *self, void *replica);
-
-static rm_update_vis_mask_fn g_orig_update_vis_mask = NULL;
-static rm_remove_all_maps_fn g_orig_remove_all_maps = NULL;
-
-static void sj_update_vis_mask_hook(void *self, void *replica,
-                                    uint64_t new_mask, uint64_t diff_mask)
-{
-  if (sj_is_pure_client()) {
-    *(uint64_t *)((uint8_t *)replica + 0x190) = new_mask;
-    return;
-  }
-  g_orig_update_vis_mask(self, replica, new_mask, diff_mask);
-}
-
-static void sj_remove_all_maps_hook(void *self, void *replica)
-{
-  if (sj_is_pure_client())
-    return;
-  g_orig_remove_all_maps(self, replica);
-}
-
-static int sj_install_opt2_client_vis(void)
-{
-  static const uint8_t sig_vis_mask[16] = {
-    0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c,
-    0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57
-  };
-  static const uint8_t sig_rm_maps[16] = {
-    0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x54,
-    0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48
-  };
-  uintptr_t orig1 = 0, orig2 = 0;
-
-  if (!sj_opt_verify_bytes(0x240b70UL, sig_vis_mask, sizeof(sig_vis_mask), "UpdateReplicaVisibilityMask") ||
-      !sj_opt_verify_bytes(0x240810UL, sig_rm_maps, sizeof(sig_rm_maps), "RemoveReplicaFromAllMaps")) {
-    return 0;
-  }
-
-  if (!sj_opt_install_detour(0x240b70UL, sig_vis_mask, sizeof(sig_vis_mask), 10,
-                             (uintptr_t)sj_update_vis_mask_hook, &orig1,
-                             "UpdateReplicaVisibilityMask")) {
-    return 0;
-  }
-  g_orig_update_vis_mask = (rm_update_vis_mask_fn)orig1;
-
-  if (!sj_opt_install_detour(0x240810UL, sig_rm_maps, sizeof(sig_rm_maps), 10,
-                             (uintptr_t)sj_remove_all_maps_hook, &orig2,
-                             "RemoveReplicaFromAllMaps")) {
-    return 0;
-  }
-  g_orig_remove_all_maps = (rm_remove_all_maps_fn)orig2;
-  return 1;
-}
+/* Note: Bullet physics (Opt 1 / Opt 9A), RM3 visibility short-circuit (Opt 2 /
+   Opt 23), Matrix4x4 SSE2 (Opt 4), PostUpdateComponents (Opt 5 / Opt 30), and
+   cSimulation::UpdateGC JIT budget reset (Opt 6) are unified in
+   sj_dst_opt_win64_server.c via sj_dst_opt_win64_engine_init().
+   This file installs ONLY client-only optimizations (Opt 3 NetPace+PhysDefer,
+   Opt 7 BloomCull, Opt 8 UniformCache+BoneTrim) with zero hook overlap. */
 
 /* =========================================================================
 ** Opt 3: Client Strictly-FIFO Frame-Budgeted OnFramePacket Pacing
@@ -1880,10 +1512,11 @@ static void sj_pending_release(int dealloc_pkt)
   g_pending.conn = NULL;
 }
 
-/* Drain one QPC-budgeted slice across all 5 phases.
-   Guarantees >= 1 record of forward progress per call.
-   Returns 1 when all phases are complete, 0 when paused mid-packet. */
-static int sj_pending_drain(void)
+/* Drain one QPC-budgeted slice across all 5 phases (or synchronously to
+   completion when ignore_budget != 0). Guarantees >= 1 record of forward
+   progress per call. Returns 1 when all phases are complete (or aborted by
+   re-entrant teardown), 0 when paused mid-packet. */
+static int sj_pending_drain(int ignore_budget)
 {
   int64_t start_ticks = sj_qpc_now();
   int64_t budget_ticks = (int64_t)(g_client_net_budget_ms * (double)g_qpc_freq / 1000.0);
@@ -1895,8 +1528,8 @@ static int sj_pending_drain(void)
   if (budget_ticks < 1)
     budget_ticks = 1;
 
-  while (g_pending.phase != SJ_PHASE_DONE) {
-    if (work_done > 0 && (sj_qpc_now() - start_ticks) >= budget_ticks)
+  while (g_pending.active && g_pending.phase != SJ_PHASE_DONE) {
+    if (!ignore_budget && work_done > 0 && (sj_qpc_now() - start_ticks) >= budget_ticks)
       return 0;
 
     if (g_pending.phase == SJ_PHASE_CONSTRUCT) {
@@ -1958,6 +1591,10 @@ static int sj_pending_drain(void)
           alloc_rep = ((void *(**)(void *, SjRakBitStream *, void *))(*(void ***)conn))[0x08 / 8];
           g_in_paced_construct = 1;
           rep = alloc_rep(conn, &g_pending.temp_bs, rm);
+          if (!g_pending.active) {
+            g_in_paced_construct = 0;
+            return 1;
+          }
           if (!rep) {
             g_in_paced_construct = 0;
             g_bs_reset(&g_pending.temp_bs);
@@ -1974,10 +1611,12 @@ static int sj_pending_drain(void)
             *(uint16_t *)((uint8_t *)rep + 0x30) = g_pending.creating_guid.system_index;
 
             ok_q = ((uint8_t (*)(void *, void *))rvt[0x50 / 8])(rep, conn);
-            ok_d = ok_q
+            ok_d = (ok_q && g_pending.active)
               ? ((uint8_t (*)(void *, SjRakBitStream *, void *))rvt[0x68 / 8])(rep, &g_pending.temp_bs, conn)
               : 0;
             g_in_paced_construct = 0;
+            if (!g_pending.active)
+              return 1;
             if (ok_q && ok_d) {
               g_bs_reset(&g_pending.temp_bs);
               g_pending.replicas[i] = rep;
@@ -1987,6 +1626,8 @@ static int sj_pending_drain(void)
               *(void **)((uint8_t *)rm + 0x78) = rep;
               ((void (*)(void *, void *))(*(void ***)rep)[0x90 / 8])(rep, conn);
               *(void **)((uint8_t *)rm + 0x78) = NULL;
+              if (!g_pending.active)
+                return 1;
               g_bs_reset(&g_pending.temp_bs);
               g_pending.replicas[i] = NULL;
               g_pending.net_ids[i] = 0;
@@ -1998,6 +1639,8 @@ static int sj_pending_drain(void)
           void **evt = *(void ***)existing;
           g_bs_read_bs(&g_pending.bs, &g_pending.temp_bs, payload_bits);
           ((void (*)(void *, SjRakBitStream *, void *))evt[0x78 / 8])(existing, &g_pending.temp_bs, conn);
+          if (!g_pending.active)
+            return 1;
           g_bs_reset(&g_pending.temp_bs);
           g_pending.replicas[i] = existing;
           g_pending.net_ids[i] = nid;
@@ -2008,6 +1651,8 @@ static int sj_pending_drain(void)
         }
       }
 
+      if (!g_pending.active)
+        return 1;
       g_pending.idx++;
       work_done++;
       continue;
@@ -2016,7 +1661,7 @@ static int sj_pending_drain(void)
     if (g_pending.phase == SJ_PHASE_POST_CONSTRUCT) {
       /* Batch up to 16 lightweight post-construct records per QPC check. */
       uint32_t batch = 0;
-      while (g_pending.idx < g_pending.construct_count && batch < 16) {
+      while (g_pending.active && g_pending.idx < g_pending.construct_count && batch < 16) {
         uint32_t i = g_pending.idx++;
         void *rep = g_pending.replicas[i];
         if (rep && g_pending.is_new[i]) {
@@ -2110,6 +1755,8 @@ static int sj_pending_drain(void)
         *(void **)((uint8_t *)rm + 0x78) = NULL;
       }
 
+      if (!g_pending.active)
+        return 1;
       g_pending.idx++;
       work_done++;
       continue;
@@ -2129,6 +1776,8 @@ static int sj_pending_drain(void)
       g_in_paced_serialize = 1;
       g_rm3_on_serialize(rm, &g_pending.bs, conn, world, g_pending.timestamp);
       g_in_paced_serialize = 0;
+      if (!g_pending.active)
+        return 1;
       if (g_pending.bs.read_offset <= before_off) {
         /* Serialize record consumed no input; stop to mirror 0x140393c42. */
         g_pending.phase = SJ_PHASE_PHYSICS_WAKE;
@@ -2141,7 +1790,7 @@ static int sj_pending_drain(void)
 
     if (g_pending.phase == SJ_PHASE_PHYSICS_WAKE) {
       uint32_t batch = 0;
-      while (g_pending.deferred_cnt > 0 && batch < 16) {
+      while (g_pending.active && g_pending.deferred_cnt > 0 && batch < 16) {
         uint8_t *phys = (uint8_t *)sj_deferred_phys_pop();
         if (phys && sj_phys_should_be_in_world(phys)) {
           uint8_t *body = *(uint8_t *const *)(phys + 0x78);
@@ -2165,12 +1814,19 @@ static int sj_pending_drain(void)
   return 1;
 }
 
-static void   *g_pace_conn_seen = NULL;
-static int     g_pace_join_complete = 0;
-static int     g_pace_saw_join_burst = 0;
-static int64_t g_pace_map_done_qpc = 0;
-static int64_t g_pace_last_join_burst_qpc = 0;
-static void   *g_pace_sim = NULL;
+static void      *g_pace_conn_seen = NULL;
+static int        g_pace_join_complete = 0;
+static int        g_pace_saw_join_burst = 0;
+static int64_t    g_pace_map_done_qpc = 0;
+static int64_t    g_pace_last_join_burst_qpc = 0;
+static void      *g_pace_sim = NULL;
+static lua_State *g_pace_sim_L = NULL;
+
+static void sj_pace_clear_sim_ref(void)
+{
+  g_pace_sim = NULL;
+  g_pace_sim_L = NULL;
+}
 
 static void sj_pace_reset_join_state(void)
 {
@@ -2188,10 +1844,10 @@ static int sj_client_has_local_player(void)
 {
   lua_State *L;
   int has_player = 0;
-  if (!g_pace_sim)
+  if (!g_pace_sim || !g_pace_sim_L)
     return 0;
   L = *(lua_State *const *)((const uint8_t *)g_pace_sim + 0xb0);
-  if (!L || !lua_checkstack(L, 2))
+  if (!L || L != g_pace_sim_L || !lua_checkstack(L, 2))
     return 0;
   lua_pushliteral(L, "ThePlayer");
   lua_rawget(L, LUA_GLOBALSINDEX);
@@ -2227,7 +1883,7 @@ static int sj_on_frame_packet_impl(void *rm, void *pkt, uint8_t *data,
      (cNetworkManager::m_doneLoadingMap == 0), reset join-completion tracking
      and always run OnFramePacket atomically. */
   if (!sj_client_done_loading_map()) {
-    g_pace_sim = NULL;
+    sj_pace_clear_sim_ref();
     if (g_pace_conn_seen != NULL || g_pace_join_complete ||
         g_pace_saw_join_burst || g_pace_map_done_qpc != 0) {
       sj_pace_reset_join_state();
@@ -2365,7 +2021,9 @@ static int sj_on_frame_packet_impl(void *rm, void *pkt, uint8_t *data,
   g_bs_init_default(&g_pending.temp_bs);
   g_raknet_guid_init(&g_pending.creating_guid);
 
-  if (sj_pending_drain()) {
+  if (sj_pending_drain(0)) {
+    if (!g_pending.active)
+      return 3; /* Re-entrant teardown already released/deallocated `pkt`. */
     /* Completed within this frame's budget: let caller deallocate `pkt`. */
     sj_pending_release(0);
     return 1;
@@ -2408,17 +2066,35 @@ static void *sj_rakpeer_receive_hook(void *peer)
   if (!g_pending.active)
     return NULL;
 
-  /* Validate world & connection are still live before resuming drain. */
+  /* Validate world, connection, mode, map & live Lua simulation state before resuming drain. */
   {
     SjRM3World *cur_world =
       *(SjRM3World **)((uint8_t *)g_pending.rm + 0x88 + (size_t)g_pending.world_id * 8);
-    if (cur_world != g_pending.world || !sj_world_has_conn(cur_world, g_pending.conn)) {
+    int sim_live = (g_pace_sim != NULL && g_pace_sim_L != NULL &&
+                    *(lua_State *const *)((const uint8_t *)g_pace_sim + 0xb0) == g_pace_sim_L);
+    if (cur_world != g_pending.world || !sj_world_has_conn(cur_world, g_pending.conn) ||
+        !sj_is_pure_client() || !sj_client_done_loading_map() || !sim_live) {
+      sj_pace_clear_sim_ref();
+      sj_pace_reset_join_state();
       sj_pending_release(1);
       return NULL;
     }
   }
 
-  if (sj_pending_drain())
+  /* If ThePlayer went nil mid-packet on a live connection with a live Lua state
+     (e.g. Celestial Portal / c_despawn), flush this already-started packet
+     synchronously so no RM3 records are dropped and no deferred physics bodies
+     are stranded, then reset join state so subsequent lobby/respawn packets
+     run atomically. */
+  if (!sj_client_has_local_player()) {
+    (void)sj_pending_drain(1);
+    if (g_pending.active)
+      sj_pending_release(1);
+    sj_pace_reset_join_state();
+    return NULL;
+  }
+
+  if (sj_pending_drain(0) && g_pending.active)
     sj_pending_release(1);
 
   return NULL;
@@ -2427,9 +2103,11 @@ static void *sj_rakpeer_receive_hook(void *peer)
 static void sj_on_closed_conn_hook(void *rm, const void *sys_addr,
                                    const SjRakNetGUID *guid, int reason)
 {
-  sj_pace_reset_join_state();
-  if (g_opt3_ready && g_pending.active && g_pending.rm == rm) {
-    if (!guid || guid->g == g_pending.conn_guid.g) {
+  if (!g_opt3_ready || !g_pending.active || g_pending.rm != rm ||
+      !guid || guid->g == g_pending.conn_guid.g) {
+    sj_pace_clear_sim_ref();
+    sj_pace_reset_join_state();
+    if (g_opt3_ready && g_pending.active && g_pending.rm == rm) {
       int can_dealloc = (g_pending.peer != NULL && sj_rakpeer_is_active(g_pending.peer));
       sj_pending_release(can_dealloc);
     }
@@ -2439,12 +2117,14 @@ static void sj_on_closed_conn_hook(void *rm, const void *sys_addr,
 
 static void sj_rm3_dtor_hook(void *rm)
 {
+  sj_pace_clear_sim_ref();
   sj_pace_reset_join_state();
   if (g_opt3_ready && g_pending.active && g_pending.rm == rm) {
     /* Never call peer->DeallocatePacket during ~ReplicaManager3 teardown. */
     sj_pending_release(0);
   }
   g_orig_rm3_dtor(rm);
+  sj_dst_opt_win64_server_on_rm3_dtor();
 }
 
 static int sj_install_opt3_net_pacing(int *out_phys_defer)
@@ -2518,6 +2198,12 @@ static int sj_install_opt3_net_pacing(int *out_phys_defer)
     return 0;
   }
   for (i = 0; i < sizeof(helpers) / sizeof(helpers[0]); i++) {
+    /* Unified engine Opt 31 already verified & detoured rm3_bcast_destr / rm3_deref
+       before sj_dst_opt_win64_install runs; skip redundant raw-prologue check. */
+    if ((helpers[i].rva == 0x38ed40UL || helpers[i].rva == 0x392330UL) &&
+        sj_dst_opt_win64_server_rm3_deref_hooks_active()) {
+      continue;
+    }
     if (!sj_opt_verify_bytes(helpers[i].rva, helpers[i].sig, helpers[i].len, helpers[i].name))
       return 0;
   }
@@ -2608,7 +2294,8 @@ static int sj_install_opt3_net_pacing(int *out_phys_defer)
 }
 
 /* =========================================================================
-** Opt 4: SSE2 Matrix4x4::Multiply (0x00bda0) & Matrix4x4::Transpose (0x37c900)
+** Local SSE2 Matrix4x4::Multiply Helper (used by Opt 7 Bloom Occluder Culling;
+** engine-wide Matrix4x4 detours are owned by sj_dst_opt_win64_engine_init).
 ** ========================================================================= */
 
 static float *sj_mat4_mul_win64(float *out, const float *a, const float *b)
@@ -2661,300 +2348,27 @@ static float *sj_mat4_mul_win64(float *out, const float *a, const float *b)
   return out;
 }
 
-static float *sj_mat4_transpose_win64(float *out, const float *in)
-{
-  /* Alias-safe unaligned SSE2 4x4 transpose (replaces MSVC 9-XMM-spill scalar). */
-  __m128 r0 = _mm_loadu_ps(in + 0);
-  __m128 r1 = _mm_loadu_ps(in + 4);
-  __m128 r2 = _mm_loadu_ps(in + 8);
-  __m128 r3 = _mm_loadu_ps(in + 12);
-
-  _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
-
-  _mm_storeu_ps(out + 0, r0);
-  _mm_storeu_ps(out + 4, r1);
-  _mm_storeu_ps(out + 8, r2);
-  _mm_storeu_ps(out + 12, r3);
-  return out;
-}
-
-static int sj_install_opt4_mat4(int *out_mul, int *out_tr)
-{
-  static const uint8_t sig_mul[16] = {
-    0x4c, 0x8b, 0xdc, 0x48, 0x81, 0xec, 0xb8, 0x00,
-    0x00, 0x00, 0xf3, 0x0f, 0x10, 0x5a, 0x34, 0xf3
-  };
-  static const uint8_t sig_tr[16] = {
-    0x4c, 0x8b, 0xdc, 0x48, 0x81, 0xec, 0x98, 0x00,
-    0x00, 0x00, 0x8b, 0x02, 0xf3, 0x0f, 0x10, 0x6a
-  };
-  uintptr_t orig_mul = 0, orig_tr = 0;
-
-  *out_mul = sj_opt_install_detour(0x00bda0UL, sig_mul, sizeof(sig_mul), 10,
-                                   (uintptr_t)sj_mat4_mul_win64, &orig_mul,
-                                   "Matrix4x4::Multiply");
-  *out_tr  = sj_opt_install_detour(0x37c900UL, sig_tr, sizeof(sig_tr), 10,
-                                   (uintptr_t)sj_mat4_transpose_win64, &orig_tr,
-                                   "Matrix4x4::Transpose");
-  return (*out_mul || *out_tr);
-}
-
 /* =========================================================================
-** Opt 5: cEntityManager::PostUpdateComponents O(1) Filter + Noop Skip
+** Client Opt 3 Session Callback (invoked from Unified Engine UpdateGC hook)
+**   - Tracks live (cSimulation*, lua_State*) for Opt 3 pacing (decoupled from
+**     STARVEJIT_DST_JIT_FRAME_BUDGET).
 ** ========================================================================= */
 
-/* MSVC std::vector<cEntity*> layout verified at 0x14011af48..0x14011af50. */
-typedef struct SjMsvcPtrVec {
-  void  *alloc_proxy; /* +0x00 */
-  void **begin;       /* +0x08 */
-  void **end;         /* +0x10 */
-} SjMsvcPtrVec;
-
-static inline size_t sj_pu_hash_idx(uintptr_t ptr, size_t mask)
+static void sj_client_on_sim_update_gc(void *sim, lua_State *L)
 {
-  uint64_t h = (uint64_t)ptr * 11400714819323198485ULL;
-  h ^= h >> 32;
-  return (size_t)h & mask;
-}
-
-static void sj_pu_build_filter(const SjMsvcPtrVec *filter,
-                               uintptr_t *stack_buf, size_t stack_cap,
-                               uintptr_t **out_ht, size_t *out_mask,
-                               int *out_heap, int *out_has_null,
-                               void ***out_fbegin, void ***out_fend,
-                               size_t *out_cnt)
-{
-  void **fb = filter->begin;
-  void **fe = filter->end;
-  size_t n = (fe > fb) ? (size_t)(fe - fb) : 0;
-  size_t cap, mask, i;
-  uintptr_t *ht;
-
-  *out_fbegin = fb;
-  *out_fend = fe;
-  *out_cnt = n;
-  *out_has_null = 0;
-
-  if (n <= 4) {
-    if (*out_heap) {
-      free(*out_ht);
-      *out_heap = 0;
-    }
-    *out_ht = NULL;
-    *out_mask = 0;
+  if (!sim)
     return;
-  }
-
-  cap = 16;
-  while (cap < n * 2)
-    cap <<= 1;
-
-  if (cap <= stack_cap) {
-    if (*out_heap) {
-      free(*out_ht);
-      *out_heap = 0;
-    }
-    ht = stack_buf;
-    memset(ht, 0, cap * sizeof(uintptr_t));
-  } else {
-    if (*out_heap)
-      free(*out_ht);
-    ht = (uintptr_t *)calloc(cap, sizeof(uintptr_t));
-    if (!ht) {
-      *out_ht = NULL;
-      *out_mask = 0;
-      *out_heap = 0;
-      return;
-    }
-    *out_heap = 1;
-  }
-
-  mask = cap - 1;
-  for (i = 0; i < n; i++) {
-    uintptr_t k = (uintptr_t)fb[i];
-    size_t idx;
-    if (k == 0) {
-      *out_has_null = 1;
-      continue;
-    }
-    idx = sj_pu_hash_idx(k, mask);
-    while (ht[idx] != 0 && ht[idx] != k)
-      idx = (idx + 1) & mask;
-    ht[idx] = k;
-  }
-
-  *out_ht = ht;
-  *out_mask = mask;
-}
-
-static void sj_post_update_components_win64(void *mgr, const SjMsvcPtrVec *filter)
-{
-  typedef void (*post_update_fn)(void *comp);
-  uint8_t *m = (uint8_t *)mgr;
-  void *noop_fn = (void *)(g_opt_exe_base + 0x3d8900UL);
-  void **pool_it;
-  uintptr_t stack_ht[256];
-  uintptr_t *ht = NULL;
-  size_t ht_mask = 0;
-  int ht_heap = 0;
-  int has_null = 0;
-  void **fbegin = NULL;
-  void **fend = NULL;
-  size_t fcnt = 0;
-
-  m[0x268] = 0;
-
-  pool_it = *(void ***)(m + 0xa0);
-  if (pool_it == *(void ***)(m + 0xa8)) {
-    m[0x268] = 1;
-    return;
-  }
-
-  if (filter) {
-    sj_pu_build_filter(filter, stack_ht, 256,
-                       &ht, &ht_mask, &ht_heap, &has_null,
-                       &fbegin, &fend, &fcnt);
-    if (fcnt == 0) {
-      m[0x268] = 1;
-      return;
-    }
-  }
-
-  for (; pool_it != *(void ***)(m + 0xa8); pool_it++) {
-    uint8_t *pool = (uint8_t *)(*pool_it);
-    void **it, **end;
-
-    if (pool[0x50] != 0) {
-      it  = *(void ***)(pool + 0x30);
-      end = *(void ***)(pool + 0x38);
-    } else {
-      it  = *(void ***)(pool + 0x10);
-      end = *(void ***)(pool + 0x18);
-    }
-
-    for (; it != end; it++) {
-      uint8_t *comp = (uint8_t *)(*it);
-      void *const *vtbl = *(void *const *const *)comp;
-      void *fn = vtbl[4]; /* +0x20: MSVC Component::PostUpdate */
-
-      if (fn == noop_fn)
-        continue;
-
-      if (filter) {
-        uintptr_t ent = *(const uintptr_t *)(comp + 0x18);
-        int found = 0;
-        if (fcnt <= 4) {
-          size_t k;
-          for (k = 0; k < fcnt; k++) {
-            if ((uintptr_t)fbegin[k] == ent) {
-              found = 1;
-              break;
-            }
-          }
-        } else if (ht) {
-          if (ent == 0) {
-            found = has_null;
-          } else {
-            size_t idx = sj_pu_hash_idx(ent, ht_mask);
-            while (ht[idx] != 0) {
-              if (ht[idx] == ent) {
-                found = 1;
-                break;
-              }
-              idx = (idx + 1) & ht_mask;
-            }
-          }
-        } else {
-          void **p;
-          for (p = fbegin; p != fend; p++) {
-            if ((uintptr_t)(*p) == ent) {
-              found = 1;
-              break;
-            }
-          }
-        }
-        if (!found)
-          continue;
-      }
-
-      ((post_update_fn)fn)(comp);
-
-      if (filter && (filter->begin != fbegin || filter->end != fend)) {
-        sj_pu_build_filter(filter, stack_ht, 256,
-                           &ht, &ht_mask, &ht_heap, &has_null,
-                           &fbegin, &fend, &fcnt);
-        if (fcnt == 0)
-          break;
-      }
-    }
-    if (filter && fcnt == 0)
-      break;
-  }
-
-  if (ht_heap)
-    free(ht);
-  m[0x268] = 1;
-}
-
-static int sj_install_opt5_postupdate(void)
-{
-  static const uint8_t sig_pu[16] = {
-    0x48, 0x89, 0x6c, 0x24, 0x18, 0x48, 0x89, 0x74,
-    0x24, 0x20, 0x41, 0x54, 0x48, 0x83, 0xec, 0x20
-  };
-  static const uint8_t sig_noop[8] = {
-    0xc2, 0x00, 0x00, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc
-  };
-  uintptr_t orig_pu = 0;
-
-  if (!sj_opt_verify_bytes(0x3d8900UL, sig_noop, sizeof(sig_noop), "Component::PostUpdate_noop"))
-    return 0;
-  return sj_opt_install_detour(0x11aee0UL, sig_pu, sizeof(sig_pu), 10,
-                               (uintptr_t)sj_post_update_components_win64, &orig_pu,
-                               "EntityManager::PostUpdateComponents");
-}
-
-#ifdef STARVEJIT_HAS_JIT_FRAME_BUDGET
-/* =========================================================================
-** Opt 6: Per-Frame JIT Compile Budget Reset at cSimulation::UpdateGC
-** ========================================================================= */
-
-typedef void (*sim_update_gc_fn)(void *sim);
-static sim_update_gc_fn g_orig_sim_update_gc = NULL;
-
-static void sj_sim_update_gc_hook(void *sim)
-{
-  if (sim) {
-    lua_State *L = *(lua_State *const *)((const uint8_t *)sim + 0xb0);
+  if (L) {
     g_pace_sim = sim;
-    if (L) {
-      starvejit_jit_frame_reset(L);
-      if (g_opt3_ready && g_pace_join_complete && sj_is_pure_client() &&
-          !sj_client_has_local_player()) {
-        sj_pace_reset_join_state();
-      }
+    g_pace_sim_L = L;
+    if (g_opt3_ready && g_pace_join_complete && sj_is_pure_client() &&
+        !sj_client_has_local_player()) {
+      sj_pace_reset_join_state();
     }
+  } else if (g_pace_sim == sim) {
+    sj_pace_clear_sim_ref();
   }
-  g_orig_sim_update_gc(sim);
 }
-
-static int sj_install_opt6_jit_frame_reset(void)
-{
-  static const uint8_t sig_upd_gc[16] = {
-    0x48, 0x89, 0x5c, 0x24, 0x10, 0x57, 0x48, 0x83,
-    0xec, 0x20, 0x45, 0x33, 0xc0, 0x48, 0x8b, 0xf9
-  };
-  uintptr_t orig_gc = 0;
-
-  if (!sj_opt_install_detour(0x1017e0UL, sig_upd_gc, sizeof(sig_upd_gc), 10,
-                             (uintptr_t)sj_sim_update_gc_hook, &orig_gc,
-                             "cSimulation::UpdateGC")) {
-    return 0;
-  }
-  g_orig_sim_update_gc = (sim_update_gc_fn)orig_gc;
-  return 1;
-}
-#endif /* STARVEJIT_HAS_JIT_FRAME_BUDGET */
 
 /* =========================================================================
 ** Opt 7: 100%-Bit-Identical Bloom Occluder Culling
@@ -3577,68 +2991,37 @@ static int sj_install_opt8_uniform_cache(int *out_bones_trim)
 }
 
 /* =========================================================================
-** Opt 9A: Win64 Client btDiscreteDynamicsWorld::stepSimulation Substep Cap
+** Public Entrypoints (Client-Only Hooks: Opt 3, Opt 7, Opt 8)
 ** ========================================================================= */
 
-typedef int (*bt_step_sim_fn)(void *world, float timeStep,
-                              int maxSubSteps, float fixedTimeStep);
-
-static bt_step_sim_fn g_orig_bt_step_sim = NULL;
-static int            g_bt_max_substeps = 1;
-
-static int sj_bt_step_simulation_hook(void *world, float timeStep,
-                                      int maxSubSteps, float fixedTimeStep)
+void sj_dst_opt_win64_on_lua_close(lua_State *L)
 {
-  if (world && g_bt_max_substeps > 0) {
-    float *local_time = (float *)((uint8_t *)world + 0x170);
-    maxSubSteps = sj_bt_clamp_step_params(maxSubSteps, fixedTimeStep,
-                                          g_bt_max_substeps, local_time);
+  if (!g_opt_exe_base)
+    return;
+  if (L == NULL || g_pace_sim_L == L) {
+    sj_pace_clear_sim_ref();
+    sj_pace_reset_join_state();
+    if (g_opt3_ready && g_pending.active) {
+      int can_dealloc = 0;
+      if (g_pending.rm != NULL && g_pending.peer != NULL &&
+          *(void *const *)((const uint8_t *)g_pending.rm + 0x08) == g_pending.peer &&
+          sj_rakpeer_is_active(g_pending.peer)) {
+        can_dealloc = 1;
+      }
+      sj_pending_release(can_dealloc);
+    }
   }
-  return g_orig_bt_step_sim(world, timeStep, maxSubSteps, fixedTimeStep);
 }
-
-static int sj_install_opt9a_bt_substeps(void)
-{
-  static const uint8_t sig_step_sim[16] = {
-    0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x74,
-    0x24, 0x18, 0x57, 0x48, 0x83, 0xec, 0x30, 0x33
-  };
-  uintptr_t o_step = 0;
-
-  if (!sj_opt_verify_bytes(0x3ddfe0UL, sig_step_sim, sizeof(sig_step_sim),
-                           "btDiscreteDynamicsWorld::stepSimulation")) {
-    return 0;
-  }
-  if (!sj_opt_patch_vtable_slot(0x545830UL, 0, 0x3ddfe0UL,
-                                (uintptr_t)sj_bt_step_simulation_hook, &o_step,
-                                "btDiscreteDynamicsWorld::stepSimulation")) {
-    return 0;
-  }
-  g_orig_bt_step_sim = (bt_step_sim_fn)o_step;
-  return 1;
-}
-
-/* =========================================================================
-** Public Entrypoint
-** ========================================================================= */
 
 void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
                               sj_dst_opt_log_fn log_fn)
 {
   LARGE_INTEGER freq;
-  int opt1_adj = 0, opt1_defer = 0, opt1_phys = 0;
-  int opt2_vis = 0;
   int opt3_pace = 0, opt3_phys_defer = 0;
-  int opt4_mul = 0, opt4_tr = 0;
-  int opt5_postupd = 0;
-  int opt6_jit_reset = 0;
   int opt7_bloom = 0;
   int opt8_uc = 0, opt8_bones = 0;
-  int opt9a_bt_sub = 0;
-  int want_opt1, want_opt2, want_opt3, want_opt4, want_opt5, want_opt6;
-  int want_opt7, want_opt8, want_opt9a;
+  int want_opt3, want_opt7, want_opt8;
   const char *budget_env;
-  const char *substeps_env;
 
   if (!exe_base || !is_client)
     return;
@@ -3648,36 +3031,15 @@ void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
 
   if (sj_opt_env_is_disabled("STARVEJIT_DST_ENGINE_OPT")) {
     if (g_opt_log)
-      g_opt_log("Client engine opts: disabled (STARVEJIT_DST_ENGINE_OPT=0)");
+      g_opt_log("Client render/net opts: disabled (STARVEJIT_DST_ENGINE_OPT=0)");
     return;
   }
 
   QueryPerformanceFrequency(&freq);
   g_qpc_freq = (freq.QuadPart > 0) ? (int64_t)freq.QuadPart : 10000000LL;
 
-  want_opt1 = !sj_opt_env_is_disabled("STARVEJIT_DST_BULLET_OPT");
-  want_opt2 = !sj_opt_env_is_disabled("STARVEJIT_DST_CLIENT_VIS_OPT");
-  want_opt4 = !sj_opt_env_is_disabled("STARVEJIT_DST_MAT4_OPT");
-  want_opt5 = !sj_opt_env_is_disabled("STARVEJIT_DST_POSTUPDATE_OPT");
-#ifdef STARVEJIT_HAS_JIT_FRAME_BUDGET
-  want_opt6 = !sj_opt_env_is_disabled("STARVEJIT_DST_JIT_FRAME_BUDGET");
-#else
-  want_opt6 = 0;
-#endif
   want_opt7 = !sj_opt_env_is_disabled("STARVEJIT_DST_OPT_BLOOM_CULL");
   want_opt8 = !sj_opt_env_is_disabled("STARVEJIT_DST_OPT_UNIFORM_CACHE");
-
-  g_bt_max_substeps = 1;
-  substeps_env = getenv("STARVEJIT_DST_BT_MAX_SUBSTEPS");
-  if (substeps_env && substeps_env[0] != '\0') {
-    char *endp = NULL;
-    long val = strtol(substeps_env, &endp, 10);
-    if (endp != substeps_env && val > 0 && val <= 16)
-      g_bt_max_substeps = (int)val;
-    else
-      g_bt_max_substeps = 0;
-  }
-  want_opt9a = (g_bt_max_substeps > 0);
 
   g_client_net_budget_ms = 5.0;
   budget_env = getenv("STARVEJIT_DST_CLIENT_NET_BUDGET_MS");
@@ -3691,34 +3053,20 @@ void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
   }
   want_opt3 = (g_client_net_budget_ms > 0.0);
 
-  if (want_opt1)
-    sj_install_opt1_bullet(&opt1_adj, &opt1_defer, &opt1_phys);
-  if (want_opt2)
-    opt2_vis = sj_install_opt2_client_vis();
-  if (want_opt3)
+  if (want_opt3) {
     opt3_pace = sj_install_opt3_net_pacing(&opt3_phys_defer);
-  if (want_opt4)
-    sj_install_opt4_mat4(&opt4_mul, &opt4_tr);
-  if (want_opt5)
-    opt5_postupd = sj_install_opt5_postupdate();
-#ifdef STARVEJIT_HAS_JIT_FRAME_BUDGET
-  if (want_opt6)
-    opt6_jit_reset = sj_install_opt6_jit_frame_reset();
-#else
-  (void)opt6_jit_reset;
-#endif
+    if (opt3_pace)
+      sj_dst_opt_win64_server_set_sim_gc_cb(sj_client_on_sim_update_gc);
+  }
   if (want_opt7)
     opt7_bloom = sj_install_opt7_bloom_cull();
   if (want_opt8)
     opt8_uc = sj_install_opt8_uniform_cache(&opt8_bones);
-  if (want_opt9a)
-    opt9a_bt_sub = sj_install_opt9a_bt_substeps();
 
   sj_opt_seal_island();
 
   if (g_opt_log) {
     char pace_buf[48];
-    char bt_sub_buf[24];
     if (!want_opt3)
       snprintf(pace_buf, sizeof(pace_buf), "OFF");
     else if (opt3_pace)
@@ -3727,28 +3075,10 @@ void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
     else
       snprintf(pace_buf, sizeof(pace_buf), "SKIP");
 
-    if (!want_opt9a)
-      snprintf(bt_sub_buf, sizeof(bt_sub_buf), "OFF");
-    else if (opt9a_bt_sub)
-      snprintf(bt_sub_buf, sizeof(bt_sub_buf), "%d", g_bt_max_substeps);
-    else
-      snprintf(bt_sub_buf, sizeof(bt_sub_buf), "SKIP");
-
-    g_opt_log("Client engine opts: Bullet(adj=%s,defer=%s,phys=%s,sub=%s) VisOpt=%s "
-              "NetPace=%s Mat4(mul=%s,tr=%s) PostUpd=%s JitReset=%s "
-              "BloomCull=%s UniformCache=%s%s",
-              !want_opt1 ? "OFF" : (opt1_adj     ? "ON" : "SKIP"),
-              !want_opt1 ? "OFF" : (opt1_defer   ? "ON" : "SKIP"),
-              !want_opt1 ? "OFF" : (opt1_phys    ? "ON" : "SKIP"),
-              bt_sub_buf,
-              !want_opt2 ? "OFF" : (opt2_vis     ? "ON" : "SKIP"),
+    g_opt_log("Client render/net opts: NetPace=%s BloomCull=%s UniformCache=%s%s",
               pace_buf,
-              !want_opt4 ? "OFF" : (opt4_mul     ? "ON" : "SKIP"),
-              !want_opt4 ? "OFF" : (opt4_tr      ? "ON" : "SKIP"),
-              !want_opt5 ? "OFF" : (opt5_postupd ? "ON" : "SKIP"),
-              !want_opt6 ? "OFF" : (opt6_jit_reset ? "ON" : "SKIP"),
-              !want_opt7 ? "OFF" : (opt7_bloom   ? "ON" : "SKIP"),
-              !want_opt8 ? "OFF" : (opt8_uc      ? "ON" : "SKIP"),
+              !want_opt7 ? "OFF" : (opt7_bloom ? "ON" : "SKIP"),
+              !want_opt8 ? "OFF" : (opt8_uc    ? "ON" : "SKIP"),
               (want_opt8 && opt8_uc && opt8_bones) ? "+BoneTrim" : "");
   }
 }
