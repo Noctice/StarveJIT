@@ -47,7 +47,9 @@
 
 ### Windows / Linux & Steam Deck（客户端 + 自建房）
 
-- **方式一（推荐）**：订阅并启用 [Steam 创意工坊伴生模组](https://steamcommunity.com/sharedfiles/filedetails/?id=3853257361)，在主菜单点击右下角版本号旁的 **StarveJIT** 文字，选择「打开下载页」，下载 `StarveJIT-*-win64-dst.zip`（或直接从 [Releases](https://github.com/f1sherb0y/StarveJIT/releases/latest) 下载），解压后运行：
+**从旧版更新** 请退出游戏和专服，再运行一次新版本的安装脚本。无需先卸载。Steam 更新工坊文件后，游戏目录中的引擎仍需手动更新。
+
+- **方式一（创意工坊本地安装）** 订阅 [StarveJIT](https://steamcommunity.com/sharedfiles/filedetails/?id=3853257361)，等待 Steam 下载完成，退出游戏。在对应 Steam 库的 `steamapps/workshop/content/322330/3853257361/` 下运行安装脚本。也可从 [Releases](https://github.com/f1sherb0y/StarveJIT/releases/latest) 下载 `StarveJIT-*-win64-dst.zip`，完整解压后使用同名脚本。重启游戏，启用伴生模组即可查看运行状态。
   - Windows：双击 `install_windows.bat`（支持自动识别自定义 Steam 库，未找到时可弹窗选择或拖入游戏目录；也可手动将压缩包内的 `dbghelp.dll` 和整个 `StarveJIT/` 目录复制到 `<游戏目录>/bin64/`；卸载：`uninstall_windows.bat`）
   - Linux / Steam Deck (Proton)：运行 `./install_proton.sh`（卸载：`./uninstall_proton.sh`）
 - **方式二（一行命令）**：

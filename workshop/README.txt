@@ -1,4 +1,4 @@
-StarveJIT v1.1.2 — Installation Guide / 安装说明
+StarveJIT v1.1.3 — Installation Guide / 安装说明
 
 故障上报默认开启。游戏或专服发生故障时，向 Sentry 发送未经隐私过滤的日志、Lua 局部变量、模组、硬件、运行数据，以及 Windows / Proton 小型转储或 Linux 调用栈。可能包含聊天、个人信息和内存片段。关闭可设置 STARVEJIT_REPORTS=0，Proton 启动选项使用 STARVEJIT_REPORTS=0 %command%。
 
@@ -8,6 +8,8 @@ https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
 ========================================================================
 
 [中文说明]
+等 Steam 下载完成并退出游戏。在 Steam 库目录打开 steamapps/workshop/content/322330/3853257361，直接运行对应脚本。
+
 本模组包含适用于《饥荒联机版》（Build 765779，64位）的原生加速文件：
 
 1. Windows 客户端 / 自建房 / 专用服：
@@ -27,6 +29,8 @@ https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
 ------------------------------------------------------------------------
 
 [English]
+After Steam finishes downloading, quit DST and run the script below from steamapps/workshop/content/322330/3853257361 in your Steam library.
+
 This mod bundles StarveJIT native binaries for Don't Starve Together
 (Build 765779, 64-bit):
 

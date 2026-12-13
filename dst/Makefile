@@ -53,7 +53,7 @@ $(WIN64_DIR)/sj_dst_opt_win64_server.o: sj_dst_opt_win64_server.c sj_dst_opt_win
 $(WIN64_DIR)/dbghelp_proxy_win64.o: dbghelp_proxy.S | $(WIN64_DIR)
 	$(WIN64_CC) -c -o $@ $<
 
-$(WIN64_DLL): $(WIN64_DIR)/sj_dst_inject_win64.o $(WIN64_DIR)/sj_dst_opt_win64.o $(WIN64_DIR)/sj_dst_opt_win64_server.o $(WIN64_DIR)/sj_dst_bindings_win64.o $(WIN64_DIR)/dbghelp_proxy_win64.o dbghelp.def $(WIN64_LIB_A)
+$(WIN64_DLL): Makefile $(WIN64_DIR)/sj_dst_inject_win64.o $(WIN64_DIR)/sj_dst_opt_win64.o $(WIN64_DIR)/sj_dst_opt_win64_server.o $(WIN64_DIR)/sj_dst_bindings_win64.o $(WIN64_DIR)/dbghelp_proxy_win64.o dbghelp.def $(WIN64_LIB_A)
 	$(WIN64_CC) -shared -o $@ \
 		$(WIN64_DIR)/sj_dst_inject_win64.o \
 		$(WIN64_DIR)/sj_dst_opt_win64.o \
@@ -62,7 +62,7 @@ $(WIN64_DLL): $(WIN64_DIR)/sj_dst_inject_win64.o $(WIN64_DIR)/sj_dst_opt_win64.o
 		$(WIN64_DIR)/dbghelp_proxy_win64.o \
 		dbghelp.def \
 		$(WIN64_LIB_A) \
-		-static-libgcc -Wl,--enable-stdcall-fixup,--build-id -lshell32 -lm
+		-static -static-libgcc -Wl,--enable-stdcall-fixup,--build-id -lshell32 -lm
 
 clean:
 	rm -f $(REPORT_DIR)/starvejit-reporter $(REPORT_DIR)/StarveJITReporter.exe

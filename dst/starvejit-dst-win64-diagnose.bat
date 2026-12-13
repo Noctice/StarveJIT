@@ -54,7 +54,7 @@ mkdir "%SJ_DIAG_WORK%" >nul 2>&1
 set "SJ_PS_DONE=%SJ_DIAG_WORK%\ps_done.flag"
 
 set "SJ_PS_EXE="
-where powershell.exe >nul 2>&1 && set "SJ_PS_EXE=powershell.exe"
+if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "SJ_PS_EXE=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
 if not defined SJ_PS_EXE (
     if exist "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" (
         set "SJ_PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -64,14 +64,12 @@ if not defined SJ_PS_EXE (
     where pwsh.exe >nul 2>&1 && set "SJ_PS_EXE=pwsh.exe"
 )
 
-set "SJ_EXIT=0"
-if defined SJ_PS_EXE (
-    "%SJ_PS_EXE%" -NoProfile -ExecutionPolicy Bypass -Command "$c=[IO.File]::ReadAllText($env:SJ_SELF,[Text.Encoding]::UTF8);$m='#__STARVEJIT_'+'PS__';$i=$c.LastIndexOf($m);if($i -ge 0){[scriptblock]::Create($c.Substring($i)).Invoke()}"
-    set "SJ_EXIT=%ERRORLEVEL%"
-)
-
+if not defined SJ_PS_EXE goto :basic
+"%SJ_PS_EXE%" -NoProfile -ExecutionPolicy Bypass -Command "$c=[IO.File]::ReadAllText($env:SJ_SELF,[Text.Encoding]::UTF8);$m='#__STARVEJIT_'+'PS__';$i=$c.LastIndexOf($m);if($i -ge 0){[scriptblock]::Create($c.Substring($i)).Invoke()}"
+set "SJ_EXIT=%ERRORLEVEL%"
 if exist "%SJ_PS_DONE%" goto :cleanup_and_exit
 
+:basic
 rem --- Pure-batch fallback if PowerShell is unavailable or blocked by policy ---
 echo StarveJIT - Basic diagnostics ^(PowerShell unavailable^)
 if not defined SJ_DIAG_NO_UPLOAD echo System details and logs will be uploaded to Sentry.
@@ -170,10 +168,10 @@ set "FB_SENV=production"
 if defined SENTRY_ENVIRONMENT set "FB_SENV=%SENTRY_ENVIRONMENT%"
 set "FB_URL=https://sentry.io/api/4512590054490112/envelope/"
 if defined SJ_DIAG_FB_URL set "FB_URL=%SJ_DIAG_FB_URL%"
-set "FB_AUTH=Sentry sentry_version=7, sentry_key=424d44c0c132cfd93d926effa825c44e, sentry_client=starvejit-diagnose/1.1.2"
+set "FB_AUTH=Sentry sentry_version=7, sentry_key=424d44c0c132cfd93d926effa825c44e, sentry_client=starvejit-diagnose/1.1.3"
 for %%F in ("%~1") do set "FB_LEN=%%~zF"
 echo var fso=new ActiveXObject("Scripting.FileSystemObject"),a=WScript.Arguments;> "%FB_JS%"
-echo var ev='{"event_id":"'+a.Item(0)+'","level":"warning","platform":"other","release":"starvejit@1.1.2","environment":"'+a.Item(1)+'","message":"StarveJIT Windows diagnosis - pure-batch fallback","tags":{"tool":"diagnose","dst.platform":"windows","primary_issue":"POWERSHELL_UNAVAILABLE"},"fingerprint":["StarveJITDiagnose","POWERSHELL_UNAVAILABLE"]}';>> "%FB_JS%"
+echo var ev='{"event_id":"'+a.Item(0)+'","level":"warning","platform":"other","release":"starvejit@1.1.3","environment":"'+a.Item(1)+'","message":"StarveJIT Windows diagnosis - pure-batch fallback","tags":{"tool":"diagnose","dst.platform":"windows","primary_issue":"POWERSHELL_UNAVAILABLE"},"fingerprint":["StarveJITDiagnose","POWERSHELL_UNAVAILABLE"]}';>> "%FB_JS%"
 echo var h='{"event_id":"'+a.Item(0)+'"}\n{"type":"event","length":'+ev.length+'}\n'+ev+'\n{"type":"attachment","filename":"diagnosis-report.txt","attachment_type":"event.attachment","content_type":"text/plain","length":'+a.Item(2)+'}\n';>> "%FB_JS%"
 echo var f=fso.CreateTextFile(a.Item(3),true,false);f.Write(h);f.Close();>> "%FB_JS%"
 echo var n=fso.CreateTextFile(a.Item(4),true,false);n.Write('\n');n.Close();>> "%FB_JS%"
@@ -193,7 +191,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$SJ_RELEASE = '1.1.2'
+$SJ_RELEASE = '1.1.3'
 $DEFAULT_DSN = 'https://424d44c0c132cfd93d926effa825c44e@sentry.io/4512590054490112'
 
 # Expected Steam Build 765779 Win64 PE fingerprints (matches dst/sj_dst_inject_win64.c)
@@ -420,6 +418,7 @@ function Read-PeInfo([string]$path, [bool]$scanStarveJit) {
         HasStarveJitMarker = $false
         EmbeddedStarveJitVer = ''
         EmbeddedDstTargets = ''
+        MinGWRuntime = ''
         Error = ''
     }
     if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $info }
@@ -484,6 +483,9 @@ function Read-PeInfo([string]$path, [bool]$scanStarveJit) {
             $ascii = [Text.Encoding]::ASCII.GetString($raw, 0, $got)
             if ($ascii.IndexOf('StarveJIT') -ge 0) {
                 $info.HasStarveJitMarker = $true
+                # DLL name in the import strings of dynamically linked MinGW builds.
+                $rt = [regex]::Match($ascii, '(?i)\x00(lib(?:winpthread-1|gcc_s_seh-1|stdc\+\+-6|ssp-0|gomp-1)\.dll)\x00')
+                if ($rt.Success) { $info.MinGWRuntime = $rt.Groups[1].Value }
                 $mv = [regex]::Match($ascii, 'StarveJIT ([0-9]+\.[0-9]+\.[0-9a-zA-Z._-]+)')
                 if ($mv.Success) { $info.EmbeddedStarveJitVer = $mv.Groups[1].Value }
                 $targets = New-Object System.Collections.Generic.List[string]
@@ -775,7 +777,7 @@ $primaryGpuDriver = if ($gpus.Count -gt 0) { $gpus[0].DriverVersion } else { '' 
 
 # Key System32 DLLs
 $sys32 = if ($env:SystemRoot) { Join-Sub $env:SystemRoot 'System32' } else { '' }
-$sysDllNames = @('dbghelp.dll', 'ucrtbase.dll', 'vcruntime140.dll', 'msvcp140.dll', 'kernel32.dll', 'ntdll.dll')
+$sysDllNames = @('dbghelp.dll', 'ucrtbase.dll', 'vcruntime140.dll', 'msvcp140.dll', 'xinput1_3.dll', 'd3dcompiler_43.dll', 'kernel32.dll', 'ntdll.dll')
 $sysDllReport = New-Object System.Collections.Generic.List[string]
 $sysDllVersions = @{}
 $sys32DbghelpPe = $null
@@ -1114,11 +1116,29 @@ if ($dstDir) {
         $dbghelpPe.AuthSig = Get-AuthSigStatus (Join-Path $bin64 'dbghelp.dll')
     }
 
+    if ($dbghelpStateTag -eq 'starvejit' -and $dbghelpPe.MinGWRuntime) {
+        $runtime = $dbghelpPe.MinGWRuntime
+        if (-not [IO.File]::Exists((Join-Path $bin64 $runtime)) -and
+            -not [IO.File]::Exists((Join-Path $sys32 $runtime))) {
+            Add-Issue 'DBGHELP_MINGW_RUNTIME' "The proxy references $runtime, absent from bin64 and System32. A missing runtime can prevent startup. Install the fixed standalone build." "当前 StarveJIT 依赖 $runtime，在 bin64 和 System32 均未找到。可能导致点击启动后没有窗口。请安装已静态链接的修复版。"
+        }
+    }
+    if ($clientPe.ValidPe -and $clientPe.MachineRaw -eq 0x8664) {
+        foreach ($dll in @('msvcp140.dll','vcruntime140.dll','xinput1_3.dll','d3dcompiler_43.dll')) {
+            if ($sysDllVersions[$dll] -ne 'missing' -or [IO.File]::Exists((Join-Path $bin64 $dll))) { continue }
+            if ($dll -match '^xinput|^d3dcompiler') {
+                Add-Issue 'DST_DIRECTX_RUNTIME' "Missing $dll in bin64 and System32. For graphics or startup errors run DXRedist\DXSETUP.exe from DST." "bin64 和 System32 未找到 $dll。若无法启动或初始化图形，请运行游戏目录下的 DXRedist\DXSETUP.exe。"
+            } else {
+                Add-Issue 'DST_VC_RUNTIME' "Missing $dll in bin64 and System32. Repair Microsoft Visual C++ v14 Redistributable (x64)." "bin64 和 System32 未找到 $dll。请修复微软 Visual C++ v14 运行库（x64）。"
+            }
+        }
+    }
+
     if ($dbghelpPe.Exists -and $dbghelpPe.ZoneId -match '^[34]$') {
         Add-Issue 'DBGHELP_MOTW_PRESENT' "bin64\dbghelp.dll has Windows Mark-of-the-Web (ZoneId=$($dbghelpPe.ZoneId)). This alone does not confirm a load failure." "bin64\dbghelp.dll 带有网络下载标记（Zone.Identifier），仅凭此标记无法确认加载失败。"
     }
 
-    if ($bin32DbghelpPe.Exists) {
+    if ($bin32DbghelpPe.Exists -and $bin32DbghelpPe.MachineRaw -eq 0x8664) {
         Add-Issue 'DBGHELP_IN_BIN32' "Found dbghelp.dll inside 32-bit bin\ folder (pe=$($bin32DbghelpPe.Machine), starvejit=$($bin32DbghelpPe.HasStarveJitMarker))! This breaks 32-bit DST!" "在 32 位 bin\ 目录中发现了 dbghelp.dll（架构 $($bin32DbghelpPe.Machine)），会导致 32 位饥荒直接闪退！"
     }
 
@@ -1376,16 +1396,16 @@ try {
     $hits = 0
     foreach ($ev in $evts) {
         $msg = [string]$ev.Message
-        if ($msg -match '(?i)dontstarve|starvejit|dbghelp\.dll') {
+        if ($msg -match '(?i)dontstarve|starvejit') {
             $hits++
             $werCrashFound = $true
             [void]$werSb.AppendLine("[$($ev.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ssZ'))] EventID=$($ev.Id) Provider=$($ev.ProviderName)")
             [void]$werSb.AppendLine($msg.Trim())
             [void]$werSb.AppendLine('------------------------------------------------------------')
             if (-not $werSummary -and $ev.Id -eq 1000) {
-                $mMod = [regex]::Match($msg, '(?:Faulting module name|错误模块名称)[:：]\s*([^\r\n,，]+)')
-                $mExc = [regex]::Match($msg, '(?:Exception code|异常代码)[:：]\s*(0x[0-9a-fA-F]+)')
-                $mOff = [regex]::Match($msg, '(?:Fault offset|错误偏移量)[:：]\s*(0x[0-9a-fA-F]+)')
+                $mMod = [regex]::Match($msg, '(?:Faulting module name|错误模块名称|故障模块名称)\s*[:：]\s*([^\r\n,，]+)')
+                $mExc = [regex]::Match($msg, '(?:Exception code|异常代码)\s*[:：]\s*(0x[0-9a-fA-F]+)')
+                $mOff = [regex]::Match($msg, '(?:Fault offset|错误偏移量|故障偏移量)\s*[:：]\s*(0x[0-9a-fA-F]+)')
                 $werSummary = "mod=$(if($mMod.Success){$mMod.Groups[1].Value.Trim()}else{'?'}) code=$(if($mExc.Success){$mExc.Groups[1].Value}else{'?'}) off=$(if($mOff.Success){$mOff.Groups[1].Value}else{'?'})"
             }
             if ($hits -ge 15) { break }
@@ -1394,13 +1414,16 @@ try {
 } catch {
     # Fallback to wevtutil.exe (Win7 / PS2 compatibility)
     try {
-        $wOut = & wevtutil.exe qe Application '/q:*[System[(EventID=1000 or EventID=1001)]]' /c:25 /rd:true /f:text 2>$null
+        $wOut = & wevtutil.exe qe Application '/q:*[System[(EventID=1000 or EventID=1001) and TimeCreated[timediff(@SystemTime) <= 1209600000]]]' /c:25 /rd:true /f:xml /e:Events 2>$null
         if ($wOut) {
-            $joined = ($wOut -join "`r`n")
-            if ($joined -match '(?i)dontstarve|starvejit|dbghelp\.dll') {
-                $werCrashFound = $true
-                [void]$werSb.AppendLine('=== wevtutil Application Events ===')
-                [void]$werSb.AppendLine($joined.Substring(0, [Math]::Min($joined.Length, 48000)))
+            # XML keeps event boundaries independent of the Windows display language.
+            $events = [xml]($wOut -join "`n")
+            foreach ($item in $events.Events.Event) {
+                $body = $item.EventData.InnerText
+                if ($body -match '(?i)dontstarve|starvejit') {
+                    $werCrashFound = $true
+                    [void]$werSb.AppendLine($body.Substring(0, [Math]::Min($body.Length, 1800)))
+                }
             }
         }
     } catch {}

@@ -848,7 +848,7 @@ static const SjWin64EngineRvas g_sj_win64_rvas_cli_765779 = {
   /* spatial: Phase 2 — Opts 7/8/26/29: SpatialHash, cTagSet & FindEntities v5.5 */
   {
     0x120610UL, /* query_cached */
-    0x122040UL, /* query_raw */
+    0x120330UL, /* query_raw */
     0x119690UL, /* cell_circle */
     0x11fd40UL, /* vis_cached */
     0x11fc10UL, /* vis_raw */

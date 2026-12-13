@@ -102,6 +102,23 @@ BIN64_DIR="$DST_DIR/bin64"
 TARGET_DLL="$BIN64_DIR/dbghelp.dll"
 USER_REG="${COMPAT_DIR:+$COMPAT_DIR/pfx/user.reg}"
 
+is_starvejit_proxy() {
+    grep -aFq '[StarveJIT pid=' "$1" && grep -aFq 'Lua 5.1 C API entrypoints redirected' "$1"
+}
+
+if ! is_starvejit_proxy "$PROXY_DLL"; then
+    echo "Not a StarveJIT Win64 DLL: $PROXY_DLL" >&2
+    exit 1
+fi
+if [[ -f "$TARGET_DLL" ]] && ! is_starvejit_proxy "$TARGET_DLL"; then
+    if [[ -e "$TARGET_DLL.bak" ]]; then
+        echo "Both $TARGET_DLL and its backup exist. Neither was overwritten." >&2
+        exit 1
+    fi
+    cp -a "$TARGET_DLL" "$TARGET_DLL.bak"
+    echo "Backed up existing $TARGET_DLL -> $TARGET_DLL.bak"
+fi
+
 REPORT_SRC="$(dirname "$PROXY_DLL")/StarveJIT"
 REPORT_DEST="$BIN64_DIR/StarveJIT"
 if [[ -f "$REPORT_SRC/reporter.version" ]]; then
@@ -114,14 +131,6 @@ if [[ -f "$REPORT_SRC/reporter.version" ]]; then
     echo "Crash reports (logs, Lua locals, telemetry and minidumps) are on by default."
     echo "Disable in Steam Launch Options: STARVEJIT_REPORTS=0 %command%"
     echo "默认上报故障日志、Lua 局部变量、运行数据和小型转储。关闭方式见上方启动参数。"
-fi
-
-# Non-destructive check: back up any pre-existing non-StarveJIT dbghelp.dll
-if [ -f "$TARGET_DLL" ] && ! grep -qa "StarveJIT" "$TARGET_DLL" 2>/dev/null; then
-    if [ ! -f "$TARGET_DLL.bak" ]; then
-        cp -a "$TARGET_DLL" "$TARGET_DLL.bak"
-        echo "Backed up existing $TARGET_DLL -> $TARGET_DLL.bak"
-    fi
 fi
 
 cp -f "$PROXY_DLL" "$TARGET_DLL"

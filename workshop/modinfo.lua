@@ -15,7 +15,7 @@ end
 
 name = "StarveJIT"
 author = "f1sherb0y"
-version = "1.1.2"
+version = "1.1.3"
 forumthread = ""
 api_version = 10
 
@@ -33,7 +33,7 @@ icon_atlas = "modicon.xml"
 icon = "modicon.tex"
 
 description = T([[
-StarveJIT v1.1.2 — Performance engine for Don't Starve Together (Build 765779, 64-bit).
+StarveJIT v1.1.3 — Performance engine for Don't Starve Together (Build 765779, 64-bit).
 
 Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, mods, hardware, telemetry and Windows/Proton minidumps or Linux stacks on faults. These may include chat, personal data and memory fragments. Set STARVEJIT_REPORTS=0 to disable. On Proton use STARVEJIT_REPORTS=0 %command% in Steam Launch Options.
 
@@ -42,13 +42,13 @@ Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, m
 - Single install accelerates both the Client and Self-Hosted worlds (Master + Caves); safely falls back to Vanilla after game updates
 
 Setup:
-1. Enable this mod in Client Mods and click the "StarveJIT" text at the bottom-right of the Main Menu -> "Open Downloads"
-2. Download StarveJIT-*-win64-dst.zip, extract it, and run install_windows.bat (Linux / Steam Deck: ./install_proton.sh; or copy dbghelp.dll and the StarveJIT/ folder into <DST>/bin64/)
-3. Restart 64-bit Don't Starve Together
+1. Quit DST. Open steamapps/workshop/content/322330/3853257361 in your Steam library or extract the full win64-dst ZIP from GitHub Releases.
+2. Run install_windows.bat (Proton: ./install_proton.sh). Run it again after updates. No need to uninstall first.
+3. Start 64-bit DST and enable this client mod to see the engine version.
 
 Source: https://github.com/f1sherb0y/StarveJIT
 ]], [[
-StarveJIT v1.1.2 —— 《饥荒联机版》（Build 765779，64位）性能优化引擎。
+StarveJIT v1.1.3 —— 《饥荒联机版》（Build 765779，64位）性能优化引擎。
 
 故障上报默认开启。游戏或专服发生故障时，向 Sentry 发送未经隐私过滤的日志、Lua 局部变量、模组、硬件、运行数据，以及 Windows / Proton 小型转储或 Linux 调用栈。可能包含聊天、个人信息和内存片段。关闭可设置 STARVEJIT_REPORTS=0，Proton 启动选项使用 STARVEJIT_REPORTS=0 %command%。
 
@@ -57,13 +57,13 @@ StarveJIT v1.1.2 —— 《饥荒联机版》（Build 765779，64位）性能优
 - 单次安装同时作用于客户端与自建房（地上 + 洞穴），游戏更新后自动回退原版
 
 安装步骤：
-1. 在客户端模组中启用本模组，点击主菜单右下角「StarveJIT」文字 →「打开下载页」
-2. 下载 StarveJIT-*-win64-dst.zip，解压后运行 install_windows.bat（Linux / Steam Deck 运行 ./install_proton.sh；或手动将 dbghelp.dll 和 StarveJIT/ 文件夹复制到游戏 bin64/ 目录）
-3. 重启 64 位游戏即可生效
+1. 退出游戏，打开 Steam 库下的 steamapps/workshop/content/322330/3853257361，或完整解压 GitHub 发布页的 win64-dst 压缩包。
+2. 运行 install_windows.bat（Proton 用 ./install_proton.sh）。更新后需再运行一次，无需先卸载。
+3. 启动 64 位游戏，启用本模组查看引擎版本。
 
 开源地址：https://github.com/f1sherb0y/StarveJIT
 ]], [[
-StarveJIT v1.1.2 —— 《饑荒聯機版》（Build 765779，64位元）效能最佳化引擎。
+StarveJIT v1.1.3 —— 《饑荒聯機版》（Build 765779，64位元）效能最佳化引擎。
 
 故障上報預設開啟。故障時向 Sentry 傳送未過濾的日誌、Lua 區域變數、模組、硬體、執行資料，以及 Windows / Proton 小型傾印或 Linux 呼叫堆疊，可能包含個人資訊。設定 STARVEJIT_REPORTS=0 關閉。Proton 啟動選項設為 STARVEJIT_REPORTS=0 %command%。
 
@@ -72,13 +72,13 @@ StarveJIT v1.1.2 —— 《饑荒聯機版》（Build 765779，64位元）效能
 - 單次安裝同時作用於用戶端與自建房（地上 + 洞穴），遊戲更新後自動回退原版
 
 安裝步驟：
-1. 於用戶端模組中啟用本模組，點擊主選單右下角「StarveJIT」文字 →「開啟下載頁」
-2. 下載 StarveJIT-*-win64-dst.zip，解壓縮後執行 install_windows.bat（Linux / Steam Deck 執行 ./install_proton.sh；或手動將 dbghelp.dll 和 StarveJIT/ 資料夾複製到遊戲 bin64/ 目錄）
-3. 重啟 64 位元遊戲即可生效
+1. 結束遊戲，開啟 Steam 收藏庫中的 steamapps/workshop/content/322330/3853257361，或完整解壓縮 GitHub 發布頁的 win64-dst 壓縮檔。
+2. 執行 install_windows.bat（Proton 用 ./install_proton.sh）。更新後請再執行一次，無需先移除。
+3. 啟動 64 位元遊戲，啟用本模組查看引擎版本。
 
 開源位址：https://github.com/f1sherb0y/StarveJIT
 ]], [[
-StarveJIT v1.1.2 — Don't Starve Together (Build 765779, 64-bit) 성능 최적화 엔진.
+StarveJIT v1.1.3 — Don't Starve Together (Build 765779, 64-bit) 성능 최적화 엔진.
 
 오류 보고는 기본적으로 활성화됩니다. 오류 발생 시 필터링하지 않은 로그, Lua 지역 변수, 모드, 하드웨어, 실행 정보 및 Windows / Proton 미니덤프 또는 Linux 호출 스택을 Sentry에 보냅니다. 개인정보가 포함될 수 있습니다. 끄려면 STARVEJIT_REPORTS=0을 설정하세요. Proton 시작 옵션은 STARVEJIT_REPORTS=0 %command%입니다.
 
@@ -87,9 +87,9 @@ StarveJIT v1.1.2 — Don't Starve Together (Build 765779, 64-bit) 성능 최적�
 - 한 번의 설치로 클라이언트와 로컬 호스트(지상 + 동굴)에 모두 적용되며, 게임 업데이트 시 자동으로 원판으로 복귀합니다
 
 설치 방법:
-1. 클라이언트 모드에서 활성화 후 메인 메뉴 오른쪽 아래 "StarveJIT" 문구 클릭 → "다운로드 페이지"
-2. StarveJIT-*-win64-dst.zip을 받아 압축 해제 후 install_windows.bat 실행 (Linux / Steam Deck: ./install_proton.sh, 또는 dbghelp.dll과 StarveJIT/ 폴더를 게임 bin64/ 폴더에 직접 복사)
-3. 64비트 DST 재시작
+1. DST를 종료하고 Steam 라이브러리에서 steamapps/workshop/content/322330/3853257361 폴더를 열거나 GitHub에서 받은 win64-dst ZIP 파일의 압축을 푸세요.
+2. install_windows.bat (Proton: ./install_proton.sh)을 실행하세요. 업데이트 후에도 제거할 필요 없이 다시 실행하세요.
+3. 64비트 DST에서 이 모드를 켜고 엔진 버전을 확인하세요.
 
 소스 코드: https://github.com/f1sherb0y/StarveJIT
 ]])

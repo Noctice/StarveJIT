@@ -28,9 +28,9 @@ START = """[00:00:00]: Version: 765779
 [00:00:00]: Steam AppBuildID: 27075228
 [00:00:00]: Loading mod: workshop-2130351510 (Auto Refuel) Version:25-6-24
 [00:00:00]: Loading mod: InventoryLocal (本地模组) Version:dev-测试
-[00:00:00]: Loading mod: workshop-3853257361 (StarveJIT) Version:1.1.2
+[00:00:00]: Loading mod: workshop-3853257361 (StarveJIT) Version:1.1.3
 [00:00:01]: Loading mod: workshop-1234567890 (Name @ α) Version:1.2.3
-[00:00:01]: [StarveJIT] Active: StarveJIT 1.1.2 (Windows/x64, JIT=ON, DST build=765779, companion=1.1.2)
+[00:00:01]: [StarveJIT] Active: StarveJIT 1.1.3 (Windows/x64, JIT=ON, DST build=765779, companion=1.1.3)
 [00:00:01]: Threaded Renderer: ENABLED
 [00:00:01]: GL_RENDERER: Test GPU 123
 [00:00:01]: ordinary unclassified diagnostic
@@ -155,7 +155,7 @@ class TestDiagnose(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines()[-1], ("诊断编号: " + event["event_id"]).encode())
         self.assertEqual(event["extra"]["user_note"], "诊断 test")
         self.assertEqual(event["contexts"]["diagnose"]["loaded_mod_count"], 4)
-        self.assertEqual(event["contexts"]["versions"]["starvejit_log_companion"], "1.1.2")
+        self.assertEqual(event["contexts"]["versions"]["starvejit_log_companion"], "1.1.3")
         self.assertTrue(files["diagnosis-report.txt"] == report.read_bytes())
         self.assertTrue(b"intermediate log lines omitted" in files["client_log.txt"])
         for marker in (b"SECRET_URL", b"SECRET_CHAT", b"76561199999999999"):
@@ -353,7 +353,7 @@ class TestReporter(unittest.TestCase):
         tags=e["tags"]
         self.assertEqual(tags["dst.build"],"765779")
         self.assertEqual(tags["dst.role"],ROLE)
-        self.assertEqual(tags["companion"],"1.1.2")
+        self.assertEqual(tags["companion"],"1.1.3")
         self.assertEqual(tags["dst.platform"],"proton" if WINE else "windows" if WINDOWS else "linux")
         self.assertNotIn("steam.build", tags)
         c=e["contexts"]

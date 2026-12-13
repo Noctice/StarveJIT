@@ -1,4 +1,14 @@
 # Sourced by both packagers. Never ship a fixture executable or a partial helper.
+check_windows_imports() {
+    local file="$1" imports
+    imports="$("${WIN64_OBJDUMP:-x86_64-w64-mingw32-objdump}" -p "$file" |
+        awk '/DLL Name:/ { print tolower($3) }')" || return 1
+    if [[ -z "$imports" ]] || grep -Eq '^(libwinpthread|libgcc_s|libstdc\+\+|libssp|libgomp)[^/]*\.dll$' <<<"$imports"; then
+        printf 'Invalid or non-standalone Win64 binary %s\nImports:\n%s\n' "$file" "$imports" >&2
+        return 1
+    fi
+}
+
 stage_reporter() {
     local target="$1" version="$2" platform="$3" source_dir exe
     case "$platform" in
@@ -16,6 +26,7 @@ stage_reporter() {
         echo "Invalid $platform reporter for $version. Build the production reporter before packaging." >&2
         return 1
     fi
+    if [[ "$platform" == win64 ]]; then check_windows_imports "$source_dir/$exe" || return 1; fi
     mkdir -p "$target/StarveJIT"
     install -m 755 "$source_dir/$exe" "$target/StarveJIT/"
     install -m 644 "$source_dir"/{dsn.txt,reporter.version} "$target/StarveJIT/"

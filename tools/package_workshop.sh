@@ -44,6 +44,8 @@ else
 fi
 
 WIN64_DLL="$ROOT_DIR/lib/win64/dbghelp.dll"
+source "$SCRIPT_DIR/stage_reporter.sh"
+check_windows_imports "$WIN64_DLL"
 
 for req in "$WIN64_DLL" "$LINUX_VM_SO" "$LINUX_DST_SO"; do
     if [[ ! -f "$req" ]]; then
@@ -72,10 +74,10 @@ fi
 
 # Bundled Win64 proxy DLL + native Windows & Proton installers
 cp -f "$WIN64_DLL" "$OUT_DIR/bin64/dbghelp.dll"
-source "$SCRIPT_DIR/stage_reporter.sh"
 version="$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/workshop/modinfo.lua")"
 stage_reporter "$OUT_DIR/bin64" "$version" win64
 stage_reporter "$OUT_DIR/linux64" "$version" linux
+cp -f "$ROOT_DIR/tools/install.ps1" "$OUT_DIR/install.ps1"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install.bat" "$OUT_DIR/install_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall.bat" "$OUT_DIR/uninstall_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-diagnose.bat" "$OUT_DIR/diagnose_windows.bat"
@@ -93,7 +95,7 @@ chmod +x "$OUT_DIR/linux64/starvejit-dst-launch"
 (
     cd "$OUT_DIR"
     sha256sum \
-        diagnose_windows.bat \
+        install.ps1 install_windows.bat uninstall_windows.bat diagnose_windows.bat \
         bin64/dbghelp.dll \
         linux64/libstarvejit.so \
         linux64/libstarvejit_dst.so > SHA256SUMS.txt

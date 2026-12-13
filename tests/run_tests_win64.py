@@ -65,6 +65,7 @@ WINE = find_wine()
 def wine_env():
     env = os.environ.copy()
     env["WINEDEBUG"] = "-all"
+    env["STARVEJIT_REPORTS"] = "0"
     env.setdefault("DISPLAY", "")
     return env
 
@@ -321,6 +322,27 @@ def test_install_uninstall_scripts():
         assert '"winmm"="native"' in after_un, f"uninstall wiped winmm:\n{after_un}"
         assert 'dontstarve_dedicated_server_nullrenderer_x64.exe' not in after_un, f"uninstall left empty server section:\n{after_un}"
         assert '"foo"="bar"' in after_un
+        # A third-party proxy must survive an upgrade and repeated removal.
+        dll = os.path.join(dst_dir, "bin64", "dbghelp.dll")
+        original = b"other DLL with a reference to StarveJIT"
+        with open(dll, "wb") as f:
+            f.write(original)
+        run([UNINSTALL_SH, dst_dir, compat_dir])
+        assert open(dll, "rb").read() == original
+        os.remove(reg_path + ".starvejit.bak")
+        with open(reg_path, "w") as f:
+            f.write(orig_reg.replace('"winmm"', '"dbghelp"="builtin"\n"winmm"'))
+        run([INSTALL_SH, dst_dir, compat_dir])
+        run([INSTALL_SH, dst_dir, compat_dir])
+        run([UNINSTALL_SH, dst_dir, compat_dir])
+        run([UNINSTALL_SH, dst_dir, compat_dir])
+        assert open(dll, "rb").read() == original
+        assert '"dbghelp"="builtin"' in open(reg_path).read()
+        with open(dll + ".bak", "wb") as f:
+            f.write(b"older backup")
+        assert capture([INSTALL_SH, dst_dir, compat_dir], os.environ, 30).returncode != 0
+        assert open(dll, "rb").read() == original
+        assert open(dll + ".bak", "rb").read() == b"older backup"
     print("  [PASS] Win64 install/uninstall scripts (preserves existing DllOverrides, idempotent, clean removal)")
 
 

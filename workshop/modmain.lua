@@ -1,7 +1,7 @@
 -- StarveJIT Steam Workshop Companion Mod
 -- Detects StarveJIT runtime status, compares the loaded engine with the companion,
 -- applies optional client JIT mode toggle, and shows a clickable Main Menu status badge
--- with a 1-click download link (no manual Workshop folder hunting required).
+-- with Workshop installation instructions and a fallback download link.
 
 local G = GLOBAL
 local rawget = G.rawget
@@ -303,12 +303,12 @@ if SHOW_MENU_BADGE then
                     )
                 end
                 body = body .. "\n\n" .. L(
-                    "Download StarveJIT-*-win64-dst.zip from GitHub.\nQuit DST, extract the ZIP and run install_windows.bat\n(Proton: ./install_proton.sh). Restart DST.",
-                    "前往 GitHub 下载 StarveJIT-*-win64-dst.zip。\n退出游戏，解压后运行 install_windows.bat\n（Proton 请运行 ./install_proton.sh），再启动游戏。",
-                    "前往 GitHub 下載 StarveJIT-*-win64-dst.zip。\n退出遊戲，解壓縮後執行 install_windows.bat\n（Proton 請執行 ./install_proton.sh），再啟動遊戲。",
-                    "GitHub에서 StarveJIT-*-win64-dst.zip을 받으세요.\n게임 종료 후 압축을 풀고 install_windows.bat을 실행한 뒤\n(Proton: ./install_proton.sh) 게임을 재시작하세요."
+                    "Quit DST and open your Steam library folder.\nsteamapps/workshop/content/322330/3853257361\nRun install_windows.bat (Proton: ./install_proton.sh).\nRestart DST. If files are missing, use the ZIP below.",
+                    "退出游戏，在 Steam 库目录打开以下文件夹\nsteamapps/workshop/content/322330/3853257361\n运行 install_windows.bat（Proton 用 ./install_proton.sh）\n再启动游戏。缺少文件时可从下方下载压缩包。",
+                    "退出遊戲，在 Steam 收藏庫目錄開啟以下資料夾\nsteamapps/workshop/content/322330/3853257361\n執行 install_windows.bat（Proton 用 ./install_proton.sh）\n再啟動遊戲。缺少檔案時可從下方下載壓縮檔。",
+                    "게임을 종료하고 Steam 라이브러리 폴더를 여세요.\nsteamapps/workshop/content/322330/3853257361\ninstall_windows.bat (Proton: ./install_proton.sh) 실행 후\n게임을 다시 시작하세요. 파일이 없으면 ZIP을 받으세요."
                 )
-                primary_text = L("Open Downloads", "打开下载页", "開啟下載頁", "다운로드 페이지")
+                primary_text = L("Download ZIP", "备用下载", "備用下載", "ZIP 다운로드")
                 primary_url = RELEASES_URL
             end
 

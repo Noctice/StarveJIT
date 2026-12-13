@@ -8,7 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="v1.1.2"
+VERSION="v1.1.3"
 PGO_DIR=""
 OUT_DIR=""
 
@@ -55,7 +55,10 @@ else
 fi
 
 WIN64_DLL="$ROOT_DIR/lib/win64/dbghelp.dll"
+source "$SCRIPT_DIR/stage_reporter.sh"
+check_windows_imports "$WIN64_DLL"
 WIN64_EXE="$ROOT_DIR/bin/starvejit.exe"
+check_windows_imports "$WIN64_EXE"
 
 for req in "$LINUX_VM_SO" "$LINUX_DST_SO" "$LINUX_BIN" "$WIN64_DLL" "$WIN64_EXE"; do
     if [[ ! -f "$req" ]]; then
@@ -76,8 +79,8 @@ W_NAME="StarveJIT-${VERSION}-win64-dst"
 W_DIR="$STAGE_DIR/$W_NAME"
 mkdir -p "$W_DIR"
 cp -f "$WIN64_DLL" "$W_DIR/dbghelp.dll"
-source "$SCRIPT_DIR/stage_reporter.sh"
 stage_reporter "$W_DIR" "${VERSION#v}" win64
+cp -f "$ROOT_DIR/tools/install.ps1" "$W_DIR/install.ps1"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install.bat" "$W_DIR/install_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall.bat" "$W_DIR/uninstall_windows.bat"
 # Keep the direct download and bundled copy identical.

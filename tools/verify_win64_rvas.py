@@ -5,10 +5,10 @@ StarveJIT Win64 Dual-Profile RVA Verifier (Build 765779)
 Reads BOTH build 765779 Win64 DST executables:
   - dontstarve_dedicated_server_nullrenderer_x64.exe
   - dontstarve_steam_x64.exe
-and verifies 100% of every RVA in dst/sj_dst_win64_rvas.h:
+and checks the RVAs in dst/sj_dst_win64_rvas.h:
   1. PE64 header identity (TimeDateStamp, SizeOfImage, EntryPoint)
   2. Exact PE section placement (.text / .rdata / .data) & zero RVA collisions
-  3. Exact server-profile parity with dst/sj_dst_opt_win64_server.c defines
+  3. Profile field references in dst/sj_dst_opt_win64_server.c
   4. Prologue byte verification for all hooked/verified functions & mid-function
      patch sites (including explicit client KLEI_ASSERT prologue checks)
   5. Cross-EXE .pdata function boundary & normalized instruction fingerprint
@@ -16,13 +16,14 @@ and verifies 100% of every RVA in dst/sj_dst_win64_rvas.h:
   6. Vtable slot integrity (Bullet, Component, NetVar) & constant/IAT/global
      value checks (including NetworkProxy IsDedicated/GetIsHosting semantics)
   7. All 33 Luna<T>::RegType[] NULL-terminated 24-byte tables (18 proxy + 15
-     net_*) + resolution of all 230 SRV_RVA_REG_* method names on BOTH EXEs.
+     net_*) + resolution of the dynamic Luna method names on BOTH EXEs.
 
 Exits 0 only if 100% of checks pass with zero errors.
 """
 
 import argparse
 import concurrent.futures
+import difflib
 import os
 import re
 import struct
@@ -121,16 +122,34 @@ class PE64:
             self.sec_map[nm] = (va, vsz, roff, rsz)
 
         self.fn_bounds = {}
+        parents = {}
         self.fn_starts = []
         if ".pdata" in self.sec_map:
             va, vsz, roff, rsz = self.sec_map[".pdata"]
             for off in range(roff, roff + min(vsz, rsz) - 11, 12):
-                beg, end, _ = struct.unpack_from("<III", self.data, off)
+                beg, end, unwind = struct.unpack_from("<III", self.data, off)
                 if beg == 0:
                     break
                 self.fn_bounds[beg] = end
                 self.fn_starts.append(beg)
+                # MSVC splits one function into several RUNTIME_FUNCTION
+                # entries. UNW_FLAG_CHAININFO points back to the parent.
+                header = self.read_rva(unwind, 4)
+                if header and header[0] & (4 << 3):
+                    chain = unwind + 4 + ((header[2] + 1) & ~1) * 2
+                    parents[beg] = struct.unpack("<I", self.read_rva(chain, 4))[0]
         self.fn_starts.sort()
+        # Keep the original fragment map for address lookups. For disassembly
+        # only join adjacent fragments with the same primary entry.
+        self.fn_ends = {}
+        for beg in self.fn_starts:
+            root = beg
+            while root in parents and parents[root] < root:
+                root = parents[root]
+            if self.fn_ends.get(root) == beg:
+                self.fn_ends[root] = self.fn_bounds[beg]
+            else:
+                self.fn_ends[beg] = self.fn_bounds[beg]
 
     def sec_of_rva(self, rva):
         for nm, va, vsz, roff, rsz in self.secs:
@@ -183,7 +202,7 @@ class PE64:
         return None
 
     def disasm_norm(self, rva, max_sz=0x400):
-        end = self.fn_bounds.get(rva, rva + min(max_sz, 0x80))
+        end = self.fn_ends.get(rva, rva + min(max_sz, 0x80))
         end = min(end, rva + max_sz)
         if end <= rva:
             end = rva + 0x40
@@ -215,11 +234,20 @@ class PE64:
 def similarity(a, b):
     if not a or not b:
         return 0.0
-    sa, sb = set(a), set(b)
-    jacc = len(sa & sb) / max(1, len(sa | sb))
-    m = min(len(a), len(b))
-    eq = sum(1 for i in range(m) if a[i] == b[i]) / max(len(a), len(b))
-    return 0.5 * jacc + 0.5 * eq
+    # Alignment survives client-only assertion blocks in the middle of a
+    # function. Repeated instructions (e.g. register moves) still matter.
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+def named_calls(pe, profile, instructions):
+    """Keep call identities that address normalization would otherwise lose."""
+    names = {pe.img_base + v: k for k, v in profile.items() if v and k not in NON_RVA_FIELDS}
+    result = []
+    for ins in instructions:
+        target = re.fullmatch(r"(?:call|jmp) 0x([0-9a-f]+)", ins)
+        if target and int(target[1], 16) in names:
+            result.append(names[int(target[1], 16)])
+    return result
 
 
 def parse_rva_header(hdr_path):
@@ -330,38 +358,71 @@ def parse_rva_header(hdr_path):
     return (srv_s, srv_l), (cli_s, cli_l)
 
 
-def parse_srv_c_metadata(srv_c_path):
-    """Extract all SRV_RVA_* defines & sig_* byte arrays from sj_dst_opt_win64_server.c."""
+def parse_srv_c_metadata(srv_c_path, header_path):
+    """Read the same profile fields, expected bytes and masks as the installer."""
     with open(srv_c_path) as f:
-        src = f.read()
-    defs = {}
-    for m in re.finditer(r"#define\s+(SRV_RVA_\w+)\s+(0x[0-9a-fA-F]+)UL", src):
-        defs[m.group(1)] = int(m.group(2), 16)
+        src = re.sub(r"/\*.*?\*/|//[^\n]*", "", f.read(), flags=re.S)
+    with open(header_path) as f:
+        indices = {name: int(idx) for name, idx in re.findall(
+            r"(SJ_WIN64_LUNA_\w+)\s*=\s*(\d+)", f.read()
+        )}
+    refs = set(re.findall(r"g_srv_rvas->(\w+\.\w+)", src))
+    specs = re.findall(r'\{\s*(SJ_WIN64_LUNA_\w+)\s*,\s*"([^"]+)"', src)
+    fast = re.findall(r'luna\[(SJ_WIN64_LUNA_\w+)\]\.reg_table_rva\s*,\s*"([^"]+)"', src)
+    methods = {(indices[name], method) for name, method in specs + fast}
+    if not refs or not specs or not fast:
+        raise ValueError("No profile references, direct bridge specs or fast Luna lookups found")
 
-    # Extract static const uint8_t sig_xxx[...] = { ... };
-    sigs = {}
+    # A signature name may be reused in another function. Bind each reference
+    # to the last preceding definition, including client/server conditionals.
+    arrays = {}
     for m in re.finditer(
-        r"static\s+const\s+uint8_t\s+(sig_\w+)\s*\[\s*\d*\s*\]\s*=\s*\{([^}]+)\}",
-        src,
-        re.S,
-    ):
-        name = m.group(1)
-        bs = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", m.group(2)))
-        sigs.setdefault(name, []).append((m.start(), bs))
-
-    # Map each hooked/verified SRV_RVA_* to its nearest preceding sig_* array
-    rva_sigs = {}
-    for m in re.finditer(
-        r"sj_srv_(?:install_detour|verify_bytes|patch_bytes|install_jmp)\s*\(\s*"
-        r"(SRV_RVA_\w+)\s*,\s*(sig_\w+)",
+        r"static\s+const\s+uint8_t\s+((?:sig|mask)_\w+)\s*\[\s*\d*\s*\]\s*=\s*\{([^}]+)\}",
         src,
     ):
-        rva_nm, sig_nm = m.group(1), m.group(2)
-        pos = m.start()
-        cands = [bs for spos, bs in sigs.get(sig_nm, []) if spos < pos]
-        if cands:
-            rva_sigs[defs[rva_nm]] = (rva_nm, sig_nm, cands[-1])
-    return defs, rva_sigs
+        data = bytes(int(b.strip(), 0) for b in m[2].split(",") if b.strip())
+        arrays.setdefault(m[1], []).append((m.start(), data))
+    for m in re.finditer(
+        r"\*(sig_\w+)\s*=\s*g_srv_rvas->is_client\s*\?\s*(sig_\w+)\s*:\s*(sig_\w+)", src
+    ):
+        name, cli, srv = m.groups()
+        arrays.setdefault(name, []).append((m.start(), (arrays[srv][-1][1], arrays[cli][-1][1])))
+    signatures = {}
+    for m in re.finditer(
+        r"sj_srv_(?:install_detour|verify_bytes|patch_bytes)(?:_masked)?\(\s*"
+        r"g_srv_rvas->(\w+\.\w+)\s*,\s*(sig_\w+)\s*,\s*(?:(mask_\w+)\s*,\s*)?"
+        r"(sizeof\(\w+\)|\d+)", src,
+    ):
+        field, sig, mask, length = m.groups()
+
+        def lookup(name):
+            return max((pos, data) for pos, data in arrays[name] if pos < m.start())[1]
+
+        expected = lookup(sig)
+        server, client = expected if isinstance(expected, tuple) else (expected, expected)
+        n = int(length) if length.isdigit() else len(server)
+        mask_bytes = lookup(mask) if mask else b"\xff" * n
+        if not n or min(len(server), len(client), len(mask_bytes)) < n:
+            raise ValueError(f"Invalid signature length for {field}")
+        signatures[field] = (server[:n], client[:n], mask_bytes[:n])
+    expected_fields = set(re.findall(
+        r"sj_srv_(?:install_detour|verify_bytes|patch_bytes)(?:_masked)?\(\s*"
+        r"g_srv_rvas->(\w+\.\w+)\s*,\s*sig_", src
+    ))
+    if not signatures or expected_fields != signatures.keys():
+        raise ValueError(f"Incomplete Win64 signature scan: {sorted(expected_fields - signatures.keys())}")
+    return refs, signatures, methods
+
+
+def query_candidates(pe, prologue, visitor):
+    """Match the complete query signature AND the typed visitor call."""
+    for start, end in pe.fn_ends.items():
+        call = start + 0x239
+        if call + 5 > end or pe.read_rva(start, len(prologue)) != prologue:
+            continue
+        code = pe.read_rva(call, 5)
+        if code and code[0] == 0xe8 and call + 5 + struct.unpack_from("<i", code, 1)[0] == visitor:
+            yield start
 
 
 def parse_reg_table(pe, table_rva):
@@ -402,16 +463,10 @@ def main():
     args = ap.parse_args()
 
     errors = []
-    warnings = []
 
     def fail(msg):
         errors.append(msg)
         print(f"  [FAIL] {msg}")
-
-    def warn(msg):
-        warnings.append(msg)
-        if args.verbose:
-            print(f"  [INFO] {msg}")
 
     for label, path in [("server EXE", args.server), ("client EXE", args.client),
                         ("header", args.header), ("server C", args.server_c)]:
@@ -422,7 +477,7 @@ def main():
     srv = PE64(args.server)
     cli = PE64(args.client)
     (srv_s, srv_l), (cli_s, cli_l) = parse_rva_header(args.header)
-    srv_defs, rva_sigs = parse_srv_c_metadata(args.server_c)
+    refs, rva_sigs, methods = parse_srv_c_metadata(args.server_c, args.header)
 
     print("=== 1. PE64 Build 765779 Header Identity ===")
     for nm, pe, sc, expect_cli in [
@@ -447,18 +502,12 @@ def main():
                 f"ep=0x{pe.ep:06x} is_client={sc['is_client']}"
             )
 
-    print("\n=== 2. Server-Profile Parity With sj_dst_opt_win64_server.c ===")
-    srv_hdr_vals = {v for k, v in srv_s.items() if k not in NON_RVA_FIELDS and v != 0}
-    for e in srv_l:
-        for fk in ("thunk_rva", "tag_rva", "reg_table_rva", "vtbl_rva"):
-            if e[fk]:
-                srv_hdr_vals.add(e[fk])
-    nonreg_defs = {k: v for k, v in srv_defs.items() if "_REG_" not in k}
-    uncovered = [k for k, v in nonreg_defs.items() if v not in srv_hdr_vals]
-    if uncovered:
-        fail(f"Server defines missing from sj_dst_win64_rvas.h: {uncovered}")
-    else:
-        print(f"  [OK] 100% of {len(nonreg_defs)} non-REG SRV_RVA_* defines present in server profile")
+    print("\n=== 2. Shared Win64 Profile References ===")
+    for profile in (srv_s, cli_s):
+        missing = refs - profile.keys()
+        if missing:
+            fail(f"Missing profile fields: {sorted(missing)}")
+    print(f"  Checked {len(refs)} scalar field references in the Win64 installer")
 
     print("\n=== 3. PE Section Placement & Collision Check (All Scalar RVAs) ===")
     rva_fields = [k for k in srv_s if k not in NON_RVA_FIELDS]
@@ -466,6 +515,17 @@ def main():
     text_fn_pairs = []
     srv_to_cli_seen = {}
     cli_to_srv_seen = {}
+
+    # Several instantiations have indistinguishable prologues, including
+    # GetEntitiesAtScreenPoint. Require the matching FindEntities visitor.
+    for i, (role, pe, profile) in enumerate((("server", srv, srv_s), ("client", cli, cli_s))):
+        for kind in ("cached", "raw"):
+            field = "spatial.query_" + kind
+            candidates = list(query_candidates(pe, rva_sigs[field][i], profile["spatial.vis_" + kind]))
+            if candidates != [profile[field]]:
+                fail(f"{role} {field}: expected unique RVA {profile[field]:#x}, got {list(map(hex, candidates))}")
+            else:
+                print(f"  [OK] {role} {field}: unique match at {candidates[0]:#x}")
 
     for field in rva_fields:
         sv, cv = srv_s[field], cli_s[field]
@@ -505,46 +565,15 @@ def main():
     )
 
     print("\n=== 4. Prologue Signature & Mid-Function Patch Site Verification ===")
-    sig_srv_ok = 0
-    sig_cli_exact = 0
-    sig_cli_riprel = 0
-    sig_cli_assert = 0
-
-    for field in rva_fields:
-        sv, cv = srv_s[field], cli_s[field]
-        if sv not in rva_sigs:
-            continue
-        rva_nm, sig_nm, sig_bytes = rva_sigs[sv]
-        sb = srv.read_rva(sv, len(sig_bytes))
-        if sb != sig_bytes:
-            fail(f"Server sig mismatch on {field} ({rva_nm}/{sig_nm}) @ 0x{sv:06x}")
-            continue
-        sig_srv_ok += 1
-
-        if field in CLIENT_ASSERT_PROLOGUES:
-            exp_cli = CLIENT_ASSERT_PROLOGUES[field]
-            cb = cli.read_rva(cv, len(exp_cli))
-            if cb != exp_cli:
-                fail(f"Client KLEI_ASSERT prologue mismatch on {field} @ 0x{cv:06x}")
-            else:
-                sig_cli_assert += 1
-                warn(f"Client KLEI_ASSERT-expanded prologue verified on {field} @ 0x{cv:06x}")
-            continue
-
-        cb = cli.read_rva(cv, len(sig_bytes))
-        if cb == sig_bytes:
-            sig_cli_exact += 1
-        else:
-            # Verify instruction-level equivalence (differing only in RIP/rel32 disp)
-            s_ins, _ = srv.disasm_norm(sv, max(32, len(sig_bytes) + 16))
-            c_ins, _ = cli.disasm_norm(cv, max(32, len(sig_bytes) + 16))
-            if s_ins and c_ins and s_ins[:3] == c_ins[:3]:
-                sig_cli_riprel += 1
-            else:
-                fail(
-                    f"Client prologue mismatch on {field} ({rva_nm}): "
-                    f"srv={sb.hex()} cli={cb.hex()} s_ins={s_ins[:3]} c_ins={c_ins[:3]}"
-                )
+    for field, (server, client, mask) in sorted(rva_sigs.items()):
+        for role, pe, profile, expected in (("server", srv, srv_s, server), ("client", cli, cli_s, client)):
+            rva = profile[field]
+            got = pe.read_rva(rva, len(expected))
+            if not got or any(m and a != b for a, b, m in zip(got, expected, mask)):
+                fail(f"{role} signature mismatch on {field} @ {rva:#x}: expected {expected.hex()}, got {got!r}")
+    for field, expected in CLIENT_ASSERT_PROLOGUES.items():
+        if cli.read_rva(cli_s[field], len(expected)) != expected:
+            fail(f"Client KLEI_ASSERT prologue mismatch on {field}")
 
     # Verify all 10 mid-function patch sites explicitly
     mid_ok = 0
@@ -586,37 +615,37 @@ def main():
             else:
                 mid_ok += 1
 
-    print(
-        f"  [OK] Hooked/verified prologues: srv={sig_srv_ok} exact | "
-        f"cli={sig_cli_exact} byte-exact + {sig_cli_riprel} RIP-rel-only + "
-        f"{sig_cli_assert} client-KLEI_ASSERT; mid-fn sites={mid_ok}/{len(MID_FN_FIELDS)}"
-    )
+    print(f"  Checked {len(rva_sigs)} static signatures per profile, mid-function sites={mid_ok}/{len(MID_FN_FIELDS)}")
 
     print("\n=== 5. Cross-EXE .pdata & Normalized Instruction Fingerprint Audit ===")
 
     def check_fn_pair(item):
         field, sv, cv = item
-        s_has_pd = sv in srv.fn_bounds
-        c_has_pd = cv in cli.fn_bounds
-        if not s_has_pd and not c_has_pd:
-            # Tiny leaf function without .pdata unwind entry (e.g., ret / jmp [rax+0x30] / jmp rel32)
-            sb, cb = srv.read_rva(sv, 6), cli.read_rva(cv, 6)
-            if sb[0] == 0xe9 and cb[0] == 0xe9:
-                return (field, True, "tiny-jmp")
-            if sb[:3] == cb[:3]:
-                return (field, True, "tiny-exact")
-            return (field, False, f"tiny leaf mismatch srv={sb.hex()} cli={cb.hex()}")
+        s_has_pd = sv in srv.fn_ends
+        c_has_pd = cv in cli.fn_ends
         if s_has_pd != c_has_pd:
             return (field, False, f".pdata mismatch srv={s_has_pd} cli={c_has_pd}")
-        sn, _ = srv.disasm_norm(sv, 0x400)
-        cn, _ = cli.disasm_norm(cv, 0x400)
+        sn, sr = srv.disasm_norm(sv, srv.fn_ends.get(sv, sv + 128) - sv)
+        cn, cr = cli.disasm_norm(cv, cli.fn_ends.get(cv, cv + 128) - cv)
+        if not s_has_pd:
+            # Leaf functions without unwind entries end before padding.
+            for norm, raw in ((sn, sr), (cn, cr)):
+                for i, ins in enumerate(norm):
+                    if ins == "int3" or ins.startswith("jmp ") or ins == "ret":
+                        del norm[i + 1:]
+                        del raw[i + 1:]
+                        break
+        sc = named_calls(srv, srv_s, sr)
+        cc = named_calls(cli, cli_s, cr)
+        if sc != cc:
+            return (field, False, f"direct targets differ: {sc} vs {cc}")
         sim = similarity(sn, cn)
-        min_sim = 0.12 if field in KNOWN_CLIENT_BODY_DIFF else 0.85
+        # Build 765779: the least similar reviewed pair is AddWall (0.492).
+        min_sim = 0.45 if field in KNOWN_CLIENT_BODY_DIFF else 0.85
         if sim < min_sim:
             return (field, False, f"low similarity {sim:.3f} (len {len(sn)} vs {len(cn)})")
         return (field, True, f"sim={sim:.3f}")
 
-    # Deduplicate (sv, cv) pairs for speed while keeping field attribution
     fn_ok = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         for field, ok, info in ex.map(check_fn_pair, text_fn_pairs):
@@ -624,7 +653,9 @@ def main():
                 fail(f"Fn fingerprint {field} (srv=0x{srv_s[field]:06x}, cli=0x{cli_s[field]:06x}): {info}")
             else:
                 fn_ok += 1
-    print(f"  [OK] {fn_ok}/{len(text_fn_pairs)} .text function pairs passed .pdata + instruction fingerprint check")
+                if args.verbose:
+                    print(f"  [OK] {field}: {info}")
+    print(f"  {fn_ok}/{len(text_fn_pairs)} .text function pairs passed .pdata + instruction fingerprint check")
 
     print("\n=== 6. Vtable Slot, Constant, Global & NetworkProxy Semantic Checks ===")
     vt_checks = 0
@@ -742,12 +773,10 @@ def main():
         f"IAT 'clock', and NetworkProxy IsDedicated/GetIsHosting semantics verified"
     )
 
-    print("\n=== 7. All 33 Luna<T>::RegType[] Tables & All 230 SRV_RVA_REG_* Method Resolutions ===")
+    print("\n=== 7. All 33 Luna<T>::RegType[] Tables & Dynamic Method Resolutions ===")
     assert len(srv_l) == 33 and len(cli_l) == 33
-    srv_reg_by_addr = {}
     srv_methods_by_cls = {}
     cli_methods_by_cls = {}
-    luna_rva_count = 0
 
     for se, ce in zip(srv_l, cli_l):
         cn = se["class_name"]
@@ -763,10 +792,8 @@ def main():
                 fail(f"{nm} luna[{cn}].reg_table_rva 0x{ent['reg_table_rva']:06x}: {err}")
                 continue
             m_out[cn] = {mname: (addr, mf, sf) for addr, mname, mf, sf in parsed}
-            if nm == "srv":
-                for addr, mname, mf, sf in parsed:
-                    srv_reg_by_addr[addr] = (cn, mname)
-            luna_rva_count += 3 + (1 if ent["vtbl_rva"] else 0)
+            if len(m_out[cn]) != len(parsed):
+                fail(f"{nm} duplicate method in {cn} registration table")
 
         s_names = list(srv_methods_by_cls.get(cn, {}).keys())
         c_names = list(cli_methods_by_cls.get(cn, {}).keys())
@@ -778,34 +805,20 @@ def main():
                 f"(only_srv={only_s}, only_cli={only_c})"
             )
 
-    # Verify EVERY SINGLE SRV_RVA_REG_* in sj_dst_opt_win64_server.c resolves in BOTH EXEs!
-    reg_defs = {k: v for k, v in srv_defs.items() if "_REG_" in k}
-    reg_srv_ok = 0
-    reg_cli_ok = 0
-    for k, sv in sorted(reg_defs.items()):
-        if sv not in srv_reg_by_addr:
-            fail(f"{k} (0x{sv:06x}) not found in any server Luna<T>::RegType[] table")
-            continue
-        reg_srv_ok += 1
-        cn, mn = srv_reg_by_addr[sv]
-        if mn not in cli_methods_by_cls.get(cn, {}):
-            fail(f"{k} ({cn}.{mn}) missing from client Luna<T>::RegType[] table")
-        else:
-            reg_cli_ok += 1
-
-    print(
-        f"  [OK] 33/33 Luna<T> tables (18 proxy + 15 net_*) valid NULL-terminated 24B arrays; "
-        f"all {reg_srv_ok}/{len(reg_defs)} server & {reg_cli_ok}/{len(reg_defs)} client "
-        f"SRV_RVA_REG_* methods resolved cleanly"
-    )
+    for idx, method in sorted(methods):
+        cn = srv_l[idx]["class_name"]
+        for role, names in (("server", srv_methods_by_cls), ("client", cli_methods_by_cls)):
+            if method not in names.get(cn, {}):
+                fail(f"{role} missing Luna method {cn}.{method}")
+    print(f"  Checked {len(srv_l)} Luna tables and {len(methods)} dynamic methods per profile")
 
     total_per_profile = len(rva_fields) + sum(
         3 + (1 if e["vtbl_rva"] else 0) for e in srv_l
     )
     print("\n============================================================")
     print(
-        f"SUMMARY: {total_per_profile} RVAs/profile x 2 = {total_per_profile * 2} total RVAs verified "
-        f"(+ {len(reg_defs)} x 2 = {len(reg_defs) * 2} dynamic Luna method resolutions); "
+        f"SUMMARY: {total_per_profile} RVAs/profile x 2 = {total_per_profile * 2} total RVAs checked "
+        f"(+ {len(methods)} x 2 = {len(methods) * 2} dynamic Luna method resolutions); "
         f"errors={len(errors)}"
     )
     print("============================================================")

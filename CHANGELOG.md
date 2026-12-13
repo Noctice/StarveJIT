@@ -2,6 +2,17 @@
 
 All notable changes to **StarveJIT** will be documented in this file.
 
+## [1.1.3] - 2026-12-13
+
+Windows startup and compatibility fixes for **Don't Starve Together Build `765779` (64-bit)**.
+
+- Quit DST and run the new installer again to update an existing installation. Steam updates the Workshop files separately from the installed engine.
+- Link the Windows runtime dependencies statically. A missing `libwinpthread-1.dll` could stop v1.1.2 before the game window opened. Check imports in CI and when packaging releases.
+- Fix the Win64 client spatial query target and verify the visitor call to distinguish functions with identical prologues. Check client and server function pairs, hook signatures and Lua methods against the current engine profiles.
+- Improve setup on custom Steam libraries and paths containing Chinese characters or punctuation. Preserve existing third-party DLLs and backups during upgrades and repeated uninstalls.
+- Bundle `diagnose_windows.bat` with the Windows installer and offer it separately. Use `--no-upload` for local-only diagnostics.
+- Include the updated Win64 client and server optimizations and crash reporter. Crash reporting defaults to on. Read [what is collected and how to opt out](docs/windows-crash-reporting.md) before starting the game. Set `STARVEJIT_REPORTS=0` to disable automatic reports.
+
 ## [1.1.2] - 2026-12-13
 
 Workshop companion update for **Don't Starve Together Build `765779` (64-bit)**.

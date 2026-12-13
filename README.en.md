@@ -47,7 +47,9 @@ Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, m
 
 ### Windows / Linux & Steam Deck (Client + Self-Hosted)
 
-- **Option 1 (Recommended)**: Subscribe and enable the [Steam Workshop companion mod](https://steamcommunity.com/sharedfiles/filedetails/?id=3853257361), then click **StarveJIT** next to the game build number and select **Open Downloads** to get `StarveJIT-*-win64-dst.zip` (or grab it directly from [Releases](https://github.com/f1sherb0y/StarveJIT/releases/latest)). Extract and run:
+**Upgrading** Quit DST and the dedicated server, then run the new installer again. Steam updates the Workshop files separately from the engine in the game directory. No need to uninstall first.
+
+- **Option 1 (local Workshop install)** Subscribe to [StarveJIT](https://steamcommunity.com/sharedfiles/filedetails/?id=3853257361), wait for Steam to finish downloading and quit DST. Run the installer in `steamapps/workshop/content/322330/3853257361/` in your Steam library. You can also extract the entire `StarveJIT-*-win64-dst.zip` from [Releases](https://github.com/f1sherb0y/StarveJIT/releases/latest) and run the same script there. Restart DST and enable the companion to see the engine status.
   - Windows: double-click `install_windows.bat` (auto-detects custom Steam libraries with a folder picker / drag-and-drop fallback, or manually copy `dbghelp.dll` and the entire `StarveJIT/` folder into `<DST>/bin64/`; uninstall: `uninstall_windows.bat`)
   - Linux / Steam Deck (Proton): run `./install_proton.sh` (uninstall: `./uninstall_proton.sh`)
 - **Option 2 (One-line installer)**:

@@ -3209,6 +3209,21 @@ static int sj_srv_sim_find_entities_fast(void *sim_proxy, lua_State *L)
   return sj_srv_sim_find_entities_impl(sim_proxy, L, 0);
 }
 
+/* Build 765779 has several QueryCircle template instantiations with the
+ * same prologue. Only the FindEntities visitors use our tag/position context.
+ * The client screen-picking version at 0x122040 calls a different visitor. */
+static int sj_srv_query_visitor_matches(uintptr_t query, uintptr_t visitor)
+{
+  const uintptr_t call = query + 0x239;
+  const uint8_t *p = (const uint8_t *)(g_srv_base + call);
+  int32_t offset;
+  memcpy(&offset, p + 1, sizeof(offset));
+  if (p[0] == 0xe8 && call + 5 + offset == visitor) return 1;
+  if (g_srv_log) g_srv_log("SrvOpt skip spatial query 0x%llx: unexpected visitor",
+                           (unsigned long long)query);
+  return 0;
+}
+
 static int sj_srv_install_opt7_8_spatial(int *out_sh, int *out_fe)
 {
   static const uint8_t sig_sh[16] = {
@@ -3236,7 +3251,9 @@ static int sj_srv_install_opt7_8_spatial(int *out_sh, int *out_fe)
   int tdtor_ok = 0;
 
   /* Opt 7: SpatialHash::QueryCircle (both cached & raw visitors) */
-  if (sj_srv_verify_bytes(g_srv_rvas->spatial.cell_circle, sig_cc, sizeof(sig_cc), "Spatial::CellCircle") &&
+  if (sj_srv_query_visitor_matches(g_srv_rvas->spatial.query_cached, g_srv_rvas->spatial.vis_cached) &&
+      sj_srv_query_visitor_matches(g_srv_rvas->spatial.query_raw, g_srv_rvas->spatial.vis_raw) &&
+      sj_srv_verify_bytes(g_srv_rvas->spatial.cell_circle, sig_cc, sizeof(sig_cc), "Spatial::CellCircle") &&
       sj_srv_verify_bytes(g_srv_rvas->spatial.vis_cached, sig_vis, sizeof(sig_vis), "Spatial::VisCached") &&
       sj_srv_verify_bytes(g_srv_rvas->spatial.vis_raw, sig_vis, sizeof(sig_vis), "Spatial::VisRaw")) {
     uintptr_t o1 = 0, o2 = 0;

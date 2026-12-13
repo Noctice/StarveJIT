@@ -4,7 +4,8 @@
 #   Uninstall: & ([scriptblock]::Create((irm https://raw.githubusercontent.com/f1sherb0y/StarveJIT/main/tools/install.ps1))) -Uninstall
 param(
     [switch]$Uninstall,
-    [string]$DstDir = ""
+    [string]$DstDir = "",
+    [string]$LocalPackage = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,15 +19,15 @@ try {
 function Normalize-DstDir([string]$Path) {
     if (-not $Path) { return $null }
     $d = $Path.Trim().Trim('"').Replace('/', '\').TrimEnd('\')
-    if (-not $d -or -not (Test-Path -LiteralPath $d)) { return $null }
+    if (-not $d -or -not (Test-Path -LiteralPath $d -PathType Container)) { return $null }
 
     if ((Test-Path -LiteralPath (Join-Path $d "bin64\dontstarve_steam_x64.exe")) -or
         (Test-Path -LiteralPath (Join-Path $d "bin64\dontstarve_dedicated_server_nullrenderer_x64.exe"))) {
-        return $d
+        return (Get-Item -LiteralPath $d).FullName
     }
-    if ((Test-Path -LiteralPath (Join-Path $d "dontstarve_steam_x64.exe")) -or
-        (Test-Path -LiteralPath (Join-Path $d "dontstarve_dedicated_server_nullrenderer_x64.exe"))) {
-        return (Split-Path -Parent $d)
+    if ((Split-Path -Leaf $d) -eq "bin64" -and ((Test-Path -LiteralPath (Join-Path $d "dontstarve_steam_x64.exe")) -or
+        (Test-Path -LiteralPath (Join-Path $d "dontstarve_dedicated_server_nullrenderer_x64.exe")))) {
+        return (Get-Item -LiteralPath $d).Parent.FullName
     }
     return $null
 }
@@ -108,7 +109,7 @@ function Find-DstTargets([string[]]$Libs, [string]$Explicit, [ref]$Only32Out) {
             if ($seen.Add($norm)) { $targets.Add($norm) }
         } elseif (-not $Only32Out.Value) {
             $d = $cand.Trim().Trim('"').Replace('/', '\').TrimEnd('\')
-            if ($d -and (Test-Path -LiteralPath (Join-Path $d "bin\dontstarve_steam.exe"))) {
+            if ($d -and (Test-Path -LiteralPath $d) -and (Test-Path -LiteralPath (Join-Path $d "bin\dontstarve_steam.exe"))) {
                 $Only32Out.Value = $d
             }
         }
@@ -172,26 +173,154 @@ function Prompt-DstDirInteractive {
     return $null
 }
 
-function Find-LocalWorkshopDll([string[]]$Libs) {
-    foreach ($l in $Libs) {
-        $ugc = Join-Path $l "steamapps\workshop\content\322330"
-        if (Test-Path -LiteralPath $ugc) {
-            $hits = Get-ChildItem -LiteralPath $ugc -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-                $dll = Join-Path $_.FullName "bin64\dbghelp.dll"
-                $mi  = Join-Path $_.FullName "modinfo.lua"
-                if ((Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath $mi) -and (Select-String -LiteralPath $mi -Pattern 'name\s*=\s*"StarveJIT"' -Quiet)) {
-                    Get-Item -LiteralPath $dll
-                }
-            } | Sort-Object LastWriteTime -Descending
-            if ($hits) { return $hits[0].FullName }
-        }
+function Test-StarveJitProxy([string]$File, [switch]$Installing) {
+    if (-not [IO.File]::Exists($File)) { return $false }
+    $bytes = [IO.File]::ReadAllBytes($File)
+    if ($bytes.Length -lt 64 -or $bytes[0] -ne 77 -or $bytes[1] -ne 90) { return $false }
+    $pe = [BitConverter]::ToInt32($bytes, 60)
+    if ($pe -lt 0 -or $pe -gt $bytes.Length - 24 -or
+        [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+        [BitConverter]::ToUInt16($bytes, ($pe+4)) -ne 0x8664) { return $false }
+    $text = [Text.Encoding]::ASCII.GetString($bytes)
+    if (-not $text.Contains('[StarveJIT pid=') -or -not $text.Contains('Lua 5.1 C API entrypoints redirected')) { return $false }
+    if ($Installing -and $text -match '(?i)\x00lib(winpthread-1|gcc_s_seh-1|stdc\+\+-6)\.dll\x00') {
+        throw "This StarveJIT DLL requires $($Matches[0].Trim([char]0)). Please use a standalone build. 此版本缺少运行库，请下载修复版。"
     }
-    return $null
+    return $true
 }
 
-$libs = Get-SteamLibraries
+$reportFiles = @('StarveJITReporter.exe','dsn.txt','reporter.version')
+function Test-Package([string]$Dll) {
+    if (-not (Test-StarveJitProxy $Dll -Installing)) { throw "Invalid StarveJIT Win64 DLL: $Dll" }
+    $dir = Join-Path (Split-Path -Parent $Dll) 'StarveJIT'
+    if (Test-Path -LiteralPath $dir) {
+        foreach ($name in $reportFiles) {
+            $path = Join-Path $dir $name
+            if (-not [IO.File]::Exists($path) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+                throw "Incomplete reporter package. Missing or empty file: $path"
+            }
+        }
+    }
+}
+
+function Find-LocalWorkshopDll([string[]]$Libs) {
+    foreach ($l in $Libs) {
+        $dll = Join-Path $l 'steamapps\workshop\content\322330\3853257361\bin64\dbghelp.dll'
+        if ([IO.File]::Exists($dll)) {
+            try { Test-Package $dll; return $dll }
+            catch { Write-Warning "Skipping incompatible Workshop package. $_" }
+        }
+    }
+}
+
+function Update-StarveJit([string]$Target, [string]$Source) {
+    $bin = Join-Path $Target 'bin64'
+    $dll = Join-Path $bin 'dbghelp.dll'
+    $bak = "$dll.bak"
+    $dir = Join-Path $bin 'StarveJIT'
+    $hasDll = [IO.File]::Exists($dll)
+    $ours = $hasDll -and (Test-StarveJitProxy $dll)
+    $hasBackup = [IO.File]::Exists($bak)
+    $hasReporter = [IO.File]::Exists((Join-Path $dir 'reporter.version'))
+    if ($Uninstall -and -not $ours -and -not $hasReporter) {
+        Write-Host "[INFO] No StarveJIT installation at $Target. Existing files kept."
+        return
+    }
+    if (-not $Uninstall -and $hasDll -and -not $ours -and $hasBackup) {
+        throw "Both $dll and $bak belong to another installation. Neither was overwritten."
+    }
+    if ($Uninstall -and $hasDll -and -not $ours) {
+        Write-Warning "Keeping unrelated DLL and any backup in $bin"
+    }
+    $work = Join-Path $bin ('.sj-setup-' + [guid]::NewGuid().ToString('N'))
+    $undo = New-Object System.Collections.Generic.List[object]
+    $cleanup = $true
+    $createdDir = $false
+    [void][IO.Directory]::CreateDirectory($work)
+    try {
+        $files = @()
+        if (-not $Uninstall) {
+            $reportSrc = Join-Path (Split-Path -Parent $Source) 'StarveJIT'
+            if ([IO.Directory]::Exists($reportSrc)) {
+                foreach ($name in $reportFiles) {
+                    $dest = Join-Path $dir $name
+                    if (-not $hasReporter -and [IO.File]::Exists($dest)) {
+                        throw "Keeping unrelated file: $dest"
+                    }
+                    [IO.File]::Copy((Join-Path $reportSrc $name), (Join-Path $work $name))
+                    $files += $name
+                }
+                if (-not [IO.Directory]::Exists($dir)) {
+                    [void][IO.Directory]::CreateDirectory($dir)
+                    $createdDir = $true
+                }
+            }
+            [IO.File]::Copy($Source, (Join-Path $work 'dbghelp.dll'))
+        } elseif ($hasReporter) {
+            $files = $reportFiles
+        }
+
+        # Journal renames on the same volume. On a locked DLL or helper,
+        # restore every earlier change, including the pre-StarveJIT backup.
+        function Move-SetupFile([string]$From, [string]$To) {
+            [IO.File]::Move($From, $To)
+            $undo.Add(@{From=$To; To=$From})
+        }
+        foreach ($name in $files) {
+            $dest = Join-Path $dir $name
+            if ([IO.File]::Exists($dest)) { Move-SetupFile $dest (Join-Path $work ("old-" + $name)) }
+            if (-not $Uninstall) { Move-SetupFile (Join-Path $work $name) $dest }
+        }
+        if ($ours) { Move-SetupFile $dll (Join-Path $work 'old-dbghelp.dll') }
+        if ($Uninstall) {
+            if ($ours -and $hasBackup) { Move-SetupFile $bak $dll }
+            if ($hasReporter -and -not (Get-ChildItem -LiteralPath $dir -Force)) {
+                [IO.Directory]::Delete($dir)
+            }
+            Write-Host "[OK] Removed StarveJIT from $Target / 卸载完成"
+        } else {
+            if ($hasDll -and -not $ours) { Move-SetupFile $dll $bak }
+            Move-SetupFile (Join-Path $work 'dbghelp.dll') $dll
+            if ($files.Count) {
+                Write-Host "Crash reports include logs, Lua locals, runtime data and minidumps by default."
+                Write-Host "默认上报日志、Lua 局部变量、运行数据和小型转储。关闭 / Disable: bin64\StarveJIT\StarveJITReporter.exe --disable or STARVEJIT_REPORTS=0"
+            }
+            Write-Host "[OK] StarveJIT installed / 安装完成 $dll" -ForegroundColor Green
+        }
+    } catch {
+        $failure = $_
+        for ($i=$undo.Count-1; $i -ge 0; --$i) {
+            try { [IO.File]::Move($undo[$i].From,$undo[$i].To) }
+            catch { $cleanup = $false; Write-Warning "Recovery files kept in $work. $_" }
+        }
+        if ($createdDir -and -not (Get-ChildItem -LiteralPath $dir -Force)) { [IO.Directory]::Delete($dir) }
+        throw "Close DST and the reporter, then retry. 请先关闭游戏和上报程序。 $failure"
+    } finally {
+        if ($cleanup) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+if ($LocalPackage) {
+    $LocalPackage = (Get-Item -LiteralPath $LocalPackage).FullName
+    if (-not $DstDir) {
+        # Only walk parents for the two known mod layouts. A ZIP may have
+        # been extracted at the drive root, where Join-Path with .. can throw.
+        $folder = Get-Item -LiteralPath $LocalPackage
+        if ($folder.Parent -and $folder.Parent.Name -eq 'mods') {
+            $DstDir = Normalize-DstDir $folder.Parent.Parent.FullName
+        } elseif ($folder.FullName -match '\\steamapps\\workshop\\content\\322330\\3853257361$') {
+            $library = Join-Path $folder.Parent.Parent.Parent.Parent.FullName 'common'
+            foreach ($name in "Don't Starve Together", "Don't Starve Together Dedicated Server") {
+                $DstDir = Normalize-DstDir (Join-Path $library $name)
+                if ($DstDir) { break }
+            }
+        }
+    }
+}
+$libs = @()
+if (-not $DstDir -or (-not $LocalPackage -and -not $Uninstall)) { $libs = @(Get-SteamLibraries) }
 $only32 = $null
-$targets = Find-DstTargets -Libs $libs -Explicit $DstDir -Only32Out ([ref]$only32)
+$targets = @(Find-DstTargets -Libs $libs -Explicit $DstDir -Only32Out ([ref]$only32))
 
 if ((-not $targets -or $targets.Count -eq 0) -and (-not $DstDir)) {
     Write-Host "[INFO] Could not auto-detect Don't Starve Together (64-bit)." -ForegroundColor Yellow
@@ -200,7 +329,7 @@ if ((-not $targets -or $targets.Count -eq 0) -and (-not $DstDir)) {
     }
     $picked = Prompt-DstDirInteractive
     if ($picked) {
-        $targets = Find-DstTargets -Libs $libs -Explicit $picked -Only32Out ([ref]$only32)
+        $targets = @(Find-DstTargets -Libs $libs -Explicit $picked -Only32Out ([ref]$only32))
     }
 }
 
@@ -210,35 +339,27 @@ if (-not $targets -or $targets.Count -eq 0) {
         Write-Host "[WARN] Found 32-bit DST at '$only32' without bin64\. Please verify game files / use 64-bit DST in Steam." -ForegroundColor Yellow
     }
     Write-Host "Tip: Pass -DstDir '<path-to-Don't Starve Together>' or download StarveJIT-*-win64-dst.zip from Releases." -ForegroundColor Yellow
-    exit 1
+    throw "No supported 64-bit game installation found. 未找到 64 位游戏目录。"
 }
 
-$reportFiles = @('StarveJITReporter.exe','dsn.txt','reporter.version')
+if ($LocalPackage) {
+    # A double-click targets one game, as in the original BAT installer.
+    $targets = @($targets[0])
+}
 if ($Uninstall) {
-    foreach ($t in $targets) {
-        $dstDll = Join-Path $t "bin64\dbghelp.dll"
-        if (Test-Path -LiteralPath $dstDll) {
-            Remove-Item -Force -LiteralPath $dstDll
-            Write-Host "[OK] Removed $dstDll" -ForegroundColor Green
-        }
-        $reportDir = Join-Path $t "bin64\StarveJIT"
-        if (Test-Path -LiteralPath (Join-Path $reportDir 'reporter.version')) {
-            foreach ($file in $reportFiles) {
-                $path = Join-Path $reportDir $file
-                if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
-            }
-            if (-not (Get-ChildItem -LiteralPath $reportDir -Force)) {
-                Remove-Item -LiteralPath $reportDir
-            }
-        }
-        $bak = "$dstDll.bak"
-        if (Test-Path -LiteralPath $bak) {
-            Move-Item -Force -LiteralPath $bak -Destination $dstDll
-            Write-Host "[INFO] Restored $bak"
-        }
+    foreach ($t in $targets) { Update-StarveJit $t '' }
+    return
+}
+
+if ($LocalPackage) {
+    $srcDll = Join-Path $LocalPackage 'bin64\dbghelp.dll'
+    if (-not [IO.File]::Exists($srcDll)) { $srcDll = Join-Path $LocalPackage 'dbghelp.dll' }
+    if (-not [IO.File]::Exists($srcDll) -and (Split-Path $LocalPackage -Leaf) -eq 'dst') {
+        $srcDll = Join-Path $LocalPackage '..\lib\win64\dbghelp.dll'
     }
-    Write-Host "StarveJIT uninstalled cleanly." -ForegroundColor Green
-    exit 0
+    Test-Package $srcDll
+    Update-StarveJit $targets[0] $srcDll
+    return
 }
 
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("starvejit_install_" + [guid]::NewGuid().ToString("N"))
@@ -259,42 +380,24 @@ try {
         $shaAsset = $rel.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
         if ($shaAsset) {
             $shaText = (Invoke-WebRequest -Uri $shaAsset.browser_download_url -UseBasicParsing).Content
+            if ($shaText -is [byte[]]) { $shaText = [Text.Encoding]::UTF8.GetString($shaText) }
             $expected = ($shaText -split "`n" | Where-Object { $_ -match [regex]::Escape($asset.name) } | Select-Object -First 1)
             if ($expected -and $expected -match '^([0-9a-fA-F]{64})\s+') {
                 $want = $matches[1].ToLower()
                 $got  = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLower()
                 if ($got -ne $want) { throw "SHA-256 mismatch for $($asset.name) (expected $want, got $got)" }
                 Write-Host "[OK] SHA-256 verified ($got)" -ForegroundColor Green
-            }
+            } else { throw "No valid SHA-256 for $($asset.name)" }
         }
 
-        Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
-        $found = Get-ChildItem -Path $tmpDir -Recurse -Filter "dbghelp.dll" | Select-Object -First 1
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $tmpDir -Force
+        $found = Get-ChildItem -LiteralPath $tmpDir -Recurse -Filter "dbghelp.dll" | Select-Object -First 1
         if (-not $found) { throw "dbghelp.dll not found inside archive." }
         $srcDll = $found.FullName
     }
 
-    foreach ($t in $targets) {
-        $bin64 = Join-Path $t "bin64"
-        $dstDll = Join-Path $bin64 "dbghelp.dll"
-        if ((Test-Path -LiteralPath $dstDll) -and (-not (Select-String -LiteralPath $dstDll -Pattern "StarveJIT" -Quiet -ErrorAction SilentlyContinue))) {
-            if (-not (Test-Path -LiteralPath "$dstDll.bak")) {
-                Copy-Item -Force -LiteralPath $dstDll -Destination "$dstDll.bak"
-                Write-Host "[INFO] Backed up existing dbghelp.dll -> dbghelp.dll.bak"
-            }
-        }
-        Copy-Item -Force -LiteralPath $srcDll -Destination $dstDll
-        $reportSrc = Join-Path (Split-Path -Parent $srcDll) 'StarveJIT'
-        if (Test-Path -LiteralPath (Join-Path $reportSrc 'reporter.version')) {
-            $reportDir = Join-Path $bin64 'StarveJIT'
-            New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
-            foreach ($file in $reportFiles) {
-                Copy-Item -LiteralPath (Join-Path $reportSrc $file) -Destination $reportDir -Force
-            }
-            Write-Host "[INFO] Crash reports include logs, Lua locals, telemetry and minidumps by default. Disable with $reportDir\StarveJITReporter.exe --disable or STARVEJIT_REPORTS=0"
-        }
-        Write-Host "[OK] Installed StarveJIT -> $dstDll" -ForegroundColor Green
-    }
+    Test-Package $srcDll
+    foreach ($t in $targets) { Update-StarveJit $t $srcDll }
 
     Write-Host ""
     Write-Host "StarveJIT installation complete! Launch Don't Starve Together via Steam normally." -ForegroundColor Green

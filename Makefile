@@ -65,7 +65,7 @@ vm-win64:
 		TARGET_SYS=Windows CROSS=$(WIN64_CROSS) HOST_CC=gcc \
 		BUILDMODE=static \
 		XCFLAGS="$(VM_XCFLAGS)" \
-		TARGET_LDFLAGS="-static-libgcc"
+		TARGET_LDFLAGS="-static -static-libgcc"
 	@mkdir -p $(BIN_DIR) $(LIB_DIR)
 	$(call atomic_install,$(VM_DIR)/luajit.exe,$(STARVEJIT_WIN64_EXE))
 	$(call atomic_install,$(VM_DIR)/libluajit.a,$(STARVEJIT_WIN64_A))
