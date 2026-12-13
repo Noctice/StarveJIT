@@ -6,6 +6,7 @@
 /pgo_out/
 /release_out/
 *.o
+*.d
 *.a
 *.so
 *.so.*

@@ -17,13 +17,36 @@
 #include "sj_telemetry.h"
 
 #ifndef SJ_ENGINE_VERSION
-#define SJ_ENGINE_VERSION "1.1.3"
+#define SJ_ENGINE_VERSION "1.1.4"
 #endif
 
 #include "sj_win_crash.h"
 static HANDLE g_sj_telem_map = NULL;
 static HANDLE g_sj_telem_file = NULL;
 static wchar_t g_sj_telem_path[MAX_PATH + 64] = {0};
+static lua_State * volatile g_sj_active_L = NULL;
+
+static void sj_telemetry_set_lua_state_win64(lua_State *L)
+{
+  g_sj_active_L = L;
+}
+
+static void sj_telemetry_clear_lua_state_win64(lua_State *L)
+{
+  if (g_sj_active_L == L) g_sj_active_L = NULL;
+}
+
+#ifdef STARVEJIT_HAS_FIND_TRACE_BY_PC
+static uint32_t sj_win64_trace_lookup(uint64_t pc, char *loc, size_t loc_sz)
+{
+  lua_State *L = g_sj_active_L;
+  uint32_t traceno = 0;
+  if (!L) return 0;
+  if (luaSJ_find_trace_by_pc(L, (uintptr_t)pc, &traceno, loc, loc_sz))
+    return traceno;
+  return 0;
+}
+#endif
 
 static int sj_report_env_disabled(const char *v)
 {
@@ -161,6 +184,31 @@ static const wchar_t *sj_report_arg(int argc, wchar_t **argv,
   return fallback;
 }
 
+static int sj_clean_subdir_w(const wchar_t *raw, wchar_t *out, size_t out_cap)
+{
+  size_t len = 0;
+  if (!raw || !out || out_cap < 2 || raw[0] == L'-') {
+    if (out && out_cap) out[0] = 0;
+    return 0;
+  }
+  while (*raw == L'\\' || *raw == L'/') raw++;
+  while (raw[len]) len++;
+  while (len > 0 && (raw[len - 1] == L'\\' || raw[len - 1] == L'/')) len--;
+  if (!len || len >= out_cap) {
+    out[0] = 0;
+    return 0;
+  }
+  for (size_t i = 0; i < len; i++) {
+    if (raw[i] == L'"' || (raw[i] == L'.' && i + 1 < len && raw[i + 1] == L'.')) {
+      out[0] = 0;
+      return 0;
+    }
+    out[i] = (raw[i] == L'/') ? L'\\' : raw[i];
+  }
+  out[len] = 0;
+  return 1;
+}
+
 static void sj_report_start(int client, int jit, int own_alloc, int auto_gc,
                             uintptr_t exe_base, uintptr_t self_base,
                             uintptr_t tramp_base, size_t tramp_size,
@@ -203,10 +251,37 @@ static void sj_report_start(int client, int jit, int own_alloc, int auto_gc,
   }
   if (client)
     n = swprintf(log, 2048, L"%ls\\%ls\\client_log.txt", storage, conf);
-  else
-    n = swprintf(log, 2048, L"%ls\\%ls\\%ls\\%ls\\server_log.txt", storage, conf,
-                 sj_report_arg(argc, argv, L"-cluster", L"Cluster_1"),
-                 sj_report_arg(argc, argv, L"-shard", L"Master"));
+  else {
+    const wchar_t *cluster = sj_report_arg(argc, argv, L"-cluster", L"Cluster_1");
+    const wchar_t *shard = sj_report_arg(argc, argv, L"-shard", L"Master");
+    wchar_t ownerdir[256], clouddir[256], probe[2048];
+    int has_owner = sj_clean_subdir_w(sj_report_arg(argc, argv, L"-ownerdir", NULL),
+                                      ownerdir, 256);
+    int has_cloud = sj_clean_subdir_w(sj_report_arg(argc, argv, L"-clouddir", NULL),
+                                      clouddir, 256);
+    if (has_owner)
+      n = swprintf(log, 2048, L"%ls\\%ls\\%ls\\%ls\\%ls\\server_log.txt",
+                   storage, conf, ownerdir, cluster, shard);
+    else
+      n = swprintf(log, 2048, L"%ls\\%ls\\%ls\\%ls\\server_log.txt",
+                   storage, conf, cluster, shard);
+    if (has_cloud && (n <= 0 || n >= 2048 ||
+        GetFileAttributesW(log) == INVALID_FILE_ATTRIBUTES)) {
+      int m = swprintf(probe, 2048, L"%ls\\%ls\\%ls\\CloudSaves\\%ls\\%ls\\server_log.txt",
+                       storage, conf, clouddir, cluster, shard);
+      if (m > 0 && m < 2048 && GetFileAttributesW(probe) != INVALID_FILE_ATTRIBUTES) {
+        wcscpy(log, probe);
+        n = m;
+      } else if (!has_owner) {
+        m = swprintf(probe, 2048, L"%ls\\%ls\\%ls\\%ls\\%ls\\server_log.txt",
+                     storage, conf, clouddir, cluster, shard);
+        if (m > 0 && m < 2048 && GetFileAttributesW(probe) != INVALID_FILE_ATTRIBUTES) {
+          wcscpy(log, probe);
+          n = m;
+        }
+      }
+    }
+  }
   LocalFree(argv);
   if (n <= 0 || n >= 2048 || wcschr(log, L'"')) return;
   sj_telemetry_init_win64(client, jit, own_alloc, auto_gc,
@@ -225,6 +300,9 @@ static void sj_report_start(int client, int jit, int own_alloc, int auto_gc,
   startup.cb = sizeof(startup);
   if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
                      NULL, dir, &startup, &child)) {
+#ifdef STARVEJIT_HAS_FIND_TRACE_BY_PC
+    g_sj_trace_lookup = sj_win64_trace_lookup;
+#endif
     if (g_sj_telem) g_sj_exception_observer = AddVectoredExceptionHandler(0, sj_observe_exception);
     CloseHandle(child.hThread);
     CloseHandle(child.hProcess);

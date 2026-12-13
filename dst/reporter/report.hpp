@@ -165,6 +165,12 @@ struct TelemetrySnapshot {
     uint64_t crash_rsp = 0;
     uint64_t crash_rbp = 0;
     std::vector<uint64_t> crash_bt;
+    bool crash_has_regs = false;
+    uint64_t crash_regs[SJ_TELEMETRY_NUM_REGS] = {};
+    std::vector<uint8_t> crash_mcode;
+    int32_t crash_mcode_off = 0;
+    uint32_t crash_trace_no = 0;
+    std::string crash_trace_loc;
 
     // Classify an address against JIT/MJIT/estub/trampoline ranges.
     bool classify_code_addr(uint64_t addr, std::string &region,
@@ -192,6 +198,7 @@ struct Diagnostics {
     std::string assertion;          // full verbatim assertion text
     std::string assertion_site;     // file.cpp:line (for clean grouping)
     std::string exit_code;
+    std::string third_party_dlls;
     unsigned working_mib = 0;
     unsigned peak_mib = 0;
     unsigned cpu_seconds = 0;
@@ -199,6 +206,8 @@ struct Diagnostics {
     bool dump_written = false;
     std::string dump_path;         // Hint from DST, validated by the platform reader.
     bool shutting_down = false;
+    bool lua_closed = false;
+    bool teardown_done = false;
     bool ready = false;
     bool paused = false;
 
@@ -219,6 +228,8 @@ private:
     bool collecting = false;
     bool first_frame_seen = false;
     bool header_pending = false;
+    bool in_crsm_summary = false;
+    std::string crsm_stamp;
 };
 
 std::string normalize_for_fingerprint(const std::string &text);

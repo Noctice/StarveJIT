@@ -13,9 +13,11 @@
 #include <string.h>
 
 #define SJ_TELEMETRY_MAGIC      0x544A5353u  /* "SSJT" */
-#define SJ_TELEMETRY_VERSION    2u
+#define SJ_TELEMETRY_VERSION    3u
 #define SJ_TELEMETRY_MAX_RANGES 64u
 #define SJ_TELEMETRY_MAX_BT     32u
+#define SJ_TELEMETRY_NUM_REGS   14u
+#define SJ_TELEMETRY_MAX_MCODE  32u
 
 /* Code range kind values (match luajit.h SJCodeRange.kind) */
 #define SJ_RANGE_TRACE_MCODE    1u
@@ -88,8 +90,34 @@ typedef struct SJSharedTelemetry {
   /* Normal Linux exit status for a detached observer (not a waitpid parent). */
   uint32_t exit_status;
   volatile uint32_t exit_recorded;
+
+  /* Extended crash context (cold-path fault handler only) */
+  uint32_t crash_has_regs;
+  uint32_t crash_mcode_len;
+  int32_t  crash_mcode_off;   /* byte offset of crash_mcode[0] relative to crash_rip */
+  uint32_t crash_trace_no;    /* faulting GCtrace number if RIP in JIT mcode */
+  uint32_t crash_tid;         /* faulting Win32 thread ID (for out-of-proc minidump) */
+  uint32_t pad2;
+  uint64_t crash_ep;          /* target EXCEPTION_POINTERS* for ClientPointers=TRUE */
+  uint64_t crash_regs[SJ_TELEMETRY_NUM_REGS]; /* rax,rbx,rcx,rdx,rsi,rdi,r8..r15 */
+  uint8_t  crash_mcode[SJ_TELEMETRY_MAX_MCODE];
+  char     crash_trace_loc[128];
 } SJSharedTelemetry;
 typedef char SJTelemetryFitsInPage[sizeof(SJSharedTelemetry) <= 4096 ? 1 : -1];
+
+static inline uint32_t sj_telemetry_range_kind(const SJSharedTelemetry *t, uint64_t addr)
+{
+  uint32_t i, n;
+  if (!t || !addr) return 0;
+  n = t->num_ranges;
+  if (n > SJ_TELEMETRY_MAX_RANGES) n = SJ_TELEMETRY_MAX_RANGES;
+  for (i = 0; i < n; i++) {
+    if (t->ranges[i].base && t->ranges[i].size &&
+        addr >= t->ranges[i].base && addr - t->ranges[i].base < t->ranges[i].size)
+      return t->ranges[i].kind;
+  }
+  return 0;
+}
 
 static inline void sj_telemetry_copy_str(char *dst, size_t dst_sz, const char *src)
 {

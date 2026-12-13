@@ -11,6 +11,40 @@ param(
 $ErrorActionPreference = "Stop"
 $Repo = "f1sherb0y/StarveJIT"
 
+$script:installMode = if ($LocalPackage) {
+    if ($Uninstall) { 'ps-local-uninstall' } else { 'ps-local-install' }
+} else {
+    if ($Uninstall) { 'ps-online-uninstall' } else { 'ps-online-install' }
+}
+$script:installTarget = ''
+$script:installSource = ''
+$script:installSourceCheck = if ($Uninstall) { 'n/a' } else { 'not_checked' }
+$script:installLogWritten = $false
+
+function Write-InstallLog([string]$Result, [string]$Reason = '', [string]$Target = '', [string]$Source = '', [string]$SourceCheck = '') {
+    try {
+        $logPath = Join-Path ([IO.Path]::GetTempPath()) 'starvejit_install.log'
+        $ts = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $tVal = if ($Target) { $Target } elseif ($script:installTarget) { $script:installTarget } else { '(none)' }
+        $sVal = if ($Source) { $Source } elseif ($script:installSource) { $script:installSource } else { '(none)' }
+        $cVal = if ($SourceCheck) { $SourceCheck } else { $script:installSourceCheck }
+        $rClean = ($Reason -replace '[\r\n]+', ' ').Trim()
+        if ($rClean.Length -gt 300) { $rClean = $rClean.Substring(0, 300) }
+        $rClean = $rClean.Replace('"', "'")
+        $tClean = $tVal.Replace('"', "'")
+        $sClean = $sVal.Replace('"', "'")
+        $line = '{0} mode={1} target="{2}" source="{3}" source_check={4} result={5} reason="{6}"' -f `
+            $ts, $script:installMode, $tClean, $sClean, $cVal, $Result, $rClean
+        if ([IO.File]::Exists($logPath) -and (Get-Item -LiteralPath $logPath).Length -gt 32768) {
+            $existing = [IO.File]::ReadAllLines($logPath, [Text.Encoding]::UTF8)
+            $keep = if ($existing.Length -gt 40) { $existing[($existing.Length - 40)..($existing.Length - 1)] } else { $existing }
+            [IO.File]::WriteAllLines($logPath, $keep, (New-Object Text.UTF8Encoding($false)))
+        }
+        [IO.File]::AppendAllText($logPath, $line + "`r`n", (New-Object Text.UTF8Encoding($false)))
+        $script:installLogWritten = $true
+    } catch {}
+}
+
 # Ensure TLS 1.2 works on Windows 10 PowerShell 5.1 when downloading from GitHub
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -99,14 +133,58 @@ function Get-SteamLibraries {
     return $libs.ToArray()
 }
 
+function Read-ManifestInfo([string]$ManifestPath) {
+    $info = @{ InstallDir = ''; BuildId = [long]0 }
+    if (-not $ManifestPath -or -not [IO.File]::Exists($ManifestPath)) { return $info }
+    try {
+        $txt = [IO.File]::ReadAllText($ManifestPath, [Text.Encoding]::UTF8)
+        $mDir = [regex]::Match($txt, '"installdir"\s+"([^"]+)"')
+        if ($mDir.Success) { $info.InstallDir = $mDir.Groups[1].Value }
+        $mBid = [regex]::Match($txt, '"buildid"\s+"(\d+)"')
+        if ($mBid.Success) { $info.BuildId = [long]$mBid.Groups[1].Value }
+    } catch {}
+    return $info
+}
+
 function Find-DstTargets([string[]]$Libs, [string]$Explicit, [ref]$Only32Out) {
-    $targets = New-Object System.Collections.Generic.List[string]
-    $seen = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
-    function Try-Add([string]$cand) {
+    $entries = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([StringComparer]::OrdinalIgnoreCase)
+    $order = 0
+    function Try-Add([string]$cand, [long]$buildId = 0, [int]$hasManifest = 0, [int]$fromRegistry = 0) {
         if (-not $cand) { return }
         $norm = Normalize-DstDir $cand
         if ($norm) {
-            if ($seen.Add($norm)) { $targets.Add($norm) }
+            $isClient = if ([IO.File]::Exists((Join-Path $norm 'bin64\dontstarve_steam_x64.exe'))) { 1 } else { 0 }
+            if ($buildId -eq 0) {
+                try {
+                    $parent = Split-Path -Parent $norm
+                    if ($parent -and (Split-Path -Leaf $parent) -eq 'common') {
+                        $steamapps = Split-Path -Parent $parent
+                        $appId = if ($isClient -eq 1) { '322330' } else { '343050' }
+                        $mi = Read-ManifestInfo (Join-Path $steamapps ("appmanifest_{0}.acf" -f $appId))
+                        if ($mi.InstallDir -and ($mi.InstallDir -ieq (Split-Path -Leaf $norm))) {
+                            $hasManifest = 1
+                            if ($mi.BuildId -gt $buildId) { $buildId = $mi.BuildId }
+                        }
+                    }
+                } catch {}
+            }
+            if ($entries.ContainsKey($norm)) {
+                $e = $entries[$norm]
+                if ($isClient -gt $e.IsClient) { $e.IsClient = $isClient }
+                if ($buildId -gt $e.BuildId) { $e.BuildId = $buildId }
+                if ($hasManifest -gt $e.HasManifest) { $e.HasManifest = $hasManifest }
+                if ($fromRegistry -gt $e.FromRegistry) { $e.FromRegistry = $fromRegistry }
+            } else {
+                $entries[$norm] = [PSCustomObject]@{
+                    Path         = $norm
+                    IsClient     = $isClient
+                    BuildId      = $buildId
+                    HasManifest  = $hasManifest
+                    FromRegistry = $fromRegistry
+                    Order        = $order
+                }
+                $order++
+            }
         } elseif (-not $Only32Out.Value) {
             $d = $cand.Trim().Trim('"').Replace('/', '\').TrimEnd('\')
             if ($d -and (Test-Path -LiteralPath $d) -and (Test-Path -LiteralPath (Join-Path $d "bin\dontstarve_steam.exe"))) {
@@ -117,7 +195,8 @@ function Find-DstTargets([string[]]$Libs, [string]$Explicit, [ref]$Only32Out) {
 
     if ($Explicit) {
         Try-Add $Explicit
-        return $targets.ToArray()
+        if ($entries.Count -eq 0) { return @() }
+        return @((@($entries.Values)[0]).Path)
     }
 
     # 1. Direct Steam App Uninstall registry entries (exact install location for any custom library)
@@ -130,7 +209,7 @@ function Find-DstTargets([string[]]$Libs, [string]$Explicit, [ref]$Only32Out) {
     foreach ($k in $appKeys) {
         try {
             $loc = (Get-ItemProperty -Path $k -ErrorAction Stop).InstallLocation
-            if ($loc) { Try-Add $loc }
+            if ($loc) { Try-Add $loc 0 0 1 }
         } catch {}
     }
 
@@ -138,20 +217,24 @@ function Find-DstTargets([string[]]$Libs, [string]$Explicit, [ref]$Only32Out) {
     foreach ($l in $Libs) {
         foreach ($appId in "322330", "343050") {
             $acf = Join-Path $l ("steamapps\appmanifest_{0}.acf" -f $appId)
-            if (Test-Path -LiteralPath $acf) {
-                try {
-                    $acfTxt = [IO.File]::ReadAllText($acf, [Text.Encoding]::UTF8)
-                    $m = [regex]::Match($acfTxt, '"installdir"\s+"([^"]+)"')
-                    if ($m.Success) {
-                        Try-Add (Join-Path $l (Join-Path "steamapps\common" $m.Groups[1].Value))
-                    }
-                } catch {}
+            $mi = Read-ManifestInfo $acf
+            if ($mi.InstallDir) {
+                Try-Add (Join-Path $l (Join-Path "steamapps\common" $mi.InstallDir)) $mi.BuildId 1 0
             }
         }
         Try-Add (Join-Path $l "steamapps\common\Don't Starve Together")
         Try-Add (Join-Path $l "steamapps\common\Don't Starve Together Dedicated Server")
     }
 
+    if ($entries.Count -eq 0) { return @() }
+    $sorted = @($entries.Values) | Sort-Object `
+        @{ Expression = { $_.IsClient }; Descending = $true }, `
+        @{ Expression = { $_.BuildId }; Descending = $true }, `
+        @{ Expression = { $_.HasManifest }; Descending = $true }, `
+        @{ Expression = { $_.FromRegistry }; Descending = $true }, `
+        @{ Expression = { $_.Order }; Ascending = $true }
+    $targets = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @($sorted)) { $targets.Add($item.Path) }
     return $targets.ToArray()
 }
 
@@ -183,24 +266,46 @@ function Test-StarveJitProxy([string]$File, [switch]$Installing) {
         [BitConverter]::ToUInt16($bytes, ($pe+4)) -ne 0x8664) { return $false }
     $text = [Text.Encoding]::ASCII.GetString($bytes)
     if (-not $text.Contains('[StarveJIT pid=') -or -not $text.Contains('Lua 5.1 C API entrypoints redirected')) { return $false }
-    if ($Installing -and $text -match '(?i)\x00lib(winpthread-1|gcc_s_seh-1|stdc\+\+-6)\.dll\x00') {
+    if ($Installing -and $text -match '(?i)\x00lib(winpthread|gcc_s_seh|stdc\+\+|ssp|gomp)-\d+\.dll\x00') {
+        $script:installSourceCheck = "mingw_runtime:$($Matches[0].Trim([char]0))"
         throw "This StarveJIT DLL requires $($Matches[0].Trim([char]0)). Please use a standalone build. 此版本缺少运行库，请下载修复版。"
     }
     return $true
 }
 
+function Get-ExpectedSha256([string]$ShaText, [string]$FileName) {
+    if (-not $ShaText -or -not $FileName) { return $null }
+    $pattern = '^([0-9a-fA-F]{64})[ \t]+\*?' + [regex]::Escape($FileName) + '[ \t]*$'
+    foreach ($line in ($ShaText -split "`r?`n")) {
+        if ($line -match $pattern) {
+            return $Matches[1].ToLowerInvariant()
+        }
+    }
+    return $null
+}
+
 $reportFiles = @('StarveJITReporter.exe','dsn.txt','reporter.version')
 function Test-Package([string]$Dll) {
-    if (-not (Test-StarveJitProxy $Dll -Installing)) { throw "Invalid StarveJIT Win64 DLL: $Dll" }
+    $script:installSource = $Dll
+    if (-not [IO.File]::Exists($Dll)) {
+        $script:installSourceCheck = 'missing_dll'
+        throw "Missing StarveJIT Win64 DLL (not found or quarantined by antivirus): $Dll"
+    }
+    if (-not (Test-StarveJitProxy $Dll -Installing)) {
+        $script:installSourceCheck = 'invalid_proxy'
+        throw "Invalid StarveJIT Win64 DLL: $Dll"
+    }
     $dir = Join-Path (Split-Path -Parent $Dll) 'StarveJIT'
     if (Test-Path -LiteralPath $dir) {
         foreach ($name in $reportFiles) {
             $path = Join-Path $dir $name
             if (-not [IO.File]::Exists($path) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+                $script:installSourceCheck = "missing_reporter:$name"
                 throw "Incomplete reporter package. Missing or empty file: $path"
             }
         }
     }
+    $script:installSourceCheck = 'ok'
 }
 
 function Find-LocalWorkshopDll([string[]]$Libs) {
@@ -211,6 +316,8 @@ function Find-LocalWorkshopDll([string[]]$Libs) {
             catch { Write-Warning "Skipping incompatible Workshop package. $_" }
         }
     }
+    $script:installSource = ''
+    $script:installSourceCheck = 'not_checked'
 }
 
 function Update-StarveJit([string]$Target, [string]$Source) {
@@ -218,15 +325,20 @@ function Update-StarveJit([string]$Target, [string]$Source) {
     $dll = Join-Path $bin 'dbghelp.dll'
     $bak = "$dll.bak"
     $dir = Join-Path $bin 'StarveJIT'
+    $script:installTarget = $bin
+    if ($Source) { $script:installSource = $Source }
+    $script:installLogWritten = $false
     $hasDll = [IO.File]::Exists($dll)
     $ours = $hasDll -and (Test-StarveJitProxy $dll)
     $hasBackup = [IO.File]::Exists($bak)
     $hasReporter = [IO.File]::Exists((Join-Path $dir 'reporter.version'))
     if ($Uninstall -and -not $ours -and -not $hasReporter) {
         Write-Host "[INFO] No StarveJIT installation at $Target. Existing files kept."
+        Write-InstallLog -Result 'noop' -Reason 'not_installed' -Target $bin -Source $Source -SourceCheck 'n/a'
         return
     }
     if (-not $Uninstall -and $hasDll -and -not $ours -and $hasBackup) {
+        Write-InstallLog -Result 'failed' -Reason 'conflict_existing_bak' -Target $bin -Source $Source
         throw "Both $dll and $bak belong to another installation. Neither was overwritten."
     }
     if ($Uninstall -and $hasDll -and -not $ours) {
@@ -278,6 +390,7 @@ function Update-StarveJit([string]$Target, [string]$Source) {
                 [IO.Directory]::Delete($dir)
             }
             Write-Host "[OK] Removed StarveJIT from $Target / 卸载完成"
+            Write-InstallLog -Result 'ok' -Target $bin -Source $Source -SourceCheck 'n/a'
         } else {
             if ($hasDll -and -not $ours) { Move-SetupFile $dll $bak }
             Move-SetupFile (Join-Path $work 'dbghelp.dll') $dll
@@ -286,6 +399,7 @@ function Update-StarveJit([string]$Target, [string]$Source) {
                 Write-Host "默认上报日志、Lua 局部变量、运行数据和小型转储。关闭 / Disable: bin64\StarveJIT\StarveJITReporter.exe --disable or STARVEJIT_REPORTS=0"
             }
             Write-Host "[OK] StarveJIT installed / 安装完成 $dll" -ForegroundColor Green
+            Write-InstallLog -Result 'ok' -Target $bin -Source $Source
         }
     } catch {
         $failure = $_
@@ -294,12 +408,14 @@ function Update-StarveJit([string]$Target, [string]$Source) {
             catch { $cleanup = $false; Write-Warning "Recovery files kept in $work. $_" }
         }
         if ($createdDir -and -not (Get-ChildItem -LiteralPath $dir -Force)) { [IO.Directory]::Delete($dir) }
+        Write-InstallLog -Result 'rolled_back' -Reason ("$failure") -Target $bin -Source $Source
         throw "Close DST and the reporter, then retry. 请先关闭游戏和上报程序。 $failure"
     } finally {
         if ($cleanup) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
+try {
 if ($LocalPackage) {
     $LocalPackage = (Get-Item -LiteralPath $LocalPackage).FullName
     if (-not $DstDir) {
@@ -339,6 +455,7 @@ if (-not $targets -or $targets.Count -eq 0) {
         Write-Host "[WARN] Found 32-bit DST at '$only32' without bin64\. Please verify game files / use 64-bit DST in Steam." -ForegroundColor Yellow
     }
     Write-Host "Tip: Pass -DstDir '<path-to-Don't Starve Together>' or download StarveJIT-*-win64-dst.zip from Releases." -ForegroundColor Yellow
+    if ($only32) { $script:installTarget = $only32 }
     throw "No supported 64-bit game installation found. 未找到 64 位游戏目录。"
 }
 
@@ -352,6 +469,7 @@ if ($Uninstall) {
 }
 
 if ($LocalPackage) {
+    $script:installTarget = Join-Path $targets[0] 'bin64'
     $srcDll = Join-Path $LocalPackage 'bin64\dbghelp.dll'
     if (-not [IO.File]::Exists($srcDll)) { $srcDll = Join-Path $LocalPackage 'dbghelp.dll' }
     if (-not [IO.File]::Exists($srcDll) -and (Split-Path $LocalPackage -Leaf) -eq 'dst') {
@@ -362,6 +480,7 @@ if ($LocalPackage) {
     return
 }
 
+$script:installTarget = Join-Path $targets[0] 'bin64'
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("starvejit_install_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 
@@ -373,26 +492,38 @@ try {
         Write-Host "[INFO] Fetching latest StarveJIT release from GitHub ($Repo)..." -ForegroundColor Cyan
         $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "StarveJIT-Installer" }
         $asset = $rel.assets | Where-Object { $_.name -like "*-win64-dst.zip" } | Select-Object -First 1
-        if (-not $asset) { throw "Could not find *-win64-dst.zip in latest GitHub release." }
-        $zipPath = Join-Path $tmpDir $asset.name
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing
-
-        $shaAsset = $rel.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
-        if ($shaAsset) {
-            $shaText = (Invoke-WebRequest -Uri $shaAsset.browser_download_url -UseBasicParsing).Content
-            if ($shaText -is [byte[]]) { $shaText = [Text.Encoding]::UTF8.GetString($shaText) }
-            $expected = ($shaText -split "`n" | Where-Object { $_ -match [regex]::Escape($asset.name) } | Select-Object -First 1)
-            if ($expected -and $expected -match '^([0-9a-fA-F]{64})\s+') {
-                $want = $matches[1].ToLower()
-                $got  = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLower()
-                if ($got -ne $want) { throw "SHA-256 mismatch for $($asset.name) (expected $want, got $got)" }
-                Write-Host "[OK] SHA-256 verified ($got)" -ForegroundColor Green
-            } else { throw "No valid SHA-256 for $($asset.name)" }
+        if (-not $asset) {
+            $script:installSourceCheck = 'missing_release_asset'
+            throw "Could not find *-win64-dst.zip in latest GitHub release."
         }
+        $shaAsset = $rel.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
+        if (-not $shaAsset) {
+            $script:installSourceCheck = 'missing_sha256sums'
+            throw "Missing SHA256SUMS.txt in latest GitHub release."
+        }
+        $zipPath = Join-Path $tmpDir $asset.name
+        Invoke-WebRequest -Uri $asset.browser_download_url -Headers @{ "User-Agent" = "StarveJIT-Installer" } -OutFile $zipPath -UseBasicParsing
+
+        $shaText = (Invoke-WebRequest -Uri $shaAsset.browser_download_url -Headers @{ "User-Agent" = "StarveJIT-Installer" } -UseBasicParsing).Content
+        if ($shaText -is [byte[]]) { $shaText = [Text.Encoding]::UTF8.GetString($shaText) }
+        $want = Get-ExpectedSha256 -ShaText $shaText -FileName $asset.name
+        if (-not $want) {
+            $script:installSourceCheck = 'missing_sha256_entry'
+            throw "No valid SHA-256 for $($asset.name) in SHA256SUMS.txt"
+        }
+        $got = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+        if ($got -ne $want) {
+            $script:installSourceCheck = 'sha256_mismatch'
+            throw "SHA-256 mismatch for $($asset.name) (expected $want, got $got)"
+        }
+        Write-Host "[OK] SHA-256 verified ($got)" -ForegroundColor Green
 
         Expand-Archive -LiteralPath $zipPath -DestinationPath $tmpDir -Force
         $found = Get-ChildItem -LiteralPath $tmpDir -Recurse -Filter "dbghelp.dll" | Select-Object -First 1
-        if (-not $found) { throw "dbghelp.dll not found inside archive." }
+        if (-not $found) {
+            $script:installSourceCheck = 'missing_dll'
+            throw "dbghelp.dll not found inside archive."
+        }
         $srcDll = $found.FullName
     }
 
@@ -403,4 +534,10 @@ try {
     Write-Host "StarveJIT installation complete! Launch Don't Starve Together via Steam normally." -ForegroundColor Green
 } finally {
     Remove-Item -Recurse -Force -LiteralPath $tmpDir -ErrorAction SilentlyContinue
+}
+} catch {
+    if (-not $script:installLogWritten) {
+        Write-InstallLog -Result 'failed' -Reason $_.Exception.Message
+    }
+    throw
 }

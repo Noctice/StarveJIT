@@ -610,6 +610,38 @@ uint32_t sj_srv_gcstr_klei_hash_raw(uint32_t lj_hash, const char *s,
                                     uint32_t len, int *out_hit);
 void     sj_srv_map_size_pack(int32_t w, int32_t h, double out[2]);
 
+/* Opt 64A / Opt 61B: Physics UpdateActiveState zero-Lua-reentry guards &
+   STARVEJIT-N Follower::SetOffset ABI test shims */
+int sj_srv_phys_should_be_active(const uint8_t *phys);
+int sj_srv_phys_is_in_world_now(const uint8_t *phys);
+int sj_srv_phys_direct_action_decide(int has_body, int in_world,
+                                     int want_after, int notify_lua,
+                                     int wake_skip_proven);
+int sj_srv_pw_ro_chain_decide_step(int has_key, int has_mt, int idx_kind,
+                                   int depth, int max_depth);
+
+typedef struct SjSrvUtPhysMockFns {
+  void (*fol_set_offset)(void *comp, const float v[3]);
+  void (*phys_set_pos)(void *comp, const float pos[3], uint8_t flag);
+  void (*phys_clr_hist)(void *comp);
+  void (*phys_set_active)(void *comp, uint8_t en);
+  void (*phys_set_dontrem)(void *comp, uint8_t en);
+  void (*phys_set_shape)(void *comp, int32_t shape_type, float r, float h);
+  void (*phys_orig_update_active)(void *comp, uint8_t notify_lua);
+  int   update_active_hooked;
+} SjSrvUtPhysMockFns;
+
+void    sj_srv_ut_setup_phys_mocks(const SjSrvUtPhysMockFns *fns);
+void    sj_srv_ut_call_phys_update_active_hook(void *comp, uint8_t notify_lua);
+int     sj_srv_ut_phys_can_skip_wake_readonly(const uint8_t *comp);
+int32_t sj_srv_ut_dir_fol_set_offset(void *proxy, double x, double y, double z);
+int32_t sj_srv_ut_dir_phys_teleport(void *proxy, double x, double y, double z);
+int32_t sj_srv_ut_dir_phys_set_active(void *proxy, int32_t b);
+int32_t sj_srv_ut_dir_phys_set_dontrem(void *proxy, int32_t b);
+int32_t sj_srv_ut_dir_phys_set_sphere(void *proxy, double r);
+int32_t sj_srv_ut_dir_phys_set_capsule(void *proxy, double r, double h);
+int32_t sj_srv_ut_dir_phys_set_cylinder(void *proxy, double r, double h);
+
 #endif /* STARVEJIT_WIN64_SRV_UNIT_TEST */
 
 #endif /* SJ_DST_OPT_WIN64_SERVER_H */

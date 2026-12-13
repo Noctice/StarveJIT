@@ -23,6 +23,9 @@ class Win64Profiles(unittest.TestCase):
         self.assertNotEqual(*signatures["spatial.tagset_add_tag"][:2])
         self.assertIn(0, signatures["core.em_update"][2])
         self.assertEqual(signatures["spatial.query_raw"], signatures["spatial.query_cached"])
+        self.assertIn("bullet.phys_update_active", refs)
+        self.assertIn("bullet.phys_update_active", signatures)
+        self.assertIn("direct.fn_fol_set_offset", signatures)
 
     def test_reject_screen_picker(self):
         server = os.environ.get("DST_WIN64_SERVER", verifier.DEFAULT_SRV)

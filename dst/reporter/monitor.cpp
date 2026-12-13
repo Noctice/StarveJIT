@@ -113,6 +113,14 @@ void Process::snapshot(Diagnostics &s) const
         COPY(crash_signal); COPY(crash_si_code); COPY(crash_fault_addr);
         COPY(crash_rip); COPY(crash_rsp); COPY(crash_rbp);
         t.crash_bt.assign(p.crash_bt, p.crash_bt + min(p.crash_bt_len, SJ_TELEMETRY_MAX_BT));
+        t.crash_has_regs = p.crash_has_regs != 0;
+        if (t.crash_has_regs)
+            copy(p.crash_regs, p.crash_regs + SJ_TELEMETRY_NUM_REGS, t.crash_regs);
+        uint32_t mlen = min(p.crash_mcode_len, SJ_TELEMETRY_MAX_MCODE);
+        t.crash_mcode.assign(p.crash_mcode, p.crash_mcode + mlen);
+        t.crash_mcode_off = p.crash_mcode_off;
+        COPY(crash_trace_no);
+        t.crash_trace_loc = field(p.crash_trace_loc);
     }
 #undef COPY
 }
@@ -141,13 +149,36 @@ static uint64_t now_ms()
     return chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-static string native_key(const NativeSite &site, const string &fallback)
+// Non-0x symbolic/prefixed exit code tokens so Sentry's server-side hex
+// scrubber never collapses distinct no-dump exit codes into "<hex>".
+static string exit_fingerprint_token(uint32_t code)
+{
+    switch (code) {
+    case 0xc0000005u: return "STATUS_ACCESS_VIOLATION";
+    case 0xc0000006u: return "STATUS_IN_PAGE_ERROR";
+    case 0xc000001du: return "STATUS_ILLEGAL_INSTRUCTION";
+    case 0xc0000094u: return "STATUS_INTEGER_DIVIDE_BY_ZERO";
+    case 0xc0000096u: return "STATUS_PRIVILEGED_INSTRUCTION";
+    case 0xc00000fdu: return "STATUS_STACK_OVERFLOW";
+    case 0xc0000374u: return "STATUS_HEAP_CORRUPTION";
+    case 0xc0000409u: return "STATUS_STACK_BUFFER_OVERRUN";
+    case 0xcfffffffu: return "STATUS_APPLICATION_HANG";
+    default: break;
+    }
+    char out[24];
+    snprintf(out, sizeof(out), "exit-%08x", unsigned(code));
+    return out;
+}
+
+static string native_key(const NativeSite &site, const string &role, uint32_t code, const string &fallback)
 {
     if (!site.region.empty() && site.region != "unknown" &&
         (site.dump.empty() || site.region != "external_module"))
         return site.region + ":" + site.image + "+" + hexadecimal(site.offset);
     if (!site.dump.empty()) return "{{ default }}";
-    return fallback;
+    if (code) return role + ":" + exit_fingerprint_token(code);
+    if (!fallback.empty() && fallback.rfind("0x", 0) != 0) return role + ":" + fallback;
+    return role + ":unknown-crash";
 }
 
 static int monitor(Process &process, const fs::path &telemetry)
@@ -178,8 +209,7 @@ static int monitor(Process &process, const fs::path &telemetry)
     Delivery delivery;
     const auto begin = now_ms();
     const unsigned grace = process.fixture ? 800 : 3000;
-    const unsigned hang_limit = process.fixture ? 800 : (process.client ? 60000 : 90000);
-    uint64_t lua_since = 0, terminal_since = 0, stalled_since = 0;
+    uint64_t lua_since = 0, terminal_since = 0, stalled_since = 0, last_log_offset = 0;
     set<pair<string,string>> sent;
     auto emit = [&](const string &kind, const string &msg, const string &key, const LuaFault *lua=nullptr) {
         if ((lua && s.sent_lua_keys.size() >= 6) || sent.size() >= 8 ||
@@ -210,6 +240,9 @@ static int monitor(Process &process, const fs::path &telemetry)
             break;
         }
         process.read_log(s, exited);
+        uint64_t cur_log_offset = process.log_offset();
+        bool log_grew = cur_log_offset != last_log_offset;
+        last_log_offset = cur_log_offset;
         process.snapshot(s);
         process.sample(s, exited);
         auto now = now_ms();
@@ -225,14 +258,20 @@ static int monitor(Process &process, const fs::path &telemetry)
                 string key = s.assertion_site == "unknown" ? normalize_for_fingerprint(s.assertion) : s.assertion_site;
                 if (!s.last_asset.empty()) key += " " + s.last_asset;
                 emit("DSTAssertion",s.assertion,key);
+            } else if (code == 0xcfffffffu && site.dump.empty() && !s.dump_written && !s.telemetry.crash_recorded) {
+                emit("GameHang","Application hang terminated (0xcfffffff)",s.role+":STATUS_APPLICATION_HANG");
             } else if (!site.reason.empty() || s.dump_written || s.telemetry.crash_recorded ||
-                       ((code & 0xc0000000u)==0xc0000000u && code!=0xc000013au)) {
+                       ((code & 0xc0000000u)==0xc0000000u && code!=0xc000013au && code!=0xcfffffffu)) {
                 string msg = !site.reason.empty() ? site.reason : code ? s.exit_code : "DST crash dump";
-                emit("NativeCrash",msg,native_key(site,msg));
+                emit("NativeCrash",msg,native_key(site,s.role,code,msg));
             } else if (!s.pending.empty() && s.sent_lua_keys.size()<6) flush_lua();
-            else if (!s.shutting_down && code && code!=0xc000013au) {
-                string msg = string(s.ready ? "In game " : "At startup ") + s.exit_code;
-                emit("UnexpectedExit",msg,msg);
+            else if (!s.shutting_down && !(s.teardown_done && code == 1u) && code && code!=0xc000013au) {
+                bool active = s.ready ||
+                    (s.log.empty() && s.telemetry.valid &&
+                     (s.telemetry.tick_count > 10 || s.telemetry.traces_compiled > 100));
+                string msg = string(active ? "In game " : "At startup ") + s.exit_code;
+                string key = s.role + ":" + (active ? "in-game:" : "startup:") + exit_fingerprint_token(code);
+                emit("UnexpectedExit",msg,key);
             }
             if (!exited) while (!process.wait(1000)) {}
             break;
@@ -241,11 +280,16 @@ static int monitor(Process &process, const fs::path &telemetry)
             if (!lua_since) lua_since = now;
             if (now-lua_since >= grace) flush_lua();
         }
-        if (!sent.count({"GameHang","unresponsive"}) &&
-            (!process.client || now-begin >= (process.fixture ? 100u : 90000u)) &&
-            process.stalled(s)) {
+        bool loading_phase = s.phase == "Loading world" || s.phase == "LOAD BE" || s.phase == "LOADING LUA";
+        unsigned cur_hang_limit = process.fixture ? 800u :
+            (process.client ? (loading_phase ? 180000u : 60000u) : 90000u);
+        if (log_grew) {
+            stalled_since = 0;
+        } else if (!sent.count({"GameHang","unresponsive"}) &&
+                   (!process.client || now-begin >= (process.fixture ? 100u : 90000u)) &&
+                   process.stalled(s)) {
             if (!stalled_since) stalled_since = now;
-            if (now-stalled_since >= hang_limit) {
+            if (now-stalled_since >= cur_hang_limit) {
                 s.hang_seconds = unsigned((now-stalled_since+999)/1000);
                 process.diagnose(s, true, false);
                 emit("GameHang",process.client ? "Window stopped responding" : "Server ticks stopped","unresponsive");

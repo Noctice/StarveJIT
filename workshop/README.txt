@@ -1,4 +1,4 @@
-StarveJIT v1.1.3 — Installation Guide / 安装说明
+StarveJIT v1.1.4 — Installation Guide / 安装说明
 
 故障上报默认开启。游戏或专服发生故障时，向 Sentry 发送未经隐私过滤的日志、Lua 局部变量、模组、硬件、运行数据，以及 Windows / Proton 小型转储或 Linux 调用栈。可能包含聊天、个人信息和内存片段。关闭可设置 STARVEJIT_REPORTS=0，Proton 启动选项使用 STARVEJIT_REPORTS=0 %command%。
 
@@ -19,10 +19,12 @@ https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
    - （手动方式：将 bin64\dbghelp.dll 和 bin64\StarveJIT 目录复制到游戏根目录的 bin64\ 文件夹）
 
 2. Linux / Steam Deck (Proton) 客户端：
-   - 安装：终端运行 ./install_proton.sh
-   - 卸载：终端运行 ./uninstall_proton.sh
+   - 需要 Bash 和 Python 3.8+。先用 Proton 启动游戏一次并退出。
+   - 运行 bash install_proton.sh 安装或更新，运行 bash uninstall_proton.sh 卸载。
+   - 加 --dry-run 只预览路径，或用 --dst-dir "游戏目录" --compat-dir "库目录/steamapps/compatdata/322330" 手动指定。
 
 3. Linux x86-64 专用服务器：
+   - 运行 bash install_linux.sh --server 安装到 ~/.local/share/StarveJIT，卸载时加 --uninstall。SteamCMD 可加 --server-dir "专服目录"。
    - 使用 ./linux64/starvejit-dst-launch <服务器可执行文件路径> [参数...]
    - 或设置 LD_PRELOAD="<本目录>/linux64/libstarvejit_dst.so"
 
@@ -41,10 +43,12 @@ This mod bundles StarveJIT native binaries for Don't Starve Together
    - (Manual: copy bin64\dbghelp.dll and the bin64\StarveJIT folder into <DST>\bin64\)
 
 2. Linux / Steam Deck (Proton):
-   - Install:   ./install_proton.sh
-   - Uninstall: ./uninstall_proton.sh
+   - Requires Bash and Python 3.8+. Start DST once with Proton, then quit.
+   - Run bash install_proton.sh to install or update and bash uninstall_proton.sh to remove.
+   - Add --dry-run to preview paths or --dst-dir "game directory" --compat-dir "library/steamapps/compatdata/322330" to select them.
 
 3. Linux x86-64 Dedicated Server:
+   - Run bash install_linux.sh --server to install in ~/.local/share/StarveJIT. Add --uninstall to remove. For SteamCMD use --server-dir "server directory".
    - Run: ./linux64/starvejit-dst-launch <path-to-server-bin> [args...]
    - Or:  LD_PRELOAD="<this-dir>/linux64/libstarvejit_dst.so"
 

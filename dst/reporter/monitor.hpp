@@ -23,6 +23,7 @@ struct Process {
     virtual uint32_t exit_code() const = 0;
     virtual void cleanup() = 0;
     virtual void read_log(Diagnostics &state, bool exited) = 0;
+    virtual uint64_t log_offset() const = 0;
 
     void snapshot(Diagnostics &state) const;
     bool valid_page() const;

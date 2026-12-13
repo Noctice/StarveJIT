@@ -22,11 +22,12 @@
 **      Both target the same function (cli 0x240b70 / srv 0x1f0bc0). Use one
 **      hook: pure-client -> short-circuit; host -> ctzll + empty-slot elision.
 **   3. RM3 Opt 14 & Opt 31: gate on !sj_is_pure_client() on client.
-**   4. Client KLEI_ASSERT-expanded prologues (4 hooked/verified functions):
-**      bullet.phys_set_cmask_cpp (cli 0x0a5660), bullet.phys_set_cgroup_cpp
-**      (cli 0x0a5790), spatial.tagset_add_tag (cli 0x3d3760), and
-**      direct.fn_pf_add_wall (cli 0x0bafb0) save extra callee-saved regs on
-**      client; use profile-matched prologue signatures when detouring.
+**   4. Client KLEI_ASSERT-expanded prologues (6 hooked/verified functions):
+**      bullet.phys_set_cmask_cpp / direct.fn_phys_set_cmask (cli 0x0a5660),
+**      bullet.phys_set_cgroup_cpp / direct.fn_phys_set_cgroup (cli 0x0a5790),
+**      spatial.tagset_add_tag (cli 0x3d3760), and direct.fn_pf_add_wall
+**      (cli 0x0bafb0) save extra callee-saved regs on client; use
+**      profile-matched prologue signatures when detouring.
 */
 
 #ifndef SJ_DST_WIN64_RVAS_H
@@ -187,6 +188,7 @@ typedef struct SjWin64Rvas_Bullet {
   uintptr_t phys_set_cgroup_cpp;
   uintptr_t phys_add_to_world;
   uintptr_t phys_rem_from_world;
+  uintptr_t phys_update_active;
   uintptr_t dbvt_bp_vtbl;
   uintptr_t sync_motion_states;
   uintptr_t sync_single_motion;
@@ -543,6 +545,7 @@ static const SjWin64EngineRvas g_sj_win64_rvas_srv_765779 = {
     0x099fc0UL, /* phys_set_cgroup_cpp */
     0x099720UL, /* phys_add_to_world */
     0x099790UL, /* phys_rem_from_world */
+    0x09a040UL, /* phys_update_active */
     0x4ba310UL, /* dbvt_bp_vtbl */
     0x3761c0UL, /* sync_motion_states */
     0x376130UL, /* sync_single_motion */
@@ -910,6 +913,7 @@ static const SjWin64EngineRvas g_sj_win64_rvas_cli_765779 = {
     0x0a5790UL, /* phys_set_cgroup_cpp */
     0x0a4e90UL, /* phys_add_to_world */
     0x0a4f00UL, /* phys_rem_from_world */
+    0x0a5850UL, /* phys_update_active */
     0x546680UL, /* dbvt_bp_vtbl */
     0x3ddf20UL, /* sync_motion_states */
     0x3dde90UL, /* sync_single_motion */

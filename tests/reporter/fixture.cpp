@@ -15,6 +15,11 @@ static const wchar_t *dump_path=L"donotstarvetogether_client.dmp";
 static bool oversized;
 static bool invalid;
 static bool synthetic_jit;
+static uint32_t mock_trace_lookup(uint64_t, char *loc, size_t loc_sz)
+{
+    sj_telemetry_copy_str(loc, loc_sz, "scripts/jit_crash.lua:99");
+    return 77;
+}
 
 static LONG WINAPI write_dump(EXCEPTION_POINTERS *error)
 {
@@ -136,7 +141,13 @@ int main(int argc, char **argv)
     while (poll(&input,1,60)==0) ++page->tick_count;
 #endif
     if (getchar()==EOF) return 4;
+    if (mode=="startup_cold") {
+        page->tick_count=0;
+        page->traces_compiled=0;
+        return 42;
+    }
     if (mode=="startup") return 42;
+    if (mode=="exit_one") return 1;
     if (mode=="hang" || mode=="paused" || mode=="assert") {
 #ifdef _WIN32
         if (mode=="hang") CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"SJTest",
@@ -168,6 +179,51 @@ int main(int argc, char **argv)
         record.ExceptionCode=EXCEPTION_ACCESS_VIOLATION;
         EXCEPTION_POINTERS ep{&record,&ctx};
         return sj_observe_exception(&ep)==EXCEPTION_CONTINUE_SEARCH ? 0 : 6;
+    }
+    if (mode=="exit_0409") ExitProcess(0xc0000409u);
+    if (mode=="exit_0005") ExitProcess(0xc0000005u);
+    if (mode=="exit_hang") ExitProcess(0xcfffffffu);
+    if (mode=="nested_veh") {
+        CONTEXT c1{}, c2{};
+        RtlCaptureContext(&c1);
+        c1.Rip=0x11000042;
+        c1.Rax=0x1111;
+        EXCEPTION_RECORD r1{};
+        r1.ExceptionCode=EXCEPTION_ACCESS_VIOLATION;
+        r1.NumberParameters=2;
+        r1.ExceptionInformation[0]=0;
+        r1.ExceptionInformation[1]=0xdead;
+        EXCEPTION_POINTERS ep1{&r1,&c1};
+        sj_observe_exception(&ep1);
+
+        RtlCaptureContext(&c2);
+        c2.Rip=0x22000084;
+        c2.Rax=0x2222;
+        EXCEPTION_RECORD r2{};
+        r2.ExceptionCode=EXCEPTION_ACCESS_VIOLATION;
+        r2.NumberParameters=2;
+        r2.ExceptionInformation[0]=1;
+        r2.ExceptionInformation[1]=0xbeef;
+        EXCEPTION_POINTERS ep2{&r2,&c2};
+        sj_observe_exception(&ep2);
+        ExitProcess(EXCEPTION_ACCESS_VIOLATION);
+    }
+    if (mode=="jit_live") {
+        no_dump=true;
+        g_sj_trace_lookup=mock_trace_lookup;
+        unsigned char *code=static_cast<unsigned char *>(
+            VirtualAlloc(nullptr,4096,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE));
+        if (!code) return 7;
+        /* mov rax, 0x1234; mov eax, [rax]; ret */
+        static const unsigned char insns[] = {
+            0x48, 0xb8, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x8b, 0x00,
+            0xc3
+        };
+        memcpy(code+0x40, insns, sizeof(insns));
+        sj_telemetry_add_range(page,reinterpret_cast<uintptr_t>(code),4096,SJ_RANGE_TRACE_MCODE);
+        auto fn=reinterpret_cast<int(*)()>(code+0x40);
+        return fn();
     }
     no_dump=mode=="nodump";
     if (mode=="master") dump_path=L"donotstarvetogether_master.dmp";

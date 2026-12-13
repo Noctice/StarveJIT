@@ -19,7 +19,7 @@ VM_XCFLAGS ?= -DLUAJIT_DISABLE_FFI -DSTARVEJIT=1
 WIN64_CROSS ?= x86_64-w64-mingw32-
 MAKE_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 
-.PHONY: all vm dst vm-win64 dst-win64 clean test test-win64 diff-test test-upstream bench package-release package-workshop
+.PHONY: all vm dst vm-win64 dst-win64 clean test test-win64 diff-test test-upstream bench package-release package-workshop verify-rvas test-reporter test-invariants test-dst-opt
 
 define atomic_install
 	@cp -f $(1) $(2).tmp.$$$$ && mv -f $(2).tmp.$$$$ $(2) || { rm -f $(2).tmp.$$$$; exit 1; }
@@ -53,6 +53,7 @@ dst: vm
 	@mkdir -p $(BIN_DIR) $(LIB_DIR)
 	$(call atomic_install,$(DST_DIR)/libstarvejit_dst.so,$(STARVEJIT_DST_SO))
 	$(call atomic_install,$(DST_DIR)/libstarvejit_dst_bindings.a,$(LIB_DIR)/libstarvejit_dst_bindings.a)
+	$(call atomic_install_exec,$(ROOT)/tools/install.sh,$(BIN_DIR)/install_linux.sh)
 	$(call atomic_install_exec,$(DST_DIR)/starvejit-dst-launch,$(BIN_DIR)/starvejit-dst-launch)
 	@echo "Built $(STARVEJIT_DST_SO), $(LIB_DIR)/libstarvejit_dst_bindings.a, $(BIN_DIR)/starvejit-dst-launch"
 
@@ -69,21 +70,57 @@ vm-win64:
 	@mkdir -p $(BIN_DIR) $(LIB_DIR)
 	$(call atomic_install,$(VM_DIR)/luajit.exe,$(STARVEJIT_WIN64_EXE))
 	$(call atomic_install,$(VM_DIR)/libluajit.a,$(STARVEJIT_WIN64_A))
+	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(STARVEJIT_WIN64_EXE)"'
 	@echo "Built $(STARVEJIT_WIN64_EXE), $(STARVEJIT_WIN64_A)"
 
 dst-win64: vm-win64
 	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) WIN64_CC=$(WIN64_CROSS)gcc WIN64_CXX=$(WIN64_CROSS)g++ win64
 	@mkdir -p $(BIN_DIR) $(LIB_DIR)/win64
 	$(call atomic_install,$(DST_DIR)/win64_out/dbghelp.dll,$(STARVEJIT_WIN64_DLL))
+	$(call atomic_install_exec,$(ROOT)/tools/install.sh,$(BIN_DIR)/install_linux.sh)
 	$(call atomic_install_exec,$(DST_DIR)/starvejit-dst-win64-install,$(BIN_DIR)/starvejit-dst-win64-install)
 	$(call atomic_install_exec,$(DST_DIR)/starvejit-dst-win64-uninstall,$(BIN_DIR)/starvejit-dst-win64-uninstall)
+	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(STARVEJIT_WIN64_DLL)" && check_windows_imports "$(LIB_DIR)/win64/StarveJIT/StarveJITReporter.exe"'
 	@echo "Built $(STARVEJIT_WIN64_DLL), $(BIN_DIR)/starvejit-dst-win64-install, $(BIN_DIR)/starvejit-dst-win64-uninstall"
 
+test-invariants:
+	@python3 $(ROOT)/tools/check_repo_invariants.py
+
+verify-rvas:
+	@python3 $(ROOT)/tools/verify_win64_rvas.py
+	@python3 $(ROOT)/tests/dst/test_win64_rvas.py
+
+test-reporter:
+	cmake -S $(DST_DIR)/reporter -B $(ROOT)/build/reporter-tests -DSJ_REPORTER_TESTS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+	cmake --build $(ROOT)/build/reporter-tests --parallel $(MAKE_JOBS)
+	@STARVEJIT_REPORTS=0 python3 $(ROOT)/tests/reporter/test_reporter.py
+
+test-dst-opt: vm
+	@bash -euo pipefail -c ' \
+		td=$$(mktemp -d "$${TMPDIR:-/tmp}/sj_dst_opt_test_XXXXXX"); \
+		trap "rm -rf \"$$td\"" EXIT; \
+		gcc -O2 -fno-strict-aliasing -DSTARVEJIT=1 -DSTARVEJIT_OPT_UNIT_TEST=1 -DLUAJIT_DISABLE_FFI \
+			-I"$(VM_DIR)" -I"$(DST_DIR)" -c "$(DST_DIR)/sj_dst_opt_linux.c" -o "$$td/opt_linux.o"; \
+		gcc -O2 -I"$(VM_DIR)" -I"$(DST_DIR)" "$(ROOT)/tests/c_api/test_dst_opt_win64_r12.c" -lm -o "$$td/test_win64_r12"; \
+		STARVEJIT_REPORTS=0 "$$td/test_win64_r12"; \
+		cnt=1; \
+		for src in "$(ROOT)"/tests/c_api/test_dst_opt_linux_r*.c; do \
+			base=$$(basename "$$src" .c); \
+			gcc -O2 -fno-strict-aliasing -DSTARVEJIT=1 -DSTARVEJIT_OPT_UNIT_TEST=1 -DLUAJIT_DISABLE_FFI \
+				-I"$(VM_DIR)" -I"$(DST_DIR)" "$$src" "$$td/opt_linux.o" "$(STARVEJIT_A)" -lm -ldl -o "$$td/$$base"; \
+			STARVEJIT_REPORTS=0 "$$td/$$base" >/dev/null; \
+			cnt=$$((cnt+1)); \
+		done; \
+		echo "[OK] Passed $$cnt dst-opt C unit suites"; \
+	'
+
 test: vm dst
-	@python3 $(ROOT)/tests/run_tests.py
+	@python3 $(ROOT)/tools/check_repo_invariants.py
+	@python3 $(ROOT)/tests/dst/test_linux_setup.py
+	@STARVEJIT_REPORTS=0 python3 $(ROOT)/tests/run_tests.py
 
 test-win64: dst-win64
-	@python3 $(ROOT)/tests/run_tests_win64.py
+	@STARVEJIT_REPORTS=0 python3 $(ROOT)/tests/run_tests_win64.py
 
 diff-test: vm
 	@python3 $(ROOT)/tests/run_diff.py
@@ -108,5 +145,5 @@ clean:
 		$(LIB_DIR)/libstarvejit_dst_bindings.a $(BIN_DIR)/starvejit-dst-launch \
 		$(BIN_DIR)/starvejit-prof \
 		$(STARVEJIT_WIN64_EXE) $(STARVEJIT_WIN64_A) $(STARVEJIT_WIN64_DLL) \
-		$(BIN_DIR)/starvejit-dst-win64-install $(BIN_DIR)/starvejit-dst-win64-uninstall
+		$(BIN_DIR)/install_linux.sh $(BIN_DIR)/starvejit-dst-win64-install $(BIN_DIR)/starvejit-dst-win64-uninstall
 	@rmdir $(LIB_DIR)/win64 2>/dev/null || true

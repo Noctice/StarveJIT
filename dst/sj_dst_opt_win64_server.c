@@ -3414,6 +3414,8 @@ static void sj_srv_init_luna_tables(void)
 }
 
 static void sj_srv_rm3_preser_on_reset(void);
+static void sj_srv_pw_ro_reset(void);
+static void sj_srv_pw_ro_reset_if_g(global_State *g);
 
 static void sj_srv_purge_lua_caches(void)
 {
@@ -3431,6 +3433,7 @@ static void sj_srv_purge_lua_caches(void)
   g_srv_entity_lo_ref = LUA_NOREF;
   g_srv_entity_hi_ref = LUA_NOREF;
   g_srv_ent_mt_ref    = LUA_NOREF;
+  sj_srv_pw_ro_reset();
   sj_srv_fe_cell_snap_invalidate();
   sj_srv_rm3_preser_on_reset();
 }
@@ -3569,6 +3572,7 @@ void sj_dst_opt_win64_server_on_lua_close(lua_State *L)
         g_srv_luna[i].cached_mt        = NULL;
       }
     }
+    sj_srv_pw_ro_reset_if_g(g);
   }
   sj_srv_fe_cell_snap_invalidate();
   sj_srv_rm3_preser_on_reset();
@@ -4487,7 +4491,556 @@ static int32_t sj_srv_dir_sim_get_nents(void *proxy, double *out)
   return 1;
 }
 
-/* --- Opt 64A: Mandatory zero-Lua-reentry safety kernels --- */
+/* --- Opt 64A / Opt 61B: Mandatory zero-Lua-reentry safety kernels --- */
+typedef void (*sj_srv_phys_upd_act_fn)(void *comp, uint8_t notify_lua);
+static sj_srv_phys_upd_act_fn g_orig_srv_phys_update_active = NULL;
+static int g_srv_phys_update_active_hooked = 0;
+static int g_srv_phys_suppress_wake_lua    = 0;
+static int g_srv_phys_in_direct_bridge     = 0;
+
+/* Pinned read-only GC pointers populated outside Direct-Bridge (in
+   sj_srv_phys_update_active_hook on normal engine/Lua wakes) so Direct-Bridge
+   Physics helpers can prove OnPhysicsWake is a literal no-op with ZERO Lua
+   C-API calls and ZERO writes to L! All pinned objects are rooted in
+   LUA_REGISTRYINDEX (ABA-proof) and cleared on lua_close / state switch. */
+static lua_State    *g_srv_pw_ro_L          = NULL;
+static global_State *g_srv_pw_ro_g          = NULL;
+static const GCtab  *g_srv_pw_ro_ents       = NULL;
+static const GCstr  *g_srv_pw_ro_str_ents   = NULL;
+static const GCstr  *g_srv_pw_ro_str_onpw   = NULL;
+static const GCstr  *g_srv_pw_ro_str_comps  = NULL;
+static const GCstr  *g_srv_pw_ro_str_index  = NULL;
+static const GCstr  *g_srv_pw_ro_str_under  = NULL;
+static const void   *g_srv_pw_ro_stock_fn   = NULL;
+static const void   *g_srv_pw_ro_class_idx  = NULL;
+static int           g_srv_pw_ro_stock_bad  = 0;
+static int           g_srv_pw_ro_cidx_tries = 0;
+
+static void sj_srv_pw_ro_reset(void)
+{
+  g_srv_pw_ro_L          = NULL;
+  g_srv_pw_ro_g          = NULL;
+  g_srv_pw_ro_ents       = NULL;
+  g_srv_pw_ro_str_ents   = NULL;
+  g_srv_pw_ro_str_onpw   = NULL;
+  g_srv_pw_ro_str_comps  = NULL;
+  g_srv_pw_ro_str_index  = NULL;
+  g_srv_pw_ro_str_under  = NULL;
+  g_srv_pw_ro_stock_fn   = NULL;
+  g_srv_pw_ro_class_idx  = NULL;
+  g_srv_pw_ro_stock_bad  = 0;
+  g_srv_pw_ro_cidx_tries = 0;
+}
+
+static void sj_srv_pw_ro_reset_if_g(global_State *g)
+{
+  if (g_srv_pw_ro_g == g)
+    sj_srv_pw_ro_reset();
+}
+
+/* Exact Win64 Build 765779 active-state predicate matching
+   cPhysicsComponent::UpdateActiveState (srv 0x09a040 / cli 0x0a5850, +0x1d..+0x52). */
+SJ_SRV_API int sj_srv_phys_should_be_active(const uint8_t *phys)
+{
+  const uint8_t *ent;
+  if (!phys || phys[0xa4] == 0)
+    return 0;
+  ent = *(const uint8_t *const *)(phys + 0x18);
+  if (!ent)
+    return 0;
+  if (*(const uint16_t *)(phys + 0xa6) == 0 &&
+      ent[0x1c4] != 0 &&
+      phys[0xa5] == 0)
+    return 0;
+  if (*(void *const *)(ent + 0xa0) != NULL)
+    return 0;
+  return 1;
+}
+
+/* Exact Win64 Build 765779 Bullet membership check: btRigidBody::m_broadphaseHandle
+   is at body + 0xc8 on MSVC x64 (srv 0x09a040 / cli 0x0a5850, +0x54/+0x81). */
+SJ_SRV_API int sj_srv_phys_is_in_world_now(const uint8_t *phys)
+{
+  const uint8_t *body;
+  if (!phys)
+    return 0;
+  body = *(const uint8_t *const *)(phys + 0x78);
+  if (!body)
+    return 0;
+  return (*(void *const *)(body + 0xc8) != NULL) ? 1 : 0;
+}
+
+/* Opt 64A / Opt 61B: Exact zero-Lua-reentry decision kernel for Direct-Bridge
+   Physics methods that call UpdateActiveState (SetShape / SetActive /
+   SetDontRemoveOnSleep).
+   Returns:
+      0 -> zero Lua callback possible; run directly on IR_CALLXS
+      1 -> wake transition with OnPhysicsWake proven no-op; suppress notify_lua
+     -1 -> deopt cleanly to Lua C-call so OnPhysicsWake/OnPhysicsSleep runs */
+SJ_SRV_API int sj_srv_phys_direct_action_decide(int has_body, int in_world,
+                                                int want_after, int notify_lua,
+                                                int wake_skip_proven)
+{
+  if (!has_body)
+    return 0; /* UpdateActiveState returns immediately at +0x17. */
+  if (want_after) {
+    if (in_world)
+      return 0; /* Already active -> UpdateActiveState returns at +0x5c. */
+    if (!notify_lua)
+      return 0; /* notify_lua == 0 -> no Lua call. */
+    if (wake_skip_proven)
+      return 1; /* OnPhysicsWake proven no-op -> suppress notify_lua! */
+    return -1;  /* Fall back to Lua C-call so OnPhysicsWake runs synchronously. */
+  } else {
+    if (!in_world)
+      return 0; /* Already inactive -> UpdateActiveState returns at +0x89. */
+    if (!notify_lua)
+      return 0; /* notify_lua == 0 -> no Lua call. */
+    return -1;  /* Sleep transition -> fall back to Lua C-call for OnPhysicsSleep. */
+  }
+}
+
+/* Opt 62A: Bounded read-only __index metatable-chain step decision kernel. */
+SJ_SRV_API int sj_srv_pw_ro_chain_decide_step(int has_key, int has_mt, int idx_kind,
+                                              int depth, int max_depth)
+{
+  if (has_key)
+    return 0; /* Key present -> callback may be defined -> fallback! */
+  if (!has_mt)
+    return 1; /* No metatable -> guaranteed nil! */
+  if (idx_kind == 0)
+    return 1; /* Metatable has NO __index (e.g. Class mt = {__call=...}) -> nil! */
+  if (depth + 1 >= max_depth)
+    return 0; /* Cycle or deep chain -> cannot prove -> fallback! */
+  if (idx_kind == 1)
+    return 2; /* Follow table __index. */
+  if (idx_kind == 2)
+    return 3; /* Follow Class(props) __index closure (check "_" + advance to mt). */
+  return 0;   /* Unknown __index function/value -> fallback! */
+}
+
+static inline int sj_srv_pw_ro_tab_has_key(const GCtab *t, const GCstr *key)
+{
+  cTValue *tv = sj_srv_lj_tab_getstr_fast(t, key);
+  return (tv != NULL && !tvisnil(tv)) ? 1 : 0;
+}
+
+/* Bounded read-only __index chain walker matching LuaJIT lj_meta_tget +
+   scripts/class.lua:__index (line 28). Returns 1 ONLY when proven that
+   t[key] == nil with ZERO Lua API calls and ZERO mutations to L! */
+static int sj_srv_pw_ro_chain_lacks_key(const GCtab *t, const GCstr *key, int max_depth)
+{
+  const GCtab *cur = t;
+  int depth;
+  if (!cur)
+    return 1;
+  for (depth = 0; depth < max_depth; depth++) {
+    int has_key = sj_srv_pw_ro_tab_has_key(cur, key);
+    const GCtab *mt = tabref(cur->metatable);
+    cTValue *idx_tv = NULL;
+    int idx_kind = 0;
+    int step;
+    if (mt) {
+      if (!g_srv_pw_ro_str_index)
+        return 0;
+      idx_tv = sj_srv_lj_tab_getstr_fast(mt, g_srv_pw_ro_str_index);
+      if (!idx_tv || tvisnil(idx_tv))
+        idx_kind = 0;
+      else if (tvistab(idx_tv))
+        idx_kind = 1;
+      else if (tvisfunc(idx_tv) && g_srv_pw_ro_class_idx != NULL &&
+               (const void *)funcV(idx_tv) == g_srv_pw_ro_class_idx)
+        idx_kind = 2;
+      else
+        idx_kind = 3;
+    }
+    step = sj_srv_pw_ro_chain_decide_step(has_key, mt != NULL, idx_kind, depth, max_depth);
+    if (step == 1)
+      return 1;
+    if (step == 0)
+      return 0;
+    if (step == 2) {
+      cur = tabV(idx_tv);
+    } else { /* step == 3: Class(props) __index closure: check "_" then getmetatable(cur) */
+      cTValue *utv;
+      if (!g_srv_pw_ro_str_under)
+        return 0;
+      utv = sj_srv_lj_tab_getstr_fast(cur, g_srv_pw_ro_str_under);
+      if (!utv || !tvistab(utv))
+        return 0; /* Missing/non-table "_" would error in __index -> fallback */
+      if (!sj_srv_pw_ro_chain_lacks_key(tabV(utv), key, 2))
+        return 0;
+      cur = mt;
+    }
+  }
+  return 0;
+}
+
+/* 100% READ-ONLY proof that scripts/mainfunctions.lua:OnPhysicsWake(guid) is a
+   literal no-op. Zero Lua C-API calls, zero stack/GC mutations, 100% mod-safe
+   (dynamically re-verifies _G.OnPhysicsWake == stock_fn and _G.Ents == ents). */
+static int sj_srv_phys_can_skip_wake_readonly(const uint8_t *comp)
+{
+  const uint8_t *ent, *sim;
+  lua_State *L;
+  uint32_t guid;
+  const GCtab *env, *inst, *comps;
+  cTValue *tv;
+
+  if (!comp || !g_srv_pw_ro_L || g_srv_pw_ro_stock_bad ||
+      !g_srv_pw_ro_ents || !g_srv_pw_ro_str_onpw ||
+      !g_srv_pw_ro_str_comps || !g_srv_pw_ro_stock_fn)
+    return 0;
+  ent = *(const uint8_t *const *)(comp + 0x18);
+  if (!ent) return 0;
+  sim = *(const uint8_t *const *)(ent + 0xf0);
+  if (!sim) return 0;
+  L = *(lua_State *const *)(sim + 0xb0);
+  if (L != g_srv_pw_ro_L)
+    return 0;
+
+  env = tabref(L->env);
+  if (!env) return 0;
+  tv = sj_srv_lj_tab_getstr_fast(env, g_srv_pw_ro_str_onpw);
+  if (!tv || !tvisfunc(tv) || (const void *)funcV(tv) != g_srv_pw_ro_stock_fn)
+    return 0;
+  if (g_srv_pw_ro_str_ents) {
+    cTValue *etv = sj_srv_lj_tab_getstr_fast(env, g_srv_pw_ro_str_ents);
+    if (!etv || !tvistab(etv) || tabV(etv) != g_srv_pw_ro_ents)
+      return 0;
+  }
+  if (tabref(g_srv_pw_ro_ents->metatable) != NULL)
+    return 0;
+
+  guid = *(const uint32_t *)(ent + 0x08);
+  tv = sj_lj_tab_getu32_fast(g_srv_pw_ro_ents, guid);
+  if (!tv || tvisnil(tv))
+    return 1; /* Ents[guid] == nil -> OnPhysicsWake is a no-op! */
+  if (!tvistab(tv))
+    return 0;
+  inst = tabV(tv);
+  if (!sj_srv_pw_ro_chain_lacks_key(inst, g_srv_pw_ro_str_onpw, 6))
+    return 0;
+
+  tv = sj_srv_lj_tab_getstr_fast(inst, g_srv_pw_ro_str_comps);
+  if (!tv || !tvistab(tv))
+    return 0;
+  comps = tabV(tv);
+  if (tabref(comps->metatable) != NULL)
+    return 0;
+
+  /* Single-pass scan over inst.components */
+  {
+    uint32_t i, asz = comps->asize, hm = comps->hmask;
+    if (asz > 0) {
+      const TValue *arr = tvref(comps->array);
+      for (i = 0; i < asz; i++) {
+        if (!tvisnil(&arr[i])) {
+          if (!tvistab(&arr[i]) ||
+              !sj_srv_pw_ro_chain_lacks_key(tabV(&arr[i]), g_srv_pw_ro_str_onpw, 6))
+            return 0;
+        }
+      }
+    }
+    if (hm > 0) {
+      const Node *nd = noderef(comps->node);
+      for (i = 0; i <= hm; i++) {
+        if (!tvisnil(&nd[i].val)) {
+          if (!tvistab(&nd[i].val) ||
+              !sj_srv_pw_ro_chain_lacks_key(tabV(&nd[i].val), g_srv_pw_ro_str_onpw, 6))
+            return 0;
+        }
+      }
+    } else {
+      const Node *nd = noderef(comps->node);
+      if (!tvisnil(&nd[0].val)) {
+        if (!tvistab(&nd[0].val) ||
+            !sj_srv_pw_ro_chain_lacks_key(tabV(&nd[0].val), g_srv_pw_ro_str_onpw, 6))
+          return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static int sj_srv_pw_ent_has_func_index_ro(uint32_t guid)
+{
+  cTValue *tv;
+  const GCtab *inst, *comps;
+  uint32_t i, asz, hm;
+  if (!g_srv_pw_ro_ents || !g_srv_pw_ro_str_comps || !g_srv_pw_ro_str_index)
+    return 0;
+  if (tabref(g_srv_pw_ro_ents->metatable) != NULL)
+    return 0;
+  tv = sj_lj_tab_getu32_fast(g_srv_pw_ro_ents, guid);
+  if (!tv || !tvistab(tv)) return 0;
+  inst = tabV(tv);
+  tv = sj_srv_lj_tab_getstr_fast(inst, g_srv_pw_ro_str_comps);
+  if (!tv || !tvistab(tv)) return 0;
+  comps = tabV(tv);
+  if (tabref(comps->metatable) != NULL) return 0;
+  asz = comps->asize;
+  if (asz > 0) {
+    const TValue *arr = tvref(comps->array);
+    for (i = 0; i < asz; i++) {
+      if (tvistab(&arr[i])) {
+        const GCtab *mt = tabref(tabV(&arr[i])->metatable);
+        if (mt) {
+          cTValue *itv = sj_srv_lj_tab_getstr_fast(mt, g_srv_pw_ro_str_index);
+          if (itv && tvisfunc(itv)) return 1;
+        }
+      }
+    }
+  }
+  hm = comps->hmask;
+  {
+    const Node *nd = noderef(comps->node);
+    for (i = 0; i <= hm; i++) {
+      if (tvistab(&nd[i].val)) {
+        const GCtab *mt = tabref(tabV(&nd[i].val)->metatable);
+        if (mt) {
+          cTValue *itv = sj_srv_lj_tab_getstr_fast(mt, g_srv_pw_ro_str_index);
+          if (itv && tvisfunc(itv)) return 1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static void sj_srv_pw_discover_class_index(lua_State *L, uint32_t guid)
+{
+  int base_top;
+  int comp_checked = 0;
+
+  if (!L || !g_srv_pw_ro_ents || g_srv_pw_ro_class_idx != NULL)
+    return;
+  if (g_srv_pw_ro_cidx_tries >= 64)
+    return;
+  g_srv_pw_ro_cidx_tries++;
+  if (!lua_checkstack(L, 10))
+    return;
+  base_top = lua_gettop(L);
+
+  lua_pushliteral(L, "Ents");
+  lua_rawget(L, LUA_GLOBALSINDEX);
+  if (!lua_istable(L, -1)) {
+    lua_settop(L, base_top);
+    return;
+  }
+  if (guid <= (uint32_t)INT32_MAX) {
+    lua_rawgeti(L, -1, (int)guid);
+  } else {
+    lua_pushnumber(L, (lua_Number)guid);
+    lua_rawget(L, -2);
+  }
+  if (!lua_istable(L, -1)) {
+    lua_settop(L, base_top);
+    return;
+  }
+  lua_pushliteral(L, "components");
+  lua_rawget(L, -2);
+  if (!lua_istable(L, -1)) {
+    lua_settop(L, base_top);
+    return;
+  }
+  lua_pushnil(L);
+  while (comp_checked < 32 && lua_next(L, -2) != 0) {
+    comp_checked++;
+    if (lua_istable(L, -1) && lua_getmetatable(L, -1)) {
+      lua_pushliteral(L, "__index");
+      lua_rawget(L, -2);
+      if (lua_isfunction(L, -1) && tvisfunc(L->top - 1)) {
+        const void *fn_ptr = (const void *)funcV(L->top - 1);
+        lua_Debug ar;
+        memset(&ar, 0, sizeof(ar));
+        lua_pushvalue(L, -1);
+        if (lua_getinfo(L, ">S", &ar) &&
+            ar.source && strstr(ar.source, "class.lua") != NULL &&
+            ar.linedefined == 28) {
+          g_srv_pw_ro_class_idx = fn_ptr;
+          lua_pushvalue(L, -1);
+          (void)luaL_ref(L, LUA_REGISTRYINDEX);
+          lua_settop(L, base_top);
+          return;
+        }
+      }
+      lua_pop(L, 2); /* __index + mt */
+    }
+    lua_pop(L, 1); /* value; keep key for lua_next */
+  }
+  lua_settop(L, base_top);
+}
+
+/* Called ONLY outside Direct-Bridge (from sj_srv_phys_update_active_hook right
+   before stock UpdateActiveState invokes lua_getfield("OnPhysicsWake")). */
+static void sj_srv_pw_ro_try_init(lua_State *L, uint32_t guid)
+{
+  int top;
+  const void *stock_fn = NULL;
+  const GCtab *ents_t = NULL;
+
+  if (!L)
+    return;
+  if (g_srv_pw_ro_L == L) {
+    if (!g_srv_pw_ro_stock_bad && g_srv_pw_ro_class_idx == NULL &&
+        g_srv_pw_ro_cidx_tries < 64 && sj_srv_pw_ent_has_func_index_ro(guid)) {
+      sj_srv_pw_discover_class_index(L, guid);
+    }
+    return;
+  }
+
+  sj_srv_pw_ro_reset();
+  if (!lua_checkstack(L, 10))
+    return;
+  top = lua_gettop(L);
+
+  /* Raw global lookups avoid strict.lua __index errors during early bootstrap. */
+  lua_pushliteral(L, "OnPhysicsWake");
+  lua_rawget(L, LUA_GLOBALSINDEX);
+  if (!lua_isfunction(L, -1) || !tvisfunc(L->top - 1)) {
+    lua_settop(L, top);
+    return;
+  }
+  stock_fn = (const void *)funcV(L->top - 1);
+  {
+    lua_Debug ar;
+    memset(&ar, 0, sizeof(ar));
+    lua_pushvalue(L, -1);
+    if (!lua_getinfo(L, ">S", &ar) ||
+        !ar.source || strstr(ar.source, "mainfunctions.lua") == NULL) {
+      /* Mod replaced _G.OnPhysicsWake -> never skip on this L. */
+      g_srv_pw_ro_L = L;
+      g_srv_pw_ro_g = G(L);
+      g_srv_pw_ro_stock_bad = 1;
+      lua_settop(L, top);
+      return;
+    }
+  }
+
+  lua_pushliteral(L, "Ents");
+  lua_rawget(L, LUA_GLOBALSINDEX);
+  if (!tvistab(L->top - 1)) {
+    lua_settop(L, top);
+    return;
+  }
+  ents_t = tabV(L->top - 1);
+  if (tabref(ents_t->metatable) != NULL) {
+    lua_settop(L, top);
+    return;
+  }
+
+  /* Pin Ents + stock OnPhysicsWake closure + interned keys in LUA_REGISTRYINDEX
+     so GC can never collect or reuse their pointers while L is alive. */
+  (void)luaL_ref(L, LUA_REGISTRYINDEX); /* pops Ents */
+  (void)luaL_ref(L, LUA_REGISTRYINDEX); /* pops OnPhysicsWake */
+
+  lua_pushliteral(L, "Ents");
+  g_srv_pw_ro_str_ents = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+
+  lua_pushliteral(L, "OnPhysicsWake");
+  g_srv_pw_ro_str_onpw = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+
+  lua_pushliteral(L, "components");
+  g_srv_pw_ro_str_comps = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+
+  lua_pushliteral(L, "__index");
+  g_srv_pw_ro_str_index = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+
+  lua_pushliteral(L, "_");
+  g_srv_pw_ro_str_under = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+
+  g_srv_pw_ro_ents      = ents_t;
+  g_srv_pw_ro_stock_fn  = stock_fn;
+  g_srv_pw_ro_stock_bad = 0;
+  g_srv_pw_ro_L         = L;
+  g_srv_pw_ro_g         = G(L);
+
+  lua_settop(L, top);
+
+  if (sj_srv_pw_ent_has_func_index_ro(guid))
+    sj_srv_pw_discover_class_index(L, guid);
+}
+
+/* Detour on cPhysicsComponent::UpdateActiveState (srv 0x09a040 / cli 0x0a5850):
+   1. When g_srv_phys_suppress_wake_lua == 1 (called from guarded Direct-Bridge
+      SetActive/SetDontRemoveOnSleep/SetShape after zero-Lua-API proof), passes
+      notify_lua = 0 to original so zero Lua re-entry occurs inside IR_CALLXS.
+   2. On normal (non-Direct-Bridge) wakes, lazily pins read-only GC pointers once
+      per lua_State and fast-skips proven no-op OnPhysicsWake calls (Opt 20A). */
+static void sj_srv_phys_update_active_hook(void *comp, uint8_t notify_lua)
+{
+  const uint8_t *p = (const uint8_t *)comp;
+  const uint8_t *body;
+  int in_bullet, want;
+
+  if (!p) {
+    g_orig_srv_phys_update_active(comp, notify_lua);
+    return;
+  }
+  body = *(const uint8_t *const *)(p + 0x78);
+  if (!body)
+    return;
+
+  in_bullet = (*(void *const *)(body + 0xc8) != NULL);
+  want      = sj_srv_phys_should_be_active(p);
+
+  if (want) {
+    if (in_bullet)
+      return;
+    if (notify_lua) {
+      if (g_srv_phys_suppress_wake_lua) {
+        notify_lua = 0u;
+      } else if (!g_srv_phys_in_direct_bridge) {
+        const uint8_t *ent = *(const uint8_t *const *)(p + 0x18);
+        if (ent) {
+          const uint8_t *sim = *(const uint8_t *const *)(ent + 0xf0);
+          lua_State *L = sim ? *(lua_State *const *)(sim + 0xb0) : NULL;
+          if (L) {
+            uint32_t guid = *(const uint32_t *)(ent + 0x08);
+            sj_srv_pw_ro_try_init(L, guid);
+            if (sj_srv_phys_can_skip_wake_readonly(p))
+              notify_lua = 0u;
+          }
+        }
+      }
+    }
+    g_orig_srv_phys_update_active(comp, notify_lua);
+  } else {
+    if (!in_bullet)
+      return;
+    g_orig_srv_phys_update_active(comp, notify_lua);
+  }
+}
+
+static int sj_srv_install_phys_update_active(void)
+{
+  /* Exact 23B prologue of cPhysicsComponent::UpdateActiveState (srv 0x09a040 /
+     cli 0x0a5850): mov [rsp+8],rbx (5B); push rdi; sub rsp,0x20; mov rdi,rcx;
+     mov rcx,[rcx+0x78]; movzx ebx,dl; test rcx,rcx. Stolen prefix = 5B (0 RIP-rel). */
+  static const uint8_t sig_phys_upd_act[23] = {
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xec, 0x20, 0x48, 0x8b, 0xf9, 0x48, 0x8b, 0x49,
+    0x78, 0x0f, 0xb6, 0xda, 0x48, 0x85, 0xc9
+  };
+  uintptr_t orig_upd = 0;
+
+  if (!sj_srv_install_detour(g_srv_rvas->bullet.phys_update_active,
+                             sig_phys_upd_act, sizeof(sig_phys_upd_act), 5,
+                             (uintptr_t)sj_srv_phys_update_active_hook,
+                             &orig_upd, "cPhys::UpdateActiveState")) {
+    return 0;
+  }
+  g_orig_srv_phys_update_active = (sj_srv_phys_upd_act_fn)orig_upd;
+  g_srv_phys_update_active_hooked = 1;
+  return 1;
+}
+
 SJ_SRV_API int sj_srv_dir_setpos_is_leaf_safe(int ent_registered, int em_sleep_on,
                                               int has_parent, float dx, float dy, float dz,
                                               int has_phys, int phys_in_bullet,
@@ -4866,6 +5419,8 @@ static int32_t sj_srv_dir_phys_teleport(void *proxy, double x, double y, double 
   float pos[3];
   if (!comp) return -1;
   pos[0] = (float)x; pos[1] = (float)y; pos[2] = (float)z;
+  if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2]))
+    return -1; /* Opt 64A: let stock handle NaN/Inf safely */
   tr = *(uint8_t **)(comp + 0x28);
   if (!sj_srv_setpos_safe(tr, comp, pos[0], pos[1], pos[2]))
     return -1; /* Opt 64A */
@@ -4952,8 +5507,37 @@ static int32_t sj_srv_dir_phys_set_active(void *proxy, int32_t b)
 {
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
+  uint8_t en = b ? 1u : 0u;
+  int has_body, in_world, want_after, act;
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_active))(comp, b ? 1 : 0);
+  if (comp[0xa4] == en)
+    return 0; /* Exact match to SetActive +0x04: unchanged active flag is a no-op! */
+  has_body = (*(void *const *)(comp + 0x78) != NULL);
+  if (!has_body) {
+    ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_active))(comp, en);
+    return 0;
+  }
+  if (!g_srv_phys_update_active_hooked)
+    return -1;
+  in_world = sj_srv_phys_is_in_world_now(comp);
+  /* Predict want_after without mutating comp[0xa4] permanently. */
+  {
+    uint8_t saved = comp[0xa4];
+    comp[0xa4] = en;
+    want_after = sj_srv_phys_should_be_active(comp);
+    comp[0xa4] = saved;
+  }
+  act = sj_srv_phys_direct_action_decide(1, in_world, want_after, 1,
+                                         (want_after && !in_world)
+                                             ? sj_srv_phys_can_skip_wake_readonly(comp)
+                                             : 0);
+  if (act < 0)
+    return -1;
+  g_srv_phys_in_direct_bridge = 1;
+  if (act == 1) g_srv_phys_suppress_wake_lua = 1;
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_active))(comp, en);
+  g_srv_phys_suppress_wake_lua = 0;
+  g_srv_phys_in_direct_bridge = 0;
   return 0;
 }
 
@@ -4961,8 +5545,34 @@ static int32_t sj_srv_dir_phys_set_dontrem(void *proxy, int32_t b)
 {
   typedef void (*fn_t)(void *, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
+  uint8_t en = b ? 1u : 0u;
+  int has_body, in_world, want_after, act;
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_dontrem))(comp, b ? 1 : 0);
+  has_body = (*(void *const *)(comp + 0x78) != NULL);
+  if (!has_body) {
+    ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_dontrem))(comp, en);
+    return 0;
+  }
+  if (!g_srv_phys_update_active_hooked)
+    return -1;
+  in_world = sj_srv_phys_is_in_world_now(comp);
+  {
+    uint8_t saved = comp[0xa5];
+    comp[0xa5] = en;
+    want_after = sj_srv_phys_should_be_active(comp);
+    comp[0xa5] = saved;
+  }
+  act = sj_srv_phys_direct_action_decide(1, in_world, want_after, 1,
+                                         (want_after && !in_world)
+                                             ? sj_srv_phys_can_skip_wake_readonly(comp)
+                                             : 0);
+  if (act < 0)
+    return -1;
+  g_srv_phys_in_direct_bridge = 1;
+  if (act == 1) g_srv_phys_suppress_wake_lua = 1;
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_dontrem))(comp, en);
+  g_srv_phys_suppress_wake_lua = 0;
+  g_srv_phys_in_direct_bridge = 0;
   return 0;
 }
 
@@ -4993,31 +5603,54 @@ static int32_t sj_srv_dir_phys_clr_hist(void *proxy)
   return 0;
 }
 
-static int32_t sj_srv_dir_phys_set_sphere(void *proxy, double r)
+/* Opt 64A / Opt 61B: Guarded Direct-Bridge for Physics::SetSphere/SetCapsule/
+   SetCylinder (cPhysicsComponent::SetShape). Transitive disassembly proof on
+   both Build 765779 Win64 EXEs: UpdateActiveState (srv 0x09a040 / cli 0x0a5850)
+   is the ONLY Lua-reaching callee. Prove zero Lua re-entry BEFORE calling
+   SetShape and suppress notify_lua only when OnPhysicsWake is proven a no-op! */
+static int32_t sj_srv_dir_phys_set_shape_guarded(void *proxy, int32_t shape_type,
+                                                 double r, double h)
 {
   typedef void (*fn_t)(void *, int32_t, float, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
-  if (!comp) return -1;
-  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_shape))(comp, 2, (float)r, 0.0f);
+  const uint8_t *old_body;
+  int notify_lua, want_after, act;
+  if (!comp || !g_srv_phys_update_active_hooked)
+    return -1;
+  old_body = *(const uint8_t *const *)(comp + 0x78);
+  /* Exact match to SetShape (+0x163..+0x181):
+     notify_lua = (old_body == NULL || old_body->m_broadphaseHandle != NULL). */
+  notify_lua = (!old_body || *(void *const *)(old_body + 0xc8) != NULL) ? 1 : 0;
+  want_after = sj_srv_phys_should_be_active(comp);
+  /* Newly created btRigidBody has m_broadphaseHandle == NULL (in_world == 0). */
+  act = sj_srv_phys_direct_action_decide(1, 0, want_after, notify_lua,
+                                         (want_after && notify_lua)
+                                             ? sj_srv_phys_can_skip_wake_readonly(comp)
+                                             : 0);
+  if (act < 0)
+    return -1;
+  g_srv_phys_in_direct_bridge = 1;
+  if (act == 1) g_srv_phys_suppress_wake_lua = 1;
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_shape))(
+      comp, shape_type, (float)r, (float)h);
+  g_srv_phys_suppress_wake_lua = 0;
+  g_srv_phys_in_direct_bridge = 0;
   return 0;
+}
+
+static int32_t sj_srv_dir_phys_set_sphere(void *proxy, double r)
+{
+  return sj_srv_dir_phys_set_shape_guarded(proxy, 2, r, 0.0);
 }
 
 static int32_t sj_srv_dir_phys_set_capsule(void *proxy, double r, double h)
 {
-  typedef void (*fn_t)(void *, int32_t, float, float);
-  uint8_t *comp = sj_srv_comp_resolve(proxy);
-  if (!comp) return -1;
-  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_shape))(comp, 1, (float)r, (float)h);
-  return 0;
+  return sj_srv_dir_phys_set_shape_guarded(proxy, 1, r, h);
 }
 
 static int32_t sj_srv_dir_phys_set_cylinder(void *proxy, double r, double h)
 {
-  typedef void (*fn_t)(void *, int32_t, float, float);
-  uint8_t *comp = sj_srv_comp_resolve(proxy);
-  if (!comp) return -1;
-  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_phys_set_shape))(comp, 3, (float)r, (float)h);
-  return 0;
+  return sj_srv_dir_phys_set_shape_guarded(proxy, 3, r, h);
 }
 
 /* --- Wave 2/4 AnimState leaves --- */
@@ -5743,10 +6376,12 @@ static int32_t sj_srv_dir_snd_set_mute(void *proxy, int32_t b)
 
 static int32_t sj_srv_dir_fol_set_offset(void *proxy, double x, double y, double z)
 {
-  typedef void (*fn_t)(void *, float, float, float);
+  typedef void (*fn_t)(void *, const float[3]);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
+  float v[3];
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_fol_set_offset))(comp, (float)x, (float)y, (float)z);
+  v[0] = (float)x; v[1] = (float)y; v[2] = (float)z;
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_fol_set_offset))(comp, v);
   return 0;
 }
 
@@ -6725,6 +7360,12 @@ static int sj_srv_verify_direct_bridge(void)
   static const uint8_t sig_nm_ref[8]   = {0x48, 0x85, 0xd2, 0x74, 0x13, 0x48, 0x8b, 0x89};
   static const uint8_t sig_m_tco[8]    = {0x4c, 0x8b, 0x89, 0xa0, 0x01, 0x00, 0x00, 0xf3};
   static const uint8_t sig_m_txy7[8]   = {0x48, 0x8b, 0x81, 0xa0, 0x01, 0x00, 0x00, 0xf3};
+  /* Exact 14B prologue of cFollowerComponent::SetOffset (srv 0x0aa180 / cli 0x0b57f0),
+     including movss xmm1, [rdx] (f3 0f 10 0a) proving const float v[3] pointer ABI. */
+  static const uint8_t sig_fol_off[14] = {
+    0x83, 0x79, 0x4c, 0x00, 0x0f, 0x84, 0x88, 0x00,
+    0x00, 0x00, 0xf3, 0x0f, 0x10, 0x0a
+  };
 
   if (!sj_srv_verify_bytes(g_srv_rvas->direct.fn_tr_update, sig_tr_upd, 8, "DB::cTransform::Update") ||
       !sj_srv_verify_bytes(g_srv_rvas->direct.fn_phys_get_vel, sig_p_vel, 8, "DB::cPhys::GetVel") ||
@@ -6766,7 +7407,8 @@ static int sj_srv_verify_direct_bridge(void)
       !sj_srv_verify_bytes(g_srv_rvas->direct.fn_pf_rem_wall, sig_pf_remw, 8, "DB::cPF::RemWall") ||
       !sj_srv_verify_bytes(g_srv_rvas->direct.fn_ent_can_pred_mvmt, sig_e_cpred, 8, "DB::cEnt::CanPredMvmt") ||
       !sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_get_tcoords, sig_m_tco, 8, "DB::cMap::GetTCoords") ||
-      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_get_txy, sig_m_txy7, 8, "DB::cMap::GetTXY")) {
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_get_txy, sig_m_txy7, 8, "DB::cMap::GetTXY") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_fol_set_offset, sig_fol_off, sizeof(sig_fol_off), "DB::cFollower::SetOffset")) {
     return 0;
   }
   if (sj_srv_verify_bytes(g_srv_rvas->direct.fn_ent_on_spawned, sig_e_onsp, 8, "Spawn::cEnt::OnSpawned") &&
@@ -12275,7 +12917,7 @@ void sj_dst_opt_win64_engine_init(uintptr_t exe_base, uint32_t timestamp,
   int opt1_adj = 0, opt1_defer = 0, opt1_phys = 0, opt1_sub = 0, opt1_slab = 0;
   int opt2_upd_gc = 0, opt2_jit = 0, opt3_mul = 0, opt3_tr = 0, opt4_hash = 0;
   int opt5_pu = 0, opt6_ge = 0, opt7_sh = 0, opt8_fe = 0;
-  int opt9_luna = 0, opt10_db = 0, opt10_reg = 0, opt11_zlib = 0;
+  int opt9_luna = 0, opt10_db = 0, opt10_reg = 0, opt10_phys_act = 0, opt11_zlib = 0;
   int opt12_bld = 0, opt12_anm = 0, opt13_prx = 0;
   int opt14_clean = 0, opt14_ser = 0, opt14_post = 0, opt14_tags = 0, opt14_bsw = 0;
   int opt15_upd = 0, opt15_wupd = 0, opt16_nv = 0, opt17_btstep = 0;
@@ -12298,6 +12940,11 @@ void sj_dst_opt_win64_engine_init(uintptr_t exe_base, uint32_t timestamp,
   g_srv_opt2_host_dirty = 0;
   g_srv_opt6_getent_hooked = 0;
   g_srv_opt31_deref_hooked = 0;
+  g_srv_phys_update_active_hooked = 0;
+  g_srv_phys_suppress_wake_lua = 0;
+  g_srv_phys_in_direct_bridge = 0;
+  g_orig_srv_phys_update_active = NULL;
+  sj_srv_pw_ro_reset();
 
   if (sj_srv_env_is_disabled("STARVEJIT_DST_ENGINE_OPT")) {
     if (g_srv_log)
@@ -12382,8 +13029,11 @@ void sj_dst_opt_win64_engine_init(uintptr_t exe_base, uint32_t timestamp,
     opt9_luna = sj_srv_install_opt9_luna_thunks();
   if (want_direct) {
     opt10_db = sj_srv_verify_direct_bridge();
-    if (opt10_db && L_or_null)
-      opt10_reg = sj_dst_opt_win64_server_register_direct(L_or_null);
+    if (opt10_db) {
+      opt10_phys_act = sj_srv_install_phys_update_active();
+      if (L_or_null)
+        opt10_reg = sj_dst_opt_win64_server_register_direct(L_or_null);
+    }
   }
   if (want_loadlua)
     opt11_zlib = sj_srv_install_opt11_loadlua();
@@ -12435,7 +13085,7 @@ void sj_dst_opt_win64_engine_init(uintptr_t exe_base, uint32_t timestamp,
     g_srv_log("%s engine opts (Win64 Unified Wave 8): Bullet(adj=%s,defer=%s,phys=%s,sub=%s,slab=%s,step=%d/4,integ=%d/3,shape=%d/2,w5=%d/3,mask=%d/3,sync=%s) "
               "JitReset=%s Mat4(mul=%s,tr=%s) StrHash=%s PostUpd=%s(ent=%s) GetEnt=%s "
               "Spatial=%s FindEnt=%s(v5.5=%d/4,snap=%s) LunaThunk=%d/%d DirectBridge=%s(reg=%d) LoadLuaV2=%s "
-              "AnimCache(b=%s,a=%s) Proxies=%d/9 RM3(clean=%s,ser=%s,post=%s,tags=%s,bsw=%d/4,vis=%s,clivis=%s,preser=%s) EM(upd=%s,wupd=%s) NvFast=%s",
+              "AnimCache(b=%s,a=%s) Proxies=%d/9 RM3(clean=%s,ser=%s,post=%s,tags=%s,bsw=%d/4,vis=%s,clivis=%s,preser=%s) EM(upd=%s,wupd=%s) NvFast=%s PhysAct=%s",
               R->is_client ? "Client" : "Server",
               !want_bullet ? "OFF" : (opt1_adj   ? "ON" : "SKIP"),
               !want_bullet ? "OFF" : (opt1_defer ? "ON" : "SKIP"),
@@ -12476,9 +13126,84 @@ void sj_dst_opt_win64_engine_init(uintptr_t exe_base, uint32_t timestamp,
               !want_rm3_preser  ? "OFF" : (opt31_preser  ? "ON" : "SKIP"),
               !want_em_upd ? "OFF" : (opt15_upd ? "ON" : "SKIP"),
               !want_em_upd ? "OFF" : (opt15_wupd ? "ON" : "SKIP"),
-              !want_nv_fast ? "OFF" : (opt16_nv ? "ON" : "SKIP"));
+              !want_nv_fast ? "OFF" : (opt16_nv ? "ON" : "SKIP"),
+              !want_direct ? "OFF" : (opt10_phys_act ? "ON" : "SKIP"));
   }
 }
+
+#ifdef STARVEJIT_WIN64_SRV_UNIT_TEST
+static SjWin64EngineRvas g_srv_ut_mock_rvas;
+
+SJ_SRV_API void sj_srv_ut_setup_phys_mocks(const SjSrvUtPhysMockFns *fns)
+{
+  sj_srv_pw_ro_reset();
+  g_srv_phys_suppress_wake_lua = 0;
+  g_srv_phys_in_direct_bridge = 0;
+  if (!fns) {
+    g_srv_rvas = &g_sj_win64_rvas_srv_765779;
+    g_srv_base = 0;
+    g_orig_srv_phys_update_active = NULL;
+    g_srv_phys_update_active_hooked = 0;
+    return;
+  }
+  memset(&g_srv_ut_mock_rvas, 0, sizeof(g_srv_ut_mock_rvas));
+  g_srv_ut_mock_rvas.direct.fn_fol_set_offset = (uintptr_t)fns->fol_set_offset;
+  g_srv_ut_mock_rvas.direct.fn_phys_set_pos   = (uintptr_t)fns->phys_set_pos;
+  g_srv_ut_mock_rvas.direct.fn_phys_clr_hist  = (uintptr_t)fns->phys_clr_hist;
+  g_srv_ut_mock_rvas.direct.fn_phys_set_active  = (uintptr_t)fns->phys_set_active;
+  g_srv_ut_mock_rvas.direct.fn_phys_set_dontrem = (uintptr_t)fns->phys_set_dontrem;
+  g_srv_ut_mock_rvas.direct.fn_phys_set_shape   = (uintptr_t)fns->phys_set_shape;
+  g_srv_rvas = &g_srv_ut_mock_rvas;
+  g_srv_base = 0;
+  g_orig_srv_phys_update_active = fns->phys_orig_update_active;
+  g_srv_phys_update_active_hooked = fns->update_active_hooked ? 1 : 0;
+}
+
+SJ_SRV_API void sj_srv_ut_call_phys_update_active_hook(void *comp, uint8_t notify_lua)
+{
+  sj_srv_phys_update_active_hook(comp, notify_lua);
+}
+
+SJ_SRV_API int sj_srv_ut_phys_can_skip_wake_readonly(const uint8_t *comp)
+{
+  return sj_srv_phys_can_skip_wake_readonly(comp);
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_fol_set_offset(void *proxy, double x, double y, double z)
+{
+  return sj_srv_dir_fol_set_offset(proxy, x, y, z);
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_phys_teleport(void *proxy, double x, double y, double z)
+{
+  return sj_srv_dir_phys_teleport(proxy, x, y, z);
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_phys_set_active(void *proxy, int32_t b)
+{
+  return sj_srv_dir_phys_set_active(proxy, b);
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_phys_set_dontrem(void *proxy, int32_t b)
+{
+  return sj_srv_dir_phys_set_dontrem(proxy, b);
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_phys_set_sphere(void *proxy, double r)
+{
+  return sj_srv_dir_phys_set_sphere(proxy, r);
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_phys_set_capsule(void *proxy, double r, double h)
+{
+  return sj_srv_dir_phys_set_capsule(proxy, r, h);
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_phys_set_cylinder(void *proxy, double r, double h)
+{
+  return sj_srv_dir_phys_set_cylinder(proxy, r, h);
+}
+#endif /* STARVEJIT_WIN64_SRV_UNIT_TEST */
 
 void sj_dst_opt_win64_server_init(uintptr_t exe_base, uint32_t timestamp,
                                   lua_State *L_or_null,

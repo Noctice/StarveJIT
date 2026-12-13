@@ -1,6 +1,6 @@
 [h1]StarveJIT[/h1]
 
-[b]v1.1.3 修复 Windows 点击启动后没有窗口的问题。已安装旧版的玩家请退出游戏，再运行一次新版 install_windows.bat。无需先卸载。[/b]
+[b]v1.1.4 修复多项 Win64 崩溃（客户端批量容器加载、Physics/Follower 调用、SEH 异常展开）及 Lua 5.1 模组字符串转义兼容问题。已安装旧版的玩家请退出游戏，再运行一次新版 install_windows.bat（或 install_proton.sh），无需先卸载。[/b]
 
 故障上报默认开启。游戏或专服发生故障时，向 Sentry 发送未经隐私过滤的日志、Lua 局部变量、模组、硬件、运行数据，以及 Windows / Proton 小型转储或 Linux 调用栈。可能包含聊天、个人信息和内存片段。关闭可设置 STARVEJIT_REPORTS=0，Proton 启动选项使用 STARVEJIT_REPORTS=0 %command%。
 https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
@@ -83,10 +83,25 @@ https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
 
 [h2]安装与更新[/h2]
 [olist]
-[*]订阅并等待 Steam 下载完成，然后退出游戏。在 Steam 库中打开 [code]steamapps/workshop/content/322330/3853257361[/code]，也可从 [url=https://github.com/f1sherb0y/StarveJIT/releases/latest]GitHub Releases[/url] 下载完整的 win64-dst 压缩包并解压。
-[*]Windows 双击 [code]install_windows.bat[/code]，Proton 运行 [code]./install_proton.sh[/code]。更新后请再运行一次，无需先卸载。
+[*]订阅并等待 Steam 下载完成，然后退出游戏。在 Steam 库中打开 [code]steamapps/workshop/content/322330/3853257361[/code]；若缺少文件，也可在主菜单右下角点击 [b]StarveJIT[/b] 并选择「备用下载」（或访问 [url=https://github.com/f1sherb0y/StarveJIT/releases/latest]GitHub Releases[/url]）下载并完整解压 [code]StarveJIT-*-win64-dst.zip[/code]。
+[*]Windows 双击运行 [code]install_windows.bat[/code]（支持自动识别自定义 Steam 库，未找到时可弹窗选择或拖入游戏目录）；Linux / Steam Deck (Proton) 运行 [code]bash install_proton.sh[/code]（或 [code]./install_proton.sh[/code]）。更新后请再运行一次，无需先卸载。
 [*]打开 64 位游戏并启用本模组，在主菜单确认引擎版本。
 [/olist]
-卸载请退出游戏后运行 [code]uninstall_windows.bat[/code] 或 [code]./uninstall_proton.sh[/code]。
+手动安装：将工坊目录 [code]bin64/[/code]（或压缩包）中的 [code]dbghelp.dll[/code] 和整个 [code]StarveJIT/[/code] 目录复制到游戏目录下的 [code]bin64/[/code] 文件夹。
+卸载：退出游戏后运行 [code]uninstall_windows.bat[/code] 或 [code]bash uninstall_proton.sh[/code]；手动卸载请同时删除游戏目录 [code]bin64/dbghelp.dll[/code] 与 [code]bin64/StarveJIT/[/code]。
 
 项目源码与问题反馈：[url=https://github.com/f1sherb0y/StarveJIT]https://github.com/f1sherb0y/StarveJIT[/url]
+
+[h2]更新日志[/h2]
+[b]v1.1.4[/b]　2026-12-14
+[list]
+[*]修复客户端短时间加载大量箱子/背包等容器时偶发 [code]container_classified.lua:10[/code] 断言报错的问题（保留延迟物理注册以维持流畅度）。
+[*]修复 Win64 下 [code]Follower:SetOffset[/code] 调用与物理直连快路径引发的崩溃，并加固 Win64 SEH 异常展开与 Lua 5.1 字符串转义/尾调用兼容（修复 [code]Status Announcements[/code] 等模组加载）。
+[*]改进崩溃上报与 [code]diagnose_windows.bat[/code] 诊断（减少重载卡顿误报、合并重复报错、支持多 Steam 库与安装日志排查），并完善 Windows / Linux / Proton 安装与回滚脚本。
+[/list]
+[b]v1.1.3[/b]　2026-12-13
+[list]
+[*]修复部分 Windows 电脑安装后游戏无法启动、没有窗口的问题，以及客户端查询实体时可能出现的崩溃。
+[*]修复中文路径和自定义 Steam 库下的安装问题。旧版用户退出游戏后，重新运行新版 [code]install_windows.bat[/code] 即可覆盖更新，无需先卸载。
+[*]新增 [code]diagnose_windows.bat[/code]（自动上传诊断报告至 Sentry，仅本地保存请运行 [code]diagnose_windows.bat --no-upload[/code]）。
+[/list]

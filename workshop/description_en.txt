@@ -1,6 +1,6 @@
 [h1]StarveJIT[/h1]
 
-[b]v1.1.3 fixes a Windows startup failure. Quit DST and run the updated install_windows.bat even if you already installed an earlier version.[/b]
+[b]v1.1.4 fixes Win64 crashes (client container bursts, Physics/Follower calls, SEH unwind) and Lua 5.1 mod compatibility. Quit DST and run the updated install_windows.bat / install_proton.sh — no need to uninstall first.[/b]
 
 Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, mods, hardware, telemetry and Windows/Proton minidumps or Linux stacks on faults. These may include chat, personal data and memory fragments. Set STARVEJIT_REPORTS=0 to disable. On Proton use STARVEJIT_REPORTS=0 %command% in Steam Launch Options.
 https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md

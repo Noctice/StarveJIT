@@ -1,4 +1,6 @@
-# StarveJIT 故障上报 / Crash reporting
+# StarveJIT 故障上报与诊断 / Crash reporting & diagnostics
+
+> 本说明同时涵盖 **Windows / Proton（客户端、自建房、专服）** 与 **原生 Linux 64 位专用服务器** 的故障上报，以及 Windows 诊断工具 `diagnose_windows.bat`。（保留原文件名以兼容既有文档与安装包链接。）
 
 ## 上报内容与关闭方法
 
@@ -30,6 +32,13 @@
 
 仅网络故障、HTTP 429 和 5xx 进入重试队列。下次启用状态启动时重试。每个环境最多保留 20 件、32 MiB、7 天，启动和写入时清理。Windows 缓存位于 `%LOCALAPPDATA%\StarveJIT\<环境>\cache`，Linux 位于 `$XDG_CACHE_HOME/StarveJIT/<环境>/cache`，缺省为 `~/.cache/StarveJIT/<环境>/cache`。环境为 `production` 或 `development`。
 
+### Windows 诊断工具（`diagnose_windows.bat`）
+
+Windows 安装包与发布页均附带 `diagnose_windows.bat`（源码位于 `dst/starvejit-dst-win64-diagnose.bat`），用于排查安装失败、启动闪退、杀软拦截或代理 DLL 加载异常：
+
+- **默认行为**：双击运行后采集系统/显卡/PowerShell 信息、DST 目录与 `dbghelp.dll` 状态（含 MOTW 标记）、安装日志、过滤后的 Windows 事件日志（Event `1000`/`1001`/`1026`，按 EXE PE `TimeDateStamp` / Event `1001` `P3:` 剔除旧版本残留记录）及近期日志，并自动上传至 Sentry 后输出一行诊断编号（Report ID）。上传前会对 SteamID、聊天记录、HostUrl 等敏感字段做脱敏处理，但仍可能包含本机路径与环境信息。
+- **仅本地保存不上传**：`diagnose_windows.bat --no-upload`（可配合 `--out <文件>`、`--note "症状"`、`--no-pause`）。开发测试时**禁止**在未加 `--no-upload` 且未指向 `127.0.0.1` 本地接收器的情况下运行。
+
 ## Operation and event contract
 
 **Enabled by default** for installations that include the reporter. Use `STARVEJIT_REPORTS=0` before starting the game or server. On Proton set Steam launch options to `STARVEJIT_REPORTS=0 %command%`. For persistent settings run `bin64\StarveJIT\StarveJITReporter.exe --disable` on Windows or `./StarveJIT/starvejit-reporter --disable` in the Linux server package. Use `--enable` to restore reporting and `--status` to inspect the effective setting. An explicit environment setting overrides the per-user marker. The single Windows settings dialog appears only on manual launch.
@@ -38,7 +47,14 @@ Reports sent to Sentry can include **unfiltered game logs, paths, chat, identifi
 
 The monitor starts at the first Lua state. It cannot report a power loss or a fault before it starts. It waits up to three seconds for related evidence. An assertion takes precedence over a native fault, followed by Lua errors and an unexplained nonzero exit. A terminal event includes pending Lua failures once. A standalone Lua error carries the original message and bottom-to-top stack. Repeated errors in one collection window carry a count. Later repeats with the same fingerprint are suppressed. Up to six Lua events, one suspected hang and one terminal report can be sent per process. Each envelope has one event and its attachments. Native stacks come from the dump when present. No synthetic duplicate, transaction, log event or separate timeline is sent.
 
-On Windows the observer checks the logged dump name and the client or Master/Caves filenames in the log directory. It verifies the dump time and the process ID from MiscInfoStream. It passes exceptions on to the existing game handlers. If no dump is available and the exit status matches a recorded hardware fault, the reporter uses the fault address, any available frames and cached module identities. Handled exceptions alone generate no event.
+- **Symbolic fingerprints & hang classification:** Custom Sentry fingerprints avoid bare `0x...` hex tokens (which Sentry scrubs to `<hex>`) and instead emit role-prefixed symbolic tokens (e.g. `<role>:STATUS_ACCESS_VIOLATION`, `<role>:STATUS_STACK_BUFFER_OVERRUN`, `<role>:exit-xxxxxxxx`) so distinct no-dump exit codes never merge. Windows exit `0xcfffffff` (`STATUS_APPLICATION_HANG`) with no dump or VEH record is classified as `GameHang` rather than `NativeCrash`. Active game-log growth suppresses false `GameHang` alerts during heavy loads.
+- **Lua error & lifecycle parsing:** The log parser recognizes both `file.lua:line` and DST `ModSafeStartup` `file.lua(line,col)` frames, strips `ERROR\t` prefixes, chains outer/inner `modimport` headers, ignores `[CRSM]` re-dump blocks and indented local-variable dumps when tracking context, and merges truncated header-only duplicates with full-stack captures. Leading/trailing tabs are trimmed for lifecycle lines (`\tLoad FE\t` -> `session="menu"`), and post-`lua_close` teardown (`[Steam] Auth ticket cancelled`) suppresses false `UnexpectedExit` code `1` reports while still reporting real `0xC0000xxx` shutdown crashes.
+
+On Windows the observer checks the logged dump name and the client or Master/Caves filenames in the log directory. It verifies the dump time and the process ID from MiscInfoStream. It passes exceptions on to the existing game handlers. Nested Windows VEH faults atomically claim the first fatal exception so secondary unwind faults never overwrite the original PC, registers, or JIT mcode metadata; `lj_err_unwind_win` also ignores hardware exceptions (`0xC0000005`, `0xC00000FD`, etc.) during both search and unwind passes. If no dump is available and the exit status matches a recorded hardware fault, the reporter uses the fault address, any available frames and cached module identities. Handled exceptions alone generate no event.
+
+### Windows diagnostic script (`diagnose_windows.bat`)
+
+`diagnose_windows.bat` (`dst/starvejit-dst-win64-diagnose.bat`) collects installation state, `dbghelp.dll` MOTW/import diagnostics, redacted DST/installer logs, and Windows Application/WER Event Log entries (`1000`/`1001`/`1026`, filtering stale Event `1001` `APPCRASH` entries via PE `TimeDateStamp` / `P3:` even when `dbghelp.dll` is absent). By default it uploads to Sentry and prints a one-line Report ID; pass `--no-upload` (optionally with `--out <file>`, `--note "<text>"`, `--no-pause`) for local-only diagnostics. Keep the `.bat` file strictly CRLF (no BOM) with an ASCII-only `cmd.exe` launcher preamble before `#__STARVEJIT_PS__`.
 
 A visible client window must stop responding for 60 seconds after a 90-second startup grace period. A ready, unpaused Linux server must have a valid heartbeat that stops advancing for 90 seconds. A long load can look like a hang. The reporter does not terminate the game. Live dump capture or reading Linux kernel stacks can fail under platform restrictions. Linux stack depth depends on available unwind information and frame pointers. Static symbol files cannot resolve dynamically compiled Lua to source automatically.
 
@@ -65,15 +81,15 @@ python3 tools/reporter_symbols.py lib/libstarvejit.so build/starvejit.sym
 python3 tools/reporter_symbols.py lib/libstarvejit_dst.so build/starvejit_dst.sym
 ```
 
-The integration suite uses disposable child processes and an isolated HTTP receiver. Use a dedicated Wine prefix when cross-testing. Never distribute fixture builds.
+The integration suite uses disposable child processes and an isolated `127.0.0.1` loopback HTTP receiver. Never distribute fixture builds, and **never run `diagnose_windows.bat` during development without `--no-upload` or a `127.0.0.1` `SENTRY_DSN`**.
 
 ```sh
+# Linux native (or `make test-reporter`)
 cmake -S dst/reporter -B build/reporter-tests -DSJ_REPORTER_TESTS=ON
 cmake --build build/reporter-tests --config RelWithDebInfo --parallel 4
 python3 tests/reporter/test_reporter.py
-cmake -S dst/reporter -B build/reporter-wine -DSJ_REPORTER_TESTS=ON -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++
-cmake --build build/reporter-wine --parallel 4
-WINEPREFIX="$PWD/build/test-prefix" SJ_REPORTER_TEST_BIN=build/reporter-wine SJ_REPORTER_WINE=1 python3 tests/reporter/test_reporter.py
 ```
 
-For native Windows, select the x64 generator and RelWithDebInfo configuration and run `py tests/reporter/test_reporter.py`.
+**Native Windows testing (recommended) vs Wine caveats:**
+- On **native Windows x64** (e.g., Windows 11 VM or `windows-latest` CI), build with Visual Studio 2022 x64 or MinGW (`-DSJ_REPORTER_TESTS=ON`) and run `py tests/reporter/test_reporter.py` from an interactive desktop session. This runs the full Windows suite including `TestDiagnose` (`diagnose_windows.bat` offline & loopback upload, MOTW/redaction, Event `1001` `P3:` stale filtering), PowerShell 5.1, real Win32 SEH/VEH, and minidump verification.
+- **Wine** (`WINEPREFIX="$PWD/build/test-prefix" SJ_REPORTER_TEST_BIN=build/reporter-wine SJ_REPORTER_WINE=1 python3 tests/reporter/test_reporter.py`) is only a lightweight Linux cross-check: it skips `TestDiagnose` (`os.name == "nt"`), lacks Windows Event Log / WER / PowerShell 5.1, and differs from native Windows on SEH and minidump edge cases. Do not rely on Wine alone to validate Windows reporter or `diagnose_windows.bat` changes.

@@ -254,6 +254,27 @@ do
 end
 
 -- =========================================================================
+-- STARVEJIT-H/J/K: Lua 5.1 permissive unknown string escape parity
+-- =========================================================================
+do
+  -- Unknown non-digit \c evaluates to literal c (e.g. workshop-1365141672 \Y, UTF-8)
+  local f_en = assert(loadstring('return "\\n\\You can turn off this tip"'))
+  assert(f_en() == "\nYou can turn off this tip")
+  local f_chs = assert(loadstring('return "\\n\\\232\191\153\228\184\170"'))
+  assert(f_chs() == "\n\232\191\153\228\184\170")
+  local f_cht = assert(loadstring('return "\\n\\\233\128\153\229\128\139"'))
+  assert(f_cht() == "\n\233\128\153\229\128\139")
+  local f_ru = assert(loadstring('return "\\n\\\208\146\209\139"'))
+  assert(f_ru() == "\n\208\146\209\139")
+  local f_sym = assert(loadstring('return "\\/\\.\\ \\%\\s\\d"'))
+  assert(f_sym() == "/. %sd")
+  -- Out-of-range decimal escape & malformed \x still error (parse_esc.lua parity)
+  assert(loadstring('return "\\256"') == nil)
+  assert(loadstring('return "\\xxx"') == nil)
+  assert(assert(loadstring('return "\\79\\126\\x4f\\x7e"'))() == "O~O~")
+end
+
+-- =========================================================================
 -- PR-3: DST strict.lua pattern (at end so _G metatable doesn't affect earlier tests)
 -- =========================================================================
 do

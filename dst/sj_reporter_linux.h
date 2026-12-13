@@ -29,7 +29,7 @@
 #include "sj_telemetry.h"
 
 #ifndef SJ_ENGINE_VERSION
-#define SJ_ENGINE_VERSION "1.1.3"
+#define SJ_ENGINE_VERSION "1.1.4"
 #endif
 
 #include "sj_dst_opt_linux.h"
@@ -177,14 +177,43 @@ static FILE *sj_report_log_linux(void)
   return log;
 }
 
+static int sj_clean_subdir_c(const char *raw, char *out, size_t out_cap)
+{
+  size_t len = 0;
+  if (!raw || !out || out_cap < 2 || raw[0] == '-') {
+    if (out && out_cap) out[0] = '\0';
+    return 0;
+  }
+  while (*raw == '/' || *raw == '\\') raw++;
+  while (raw[len]) len++;
+  while (len > 0 && (raw[len - 1] == '/' || raw[len - 1] == '\\')) len--;
+  if (!len || len >= out_cap) {
+    out[0] = '\0';
+    return 0;
+  }
+  for (size_t i = 0; i < len; i++) {
+    if (raw[i] == '"' || (raw[i] == '.' && i + 1 < len && raw[i + 1] == '.')) {
+      out[0] = '\0';
+      return 0;
+    }
+    out[i] = (raw[i] == '\\') ? '/' : raw[i];
+  }
+  out[len] = '\0';
+  return 1;
+}
+
 static int sj_resolve_server_log_linux(char *out, size_t out_sz)
 {
   char buf[8192];
   const char *storage = NULL;
   const char *conf = "DoNotStarveTogether";
+  const char *ownerdir_raw = NULL;
+  const char *clouddir_raw = NULL;
   const char *cluster = "Cluster_1";
   const char *shard = "Master";
   char default_storage[PATH_MAX];
+  char ownerdir[256], clouddir[256], probe[PATH_MAX];
+  int has_owner, has_cloud;
   int fd = open("/proc/self/cmdline", O_RDONLY);
   ssize_t n = 0;
   if (fd >= 0) {
@@ -201,11 +230,15 @@ static int sj_resolve_server_log_linux(char *out, size_t out_sz)
       if (prev) {
         if (strcmp(prev, "-persistent_storage_root") == 0) storage = arg;
         else if (strcmp(prev, "-conf_dir") == 0) conf = arg;
+        else if (strcmp(prev, "-ownerdir") == 0) ownerdir_raw = arg;
+        else if (strcmp(prev, "-clouddir") == 0) clouddir_raw = arg;
         else if (strcmp(prev, "-cluster") == 0) cluster = arg;
         else if (strcmp(prev, "-shard") == 0) shard = arg;
         prev = NULL;
       } else if (strcmp(arg, "-persistent_storage_root") == 0 ||
                  strcmp(arg, "-conf_dir") == 0 ||
+                 strcmp(arg, "-ownerdir") == 0 ||
+                 strcmp(arg, "-clouddir") == 0 ||
                  strcmp(arg, "-cluster") == 0 ||
                  strcmp(arg, "-shard") == 0) {
         prev = arg;
@@ -219,9 +252,30 @@ static int sj_resolve_server_log_linux(char *out, size_t out_sz)
     snprintf(default_storage, sizeof(default_storage), "%s/.klei", home);
     storage = default_storage;
   }
+  has_owner = sj_clean_subdir_c(ownerdir_raw, ownerdir, sizeof(ownerdir));
+  has_cloud = sj_clean_subdir_c(clouddir_raw, clouddir, sizeof(clouddir));
   {
-    int wr = snprintf(out, out_sz, "%s/%s/%s/%s/server_log.txt",
-                      storage, conf, cluster, shard);
+    int wr = has_owner
+      ? snprintf(out, out_sz, "%s/%s/%s/%s/%s/server_log.txt",
+                 storage, conf, ownerdir, cluster, shard)
+      : snprintf(out, out_sz, "%s/%s/%s/%s/server_log.txt",
+                 storage, conf, cluster, shard);
+    if (has_cloud && (wr <= 0 || (size_t)wr >= out_sz || access(out, F_OK) != 0)) {
+      int m = snprintf(probe, sizeof(probe), "%s/%s/%s/CloudSaves/%s/%s/server_log.txt",
+                       storage, conf, clouddir, cluster, shard);
+      if (m > 0 && (size_t)m < sizeof(probe) && (size_t)m < out_sz && access(probe, F_OK) == 0) {
+        memcpy(out, probe, (size_t)m + 1);
+        return 1;
+      }
+      if (!has_owner) {
+        m = snprintf(probe, sizeof(probe), "%s/%s/%s/%s/%s/server_log.txt",
+                     storage, conf, clouddir, cluster, shard);
+        if (m > 0 && (size_t)m < sizeof(probe) && (size_t)m < out_sz && access(probe, F_OK) == 0) {
+          memcpy(out, probe, (size_t)m + 1);
+          return 1;
+        }
+      }
+    }
     return wr > 0 && (size_t)wr < out_sz;
   }
 }

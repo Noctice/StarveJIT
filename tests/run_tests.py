@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+os.environ.setdefault("STARVEJIT_REPORTS", "0")
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SJ = os.path.join(ROOT, "bin", "starvejit")
 LUAC51 = "luac5.1"

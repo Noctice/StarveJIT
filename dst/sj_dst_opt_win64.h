@@ -8,7 +8,8 @@
 ** This module installs ONLY client-exclusive hooks into
 ** dontstarve_steam_x64.exe (build 765779, ImageBase 0x140000000):
 **
-**   Opt 3: Client strictly-FIFO frame-budgeted OnFramePacket pacing + PhysDefer
+**   Opt 3: Client strictly-FIFO frame-budgeted OnFramePacket pacing (atomic
+**          CONSTRUCT..SERIALIZE per packet + packet-boundary pacing + PhysDefer)
 **   Opt 7: 100%-bit-identical Bloom Occluder Culling
 **   Opt 8: Shader Uniform Cache + FastAnim Bone Trim
 **

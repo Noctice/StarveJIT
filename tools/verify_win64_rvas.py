@@ -48,7 +48,7 @@ LUNA_THUNK_SIG = bytes([
     0xec, 0x20, 0xba, 0x01, 0x00, 0x00, 0x00, 0x48,
 ])
 
-# 4 functions whose client prologue legitimately saves extra callee-saved regs
+# 6 functions whose client prologue legitimately saves extra callee-saved regs
 # due to client-only KLEI_ASSERT checks (body semantics verified identical).
 CLIENT_ASSERT_PROLOGUES = {
     "bullet.phys_set_cmask_cpp": bytes.fromhex("48895c2408574883ec200fb7fa488bd9"),

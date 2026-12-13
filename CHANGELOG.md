@@ -2,6 +2,26 @@
 
 All notable changes to **StarveJIT** will be documented in this file.
 
+## [1.1.4] - 2026-12-14
+
+Stability, Lua 5.1 mod compatibility, crash-reporter accuracy, and installer/CI guardrail release for **Don't Starve Together Build `765779` (64-bit)**.
+
+- **Upgrade note**: Quit DST and run the updated `install_windows.bat` (or `bash install_proton.sh` / `bash install_linux.sh --server`) to overwrite an existing installation; no need to uninstall first.
+- **VM & Lua 5.1 Mod Compatibility (`vm/src/`)**:
+  - Restored Lua 5.1 string literal escape parity (`\c` evaluates to literal `c` under `!LJ_52`), fixing Workshop mods such as *Status Announcements* (`workshop-343753877`) and *Too Many Items* that contain non-Lua-5.2 escape sequences.
+  - Hardened encrypted/obfuscated mod tail-call and call-frame handling (`LUAI_MAXCALLS` / `sj_tc`) and added lock-free `luaSJ_find_trace_by_pc` for crash telemetry.
+  - Fixed Win64 SEH exception unwinding (`lj_err_unwind_win`) so hardware exceptions (`0xC0000005`, `0xC0000409`, etc.) immediately return `ExceptionContinueSearch` without touching Lua frame state.
+- **Win64 Engine Fixes — Zero Performance Compromise (`dst/`)**:
+  - Fixed Win64 Client `NetPace` (Opt 3) so `CONSTRUCT..SERIALIZE` always execute atomically within one frame while keeping `PhysDefer` frame-budgeted, eliminating `container_classified.lua:10` (`assert(inst._slottasks == nil)`) during large container bursts.
+  - Fixed `Follower:SetOffset` Win64 ABI (`const float[3]` pointer in `RDX`) and ported full Opt 64A / Opt 64A-Fix (`UpdateActiveState` detour + zero-Lua-API read-only `OnPhysicsWake` proof + `!isfinite` `Teleport` guard) so all 5 Physics Direct-Bridge methods stay on `IR_CALLXS`.
+- **Crash Reporter & `diagnose_windows.bat` (`dst/reporter/`, `dst/sj_*.h`)**:
+  - Added `-ownerdir` / `-clouddir` shard log resolution on Win64 & Linux, clean `"Parent process is dead, exiting"` shutdown handling, active-session `log_attached` tagging, and log-growth `GameHang` suppression with heavy-load headroom.
+  - Added Win64 JIT crash telemetry (`fault_addr`, GPRs, RIP mcode, trace location, out-of-process JIT minidump handshake), third-party proxy DLL tagging, assertion-site titles, non-hex Win64 fingerprints, post-`lua_close` exit-1 suppression, and `[CRSM]` / `ModSafeStartup` Lua-error deduplication.
+  - Upgraded `diagnose_windows.bat` with locale-independent Event `1000`/`1001` (`P3:`) parsing, stale WER filtering, `%TEMP%\starvejit_install.log` attachment, Workshop `3853257361` AV-survival checks, and multi-library highest `buildid` selection.
+- **Installers, Build & CI Guardrails (`tools/`, `Makefile`, `dst/Makefile`, `.github/`)**:
+  - Hardened `tools/install.sh` (clean Proton uninstall even when `dbghelp.dll` is missing/replaced, `#time=`-only Wine `user.reg` cleanup, repo-layout `bin/install_linux.sh --server`, `--server-dir` conflict handling), `tools/install.ps1` (fail-closed exact-token `SHA256SUMS.txt`, highest `buildid` ranking, `libssp-0.dll`/`libgomp-1.dll` rejection, `%TEMP%\starvejit_install.log`), and Windows `.bat` installers (full `:basic` rollback, trailing-backslash `:normalize`, highest `buildid` scan, install log).
+  - Added dynamic version reading in `tools/package_release.sh`, `-MMD -MP` header auto-dependencies in `dst/Makefile`, automatic `check_windows_imports` in `make dst-win64`, `tools/check_repo_invariants.py`, new `Makefile` targets (`verify-rvas`, `test-reporter`, `test-invariants`, `test-dst-opt`), and native `windows-latest` CI jobs.
+
 ## [1.1.3] - 2026-12-13
 
 Windows startup and compatibility fixes for **Don't Starve Together Build `765779` (64-bit)**.

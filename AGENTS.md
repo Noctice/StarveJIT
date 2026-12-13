@@ -1,0 +1,83 @@
+# StarveJIT Agent & Contributor Guide
+
+**StarveJIT** (`v1.1.4`, targeting **Don't Starve Together Build `765779` 64-bit**) is a LuaJIT 2.1–based Lua 5.1 runtime, native DST C++ engine optimizer, and out-of-process crash reporter for Linux x86-64 Dedicated Servers and Windows x86-64 / Proton Clients & Servers.
+
+For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQUIREMENTS.md).
+
+## 1. Repository & Architecture Map
+
+| Path | Role | Size / Notes |
+|---|---|---|
+| `vm/src/` | Customized LuaJIT 2.1 VM (`-DLUAJIT_DISABLE_FFI -DSTARVEJIT=1`). Key additions: `sj_luac51.c` (Lua 5.1 `\x1bLuaQ` transpiler/dumper), `lj_mjit.c` (9.4k LOC, Linux x86-64 SysV Tier-1 Method JIT), `sj_profiler.c` (5.6k LOC native profiler). | 75 touched files, 768 `#if* STARVEJIT` guards. |
+| `dst/sj_dst_inject.c` | Linux `LD_PRELOAD` injector (`libstarvejit_dst.so`): GNU Build-ID check + 115 Lua C-API detours. | 859 LOC |
+| `dst/sj_dst_opt_linux.c` | Linux Dedicated Server C++ engine optimizations (Opts 1–75D, 271 Direct-Bridge leaves). | **43.3k LOC monolith** (search by `Opt <N>` or symbol name). |
+| `dst/sj_dst_inject_win64.c` | Win64 `dbghelp.dll` lazy-forwarding proxy (`dbghelp_proxy.S`, `dbghelp.def`) + PE header check + 111 Lua C-API detours for **both** Client and Server EXEs. | 964 LOC |
+| `dst/sj_dst_opt_win64_server.c` | **Unified Dual-Profile Win64 Engine** (runs on **BOTH** `dontstarve_steam_x64.exe` Client/Self-Hosted/DSA **and** `dontstarve_dedicated_server_nullrenderer_x64.exe` — despite the `*_server.c` filename!). Uses `dst/sj_dst_win64_rvas.h` (1.2k LOC). | **13.2k LOC** (251 Direct-Bridge leaves, Opt 64A guarded). |
+| `dst/sj_dst_opt_win64.c` | Win64 **Client-exclusive** hooks only: Opt 3 (`NetPace` + `PhysDefer`), Opt 7 (BloomCull), Opt 8 (GLES2 UniformCache + BoneTrim). Inline client RVAs live here. | 3.2k LOC |
+| `dst/sj_dst_bindings.c`, `sj_dst_guid.h` | Shared DST C bindings & fast GUID lookup helper. | Clean shared helpers. |
+| `dst/reporter/`, `dst/sj_reporter_*.h`, `dst/sj_*_crash.h` | Out-of-process C++17 Sentry crash reporter (`starvejit-reporter` / `StarveJITReporter.exe`), signal/VEH recorders, and shared telemetry (`sj_telemetry.h`). | 3.1k LOC across 10 modular files. |
+| `dst/starvejit-dst-win64-{install,uninstall,diagnose}.bat` | Native Windows installers and 2.2k LOC polyglot `.bat` + PowerShell diagnostic tool (`diagnose_windows.bat`). | Strict encoding rules (see §2.7). |
+| `tools/` | `verify_win64_rvas.py`, `check_repo_invariants.py`, `stage_reporter.sh`, `package_release.sh`, `package_workshop.sh`, `build_pgo.sh`, `install.{sh,ps1}`, `sjprof.py`, `sjcode.py`. | Release, RVA & profiler tooling. |
+| `workshop/` | Client-only Steam Workshop companion mod (`modinfo.lua` is the single source of truth for version). | Never edits Klei Lua scripts. |
+| `tests/` | `conformance/`, `c_api/`, `dst/`, `reporter/`, `upstream/luajit/`, `dst_gameplay/` (live DST suite). | See §3 Test Matrix. |
+
+---
+
+## 2. Eight Non-Negotiable Footguns (Read Before Editing!)
+
+1. **NEVER run `make dst` and `make dst-win64` in parallel.**
+   Top-level `Makefile` builds both Linux (`vm`) and MinGW Win64 (`vm-win64`) in-place inside `vm/src/` using a `.target` sentinel (`linux` vs `win64`). Parallel runs race on `make -C vm/src clean` and mix ELF64/PE64 objects. Always run target builds sequentially.
+2. **LIVE PRODUCTION SENTRY DSN (`dst/reporter/dsn.txt`) — protect Sentry during dev/testing!**
+   `dst/reporter/dsn.txt` contains the live production Sentry DSN and is staged automatically by `make dst` / `make dst-win64`.
+   - Always set **`STARVEJIT_REPORTS=0`** when running live DST, `dbghelp.dll`, or local smoke tests.
+   - **NEVER** run `dst/starvejit-dst-win64-diagnose.bat` without **`--no-upload`** or an isolated `127.0.0.1` loopback `SENTRY_DSN`.
+   - Never ship test-fixture reporter builds (`-DSJ_TEST_FIXTURES`).
+3. **x64 ABI, JIT Codegen & Win64 SEH Traps (`vm/src/`):**
+   - `RID_DISPATCH` is **`rbx`** on Win64 (`LJ_ABI_WIN`) vs **`r14`** on Linux SysV (`vm/src/lj_target_x86.h:47-53`); hand-assembled stubs in `vm/src/lj_asm_x86.h` MUST branch on `LJ_ABI_WIN` (never hardcode `r14`).
+   - MCode-to-helper calls may exceed `±2 GiB` (especially on Win64 ASLR): always guard `rel32` calls with `jmprel_ok(...)` and emit a RIP-relative indirect stub fallback (`vm/src/lj_asm_x86.h:814,862-873`).
+   - `vm/src/lj_mjit.c` (Tier-1 Method JIT) targets **Linux x86-64 SysV only** (`SJ_HAS_MJIT`); Win64 uses interpreter + Trace JIT.
+   - `lj_err_unwind_win` (`vm/src/lj_err.c:264-312`) MUST check `rec->ExceptionCode` (`LJ_EXCODE_CHECK` / C++ / unwind codes) **before** touching `cframe_L(cf)` or `err_unwind`, so hardware exceptions (`0xC0000005`, `0xC00000FD`) return `1` (`ExceptionContinueSearch`) without infinite SEH recursion (`STARVEJIT-1C`).
+4. **Win64 Zero MinGW Runtime DLL Imports:**
+   `bin/starvejit.exe`, `lib/win64/dbghelp.dll`, and `lib/win64/StarveJIT/StarveJITReporter.exe` MUST link statically (`-static -static-libgcc`, plus `-static-libstdc++` for C++) and have **zero** imports of `libwinpthread*`, `libgcc_s*`, `libstdc++*`, `libssp*`, or `libgomp*` DLLs. Verify via `check_windows_imports` in `tools/stage_reporter.sh` or `x86_64-w64-mingw32-objdump -p`.
+5. **DST Engine Soundness & RVA Invariants (`dst/`):**
+   - **Never replace game Lua methods with C closures** (`docs/machine-code-765779.md`); closure identity (`debug.getinfo`), mod hooks, and live globals (`Ents`, `SpawnPrefabFromSim`) must be respected.
+   - **Win64 Client `NetPace` (`dst/sj_dst_opt_win64.c`):** `SJ_PHASE_CONSTRUCT -> POST_CONSTRUCT -> DESTRUCT -> SERIALIZE` MUST execute **atomically within one frame** (never yield to `StaticScheduler` tick-0 tasks between `CONSTRUCT` and `SERIALIZE`, or `container_classified` asserts on `_slottasks`). Only `SJ_PHASE_PHYSICS_WAKE` (`PhysDefer`) and packet boundaries may yield across frames.
+   - **Opt 64A Direct-Bridge Guard (`dst/sj_dst_opt_win64_server.c`, `sj_dst_opt_linux.c`):** Leaf C++ Direct-Bridge calls MUST reject/deopt any path that can re-enter Lua (sleep/wake callbacks, NaN/Inf physics inputs).
+   - **RM3 NetVar Re-arm:** When short-circuiting clean `cEntity` serialization, preserve the stock `0x1c1 = 0x02` (Win64) / `0x1a9 = 0x02` (Linux) re-arm so future NetVar changes still replicate.
+   - **RVA Verification:** Run `tools/verify_win64_rvas.py` after any change to `dst/sj_dst_win64_rvas.h` or `dst/sj_dst_opt_win64_server.c`. Note that `dst/sj_dst_inject_win64.c` (111 Lua hooks) and `dst/sj_dst_opt_win64.c` (client-only hooks) hold separate Build 765779 RVAs not yet covered by `verify_win64_rvas.py` — audit their prologues carefully.
+6. **Lua 5.1 & Encrypted-Mod Parity (`vm/src/`):**
+   - `_VERSION == "Lua 5.1"`, zero `jit`/`jit.*`/`ffi` leakage into `_G` or `package.loaded`/`package.preload` (only `starvejit`).
+   - Preserve `LUAI_MAXCALLS = 20000` (`luaconf.h`), 262,144 constants & 160 upvalues, `L->sj_tc` tail-call stack (`offsetof(lua_State, sj_tc_top) < 128` asserted in `lj_asm_x86.h`), unknown `\c` string escapes (`lj_lex.c`), obfuscated `\x1bLuaQ` loading & `string.dump()` (`sj_luac51.c`), and stock `pairs()`/`next()` order (adaptive `STARVEJIT_TNEW_PRESIZE` stays OFF in DST injectors).
+7. **Windows Script Encoding Rules:**
+   - `dst/starvejit-dst-win64-{install,uninstall,diagnose}.bat`: **strict CRLF** (`\r\n`, zero bare LF/CR), **no UTF-8 BOM**, and **strictly ASCII-only** `cmd.exe` launcher (`install.bat` & `uninstall.bat` are 100% ASCII; `diagnose.bat` is ASCII before `#__STARVEJIT_PS__`, valid UTF-8 PowerShell after).
+   - `tools/install.ps1` and `tests/dst/test_win64_setup.ps1`: **UTF-8 with BOM** (`\xef\xbb\xbf`) required for Windows PowerShell 5.1.
+8. **Native Windows 11 VM (`winvm`) vs Wine:**
+   Wine is acceptable only for fast standalone `bin/starvejit.exe` Lua conformance checks (`make test-win64`). Wine skips `TestDiagnose`, lacks real WER / Windows Event Log / PowerShell 5.1, and diverges from native Win64 SEH and minidump behavior. Always verify Win64 SEH, client `NetPace`, reporter, installers, and live DST on a real Windows x64 environment (e.g., native Win11 Pro VM `winvm`, cleaning temp dirs after runs).
+
+---
+
+## 3. Subsystem → Build & Test Matrix
+
+| Subsystem Changed | Build Command(s) | Exact Verification Command(s) |
+|---|---|---|
+| **Repo invariants (versions, `.bat` CRLF/ASCII, `.ps1` BOM)** | — | `make test-invariants` (or `python3 tools/check_repo_invariants.py`) |
+| **VM core / Lua 5.1 parity / JIT / MJIT / Profiler** | `make vm` | `make test` · `make diff-test` · `make test-upstream` |
+| **Win64 VM & SEH unwind (`lj_err.c`, `lj_asm_x86.h`)** | `make vm-win64` | `make test-win64` (Wine smoke) + native Win64 compile/run of `tests/c_api/test_win64_seh_av.c` against `lib/libstarvejit_win64.a` |
+| **Linux DST injector & engine opts (`sj_dst_opt_linux.c`)** | `make dst` | `make test` · `make test-dst-opt` (compiles `tests/c_api/test_dst_opt_linux_r*.c` with `-DSTARVEJIT_OPT_UNIT_TEST`) |
+| **Win64 Unified Engine (`sj_dst_opt_win64_server.c`, `sj_dst_win64_rvas.h`)** | `make dst-win64` | `make verify-rvas` (`python3 tests/dst/test_win64_rvas.py` + `tools/verify_win64_rvas.py`) · compile/run `tests/c_api/test_dst_opt_win64_server.c` (`-DSTARVEJIT_WIN64_SRV_UNIT_TEST`) on Win64 |
+| **Win64 Client Opts (`sj_dst_opt_win64.c`: NetPace, Bloom, GLES2)** | `make dst-win64` | Host: `gcc -O2 -Ivm/src -Idst tests/c_api/test_dst_opt_win64_r12.c -lm` · Win64 native: `x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -DSTARVEJIT=1 -DSTARVEJIT_WIN64_CLI_UNIT_TEST -Ivm/src -Idst tests/c_api/test_dst_opt_win64_client.c lib/libstarvejit_win64.a -static-libgcc -lm` |
+| **Crash Reporter (`dst/reporter/*`, `sj_*_crash.h`, `diagnose.bat`)** | `make reporter-linux` / `make reporter-win64` | `make test-reporter` (CMake `-DSJ_REPORTER_TESTS=ON` + `python3 tests/reporter/test_reporter.py`, Linux + native Windows; loopback `127.0.0.1` only!) |
+| **Linux / Proton / Win64 Installers (`tools/install.*`, `dst/*.bat`)** | `make dst-win64` | `python3 tests/dst/test_linux_setup.py` · Windows PS 5.1: `tests/dst/test_win64_setup.ps1 -Package <dir>` |
+| **Live DST Server + Client E2E & Stress** | `make dst` then `make dst-win64` (sequential!) | `STARVEJIT_REPORTS=0 python3 tests/dst_gameplay/run_gameplay_suite.py` (see [tests/dst_gameplay/README.md](tests/dst_gameplay/README.md)) |
+| **Release & Workshop Packaging** | `tools/build_pgo.sh` + `make dst-win64` | `make package-release` · `make package-workshop` (validates Win64 imports & `SHA256SUMS.txt`) |
+
+---
+
+## 4. Deep-Dive Documentation
+
+- [REQUIREMENTS.md](REQUIREMENTS.md) — Mandatory behavioral parity (`PR-1..PR-7`), gameplay (`GAME-1..GAME-3`), and verification criteria (`VER-1..VER-3`).
+- [docs/env-vars.md](docs/env-vars.md) — Runtime environment variables, defaults, and engine toggle naming conventions.
+- [docs/updating-dst-build.md](docs/updating-dst-build.md) — Step-by-step playbook for porting StarveJIT to a new DST build.
+- [docs/windows-crash-reporting.md](docs/windows-crash-reporting.md) — Crash Reporter v2 (Windows/Proton & Linux) and `diagnose_windows.bat` contract, privacy, and testing.
+- [docs/machine-code-765779.md](docs/machine-code-765779.md) — Runtime boundary (no native Lua replacements) and `tools/sjcode.py` disassembly workflow.
+- [tests/dst_gameplay/README.md](tests/dst_gameplay/README.md) & [tests/dst_gameplay/stress/README.md](tests/dst_gameplay/stress/README.md) — Live DST gameplay and 1,060 / 1,504 stress testing.

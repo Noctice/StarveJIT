@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+os.environ.setdefault("STARVEJIT_REPORTS", "0")
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SJ_EXE = os.path.join(ROOT, "bin", "starvejit.exe")
 PROXY_DLL = os.path.join(ROOT, "lib", "win64", "dbghelp.dll")
@@ -313,7 +315,13 @@ def test_install_uninstall_scripts():
         after2 = open(reg_path).read()
         assert after2 == after1, "install is not idempotent!"
 
-        # Uninstall must preserve dinput8/winmm section while removing empty server section
+        # Simulate Wine adding a #time=... metadata line under the server DllOverrides section.
+        srv_hdr = '[Software\\\\Wine\\\\AppDefaults\\\\dontstarve_dedicated_server_nullrenderer_x64.exe\\\\DllOverrides]'
+        idx = after1.index(srv_hdr)
+        nl = after1.index('\n', idx) + 1
+        open(reg_path, "w").write(after1[:nl] + "#time=1da000000000001\n" + after1[nl:])
+
+        # Uninstall must preserve dinput8/winmm section while removing #time-only server section
         run([UNINSTALL_SH, dst_dir, compat_dir])
         after_un = open(reg_path).read()
         assert not os.path.exists(os.path.join(dst_dir, "bin64", "dbghelp.dll"))
@@ -321,7 +329,27 @@ def test_install_uninstall_scripts():
         assert '"dinput8"="native,builtin"' in after_un, f"uninstall wiped dinput8:\n{after_un}"
         assert '"winmm"="native"' in after_un, f"uninstall wiped winmm:\n{after_un}"
         assert 'dontstarve_dedicated_server_nullrenderer_x64.exe' not in after_un, f"uninstall left empty server section:\n{after_un}"
+        assert '#time=1da000000000001' not in after_un, f"uninstall left orphan #time:\n{after_un}"
         assert '"foo"="bar"' in after_un
+        # Proton uninstall must clean StarveJIT/ and user.reg even if dbghelp.dll is deleted
+        run([INSTALL_SH, dst_dir, compat_dir])
+        os.makedirs(os.path.join(dst_dir, "bin64", "StarveJIT"), exist_ok=True)
+        for fn in ("StarveJITReporter.exe", "reporter.version", "dsn.txt"):
+            open(os.path.join(dst_dir, "bin64", "StarveJIT", fn), "wb").write(b"fixture")
+        os.remove(os.path.join(dst_dir, "bin64", "dbghelp.dll"))
+        run([UNINSTALL_SH, dst_dir, compat_dir])
+        assert not os.path.exists(os.path.join(dst_dir, "bin64", "StarveJIT")), "uninstall leaked StarveJIT/!"
+        assert not os.path.exists(reg_path + ".starvejit.json"), "uninstall leaked user.reg.starvejit.json!"
+        assert '"dbghelp"' not in open(reg_path).read(), "uninstall leaked dbghelp override!"
+        # Verify Windows installer/uninstaller .bat strict CRLF + ASCII-only & install.ps1 UTF-8 BOM
+        for bat_name in ("starvejit-dst-win64-install.bat", "starvejit-dst-win64-uninstall.bat"):
+            bat_bytes = open(os.path.join(ROOT, "dst", bat_name), "rb").read()
+            assert bat_bytes.replace(b"\r\n", b"").count(b"\n") == 0, f"{bat_name} has bare LF!"
+            assert bat_bytes.replace(b"\r\n", b"").count(b"\r") == 0, f"{bat_name} has bare CR!"
+            assert not bat_bytes.startswith(b"\xef\xbb\xbf"), f"{bat_name} must not have UTF-8 BOM!"
+            assert all(b < 128 for b in bat_bytes), f"{bat_name} must be strictly ASCII-only!"
+        ps1_bytes = open(os.path.join(ROOT, "tools", "install.ps1"), "rb").read()
+        assert ps1_bytes.startswith(b"\xef\xbb\xbf"), "tools/install.ps1 must keep UTF-8 BOM for PowerShell 5.1!"
         # A third-party proxy must survive an upgrade and repeated removal.
         dll = os.path.join(dst_dir, "bin64", "dbghelp.dll")
         original = b"other DLL with a reference to StarveJIT"

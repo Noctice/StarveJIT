@@ -158,6 +158,10 @@ void context(Json &event, const Diagnostics &s, const string &kind, unsigned upt
     tags.str("shard", s.shard);
     tags.str("minidump", s.native.status.empty() ? "none" : s.native.status);
     tags.str("crash.region", s.native.region.empty() ? "unknown" : s.native.region);
+    tags.str("log_attached", s.log.empty() ? "false" : "true");
+    if (!s.third_party_dlls.empty()) tags.str("third_party_dlls", s.third_party_dlls);
+    if (kind == "DSTAssertion" && !s.assertion_site.empty() && s.assertion_site != "unknown")
+        tags.str("assertion.site", s.assertion_site);
     event.raw("tags", tags.object());
 
     os.str("name", sys.os_name);
@@ -187,6 +191,7 @@ void context(Json &event, const Diagnostics &s, const string &kind, unsigned upt
     dst.str("exit_code", s.exit_code);
     dst.num("mod_count", s.mods.size());
     dst.str("last_missing_asset", s.last_asset);
+    dst.str("third_party_dlls", s.third_party_dlls);
     if (kind == "DSTAssertion" && !s.native.dump.empty()) dst.str("assertion", s.assertion);
     contexts.raw("dst", dst.object());
 
@@ -216,6 +221,47 @@ void context(Json &event, const Diagnostics &s, const string &kind, unsigned upt
         sj.num("mjit_arenas", t.mjit_arenas);
         sj.str("panic_msg", t.panic_msg);
         sj.str("crash_code_range", s.native.code_range);
+        if (t.crash_recorded) {
+            if (t.crash_fault_addr || t.crash_signal == 0xc0000005u || t.crash_signal == 0xc0000006u)
+                sj.str("crash_fault_addr", hexval(t.crash_fault_addr));
+            if (sys.platform_tag != "linux") {
+                if (t.crash_si_code == 0) sj.str("crash_access_type", "read");
+                else if (t.crash_si_code == 1) sj.str("crash_access_type", "write");
+                else if (t.crash_si_code == 8) sj.str("crash_access_type", "exec");
+            }
+            if (t.crash_rip) sj.str("crash_rip", hexval(t.crash_rip));
+            if (t.crash_has_regs) {
+                static constexpr const char *kRegNames[SJ_TELEMETRY_NUM_REGS] = {
+                    "rax", "rbx", "rcx", "rdx", "rsi", "rdi",
+                    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
+                };
+                Json regs;
+                for (size_t i = 0; i < SJ_TELEMETRY_NUM_REGS; ++i)
+                    regs.str(kRegNames[i], hexval(t.crash_regs[i]));
+                regs.str("rsp", hexval(t.crash_rsp));
+                regs.str("rbp", hexval(t.crash_rbp));
+                regs.str("rip", hexval(t.crash_rip));
+                sj.raw("crash_regs", regs.object());
+            }
+            if (!t.crash_mcode.empty()) {
+                string hex_bytes;
+                hex_bytes.reserve(t.crash_mcode.size() * 3);
+                for (size_t i = 0; i < t.crash_mcode.size(); ++i) {
+                    if (i) hex_bytes += ' ';
+                    char b[4];
+                    snprintf(b, sizeof(b), "%02x", unsigned(t.crash_mcode[i]));
+                    hex_bytes += b;
+                }
+                sj.str("crash_mcode", hex_bytes);
+                sj.num("crash_mcode_offset", t.crash_mcode_off);
+            }
+            if (t.crash_trace_no || !t.crash_trace_loc.empty()) {
+                Json ct;
+                if (t.crash_trace_no) ct.num("number", t.crash_trace_no);
+                ct.str("location", t.crash_trace_loc);
+                sj.raw("crash_trace", ct.object());
+            }
+        }
     }
     if (!sj.content.empty()) contexts.raw("starvejit", sj.object());
     event.raw("contexts", contexts.object());
@@ -282,7 +328,13 @@ string envelope(const Diagnostics &s, const string &kind, const string &reason,
         wrapper.raw("values", values.array());
         event.raw("exception", wrapper.object());
     } else {
-        event.str("message", kind == "DSTAssertion" ? "DST assertion" : reason);
+        if (kind == "DSTAssertion") {
+            string title = (!s.assertion_site.empty() && s.assertion_site != "unknown")
+                ? "DSTAssertion: " + s.assertion_site : "DST assertion";
+            event.str("message", title);
+        } else {
+            event.str("message", reason);
+        }
     }
     fingerprint.add(quote_json(kind));
     fingerprint.add(quote_json(key));

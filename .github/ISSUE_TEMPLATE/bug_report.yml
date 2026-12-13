@@ -18,7 +18,7 @@ body:
     id: versions
     attributes:
       label: StarveJIT & DST Build Version / 版本信息
-      placeholder: "StarveJIT v1.0.0 / DST build 765779"
+      placeholder: "StarveJIT v1.1.4 / DST build 765779"
     validations:
       required: true
   - type: textarea
@@ -32,4 +32,4 @@ body:
     id: logs
     attributes:
       label: Logs & Mod List / 日志与模组列表
-      placeholder: Attach client_log.txt / server_log.txt / starvejit_dst.log snippets and relevant workshop mod IDs.
+      placeholder: Attach diagnose_windows.bat Report ID (Windows) or client_log.txt / server_log.txt / starvejit_dst.log snippets and relevant workshop mod IDs.

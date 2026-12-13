@@ -258,7 +258,8 @@ static fs::path logged_dump(const fs::path &dir, const string &hint)
     return leaf;
 }
 
-static void capture_live_minidump(HANDLE process, DWORD pid, NativeSite &site)
+static void capture_live_minidump(HANDLE process, DWORD pid, NativeSite &site,
+                                  DWORD crash_tid = 0, uint64_t crash_ep = 0)
 {
     wchar_t sys[MAX_PATH], temp[MAX_PATH], name[MAX_PATH];
     UINT n=GetSystemDirectoryW(sys,MAX_PATH);
@@ -276,8 +277,19 @@ static void capture_live_minidump(HANDLE process, DWORD pid, NativeSite &site)
     site.status="incomplete";
     auto flags=static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo|MiniDumpWithUnloadedModules);
     LARGE_INTEGER size{}, origin{};
-    if (!write_dump(process,pid,file.h,flags,nullptr,nullptr,nullptr) ||
-        !GetFileSizeEx(file.h,&size) || size.QuadPart<static_cast<LONGLONG>(sizeof(MINIDUMP_HEADER))) return;
+    BOOL wrote=FALSE;
+    if (crash_tid && crash_ep) {
+        MINIDUMP_EXCEPTION_INFORMATION exc{
+            crash_tid, reinterpret_cast<PEXCEPTION_POINTERS>(static_cast<uintptr_t>(crash_ep)), TRUE};
+        auto exc_flags=static_cast<MINIDUMP_TYPE>(flags|MiniDumpWithIndirectlyReferencedMemory);
+        wrote=write_dump(process,pid,file.h,exc_flags,&exc,nullptr,nullptr);
+        if (!wrote) {
+            SetFilePointerEx(file.h,origin,nullptr,FILE_BEGIN);
+            SetEndOfFile(file.h);
+        }
+    }
+    if (!wrote) wrote=write_dump(process,pid,file.h,flags,nullptr,nullptr,nullptr);
+    if (!wrote || !GetFileSizeEx(file.h,&size) || size.QuadPart<static_cast<LONGLONG>(sizeof(MINIDUMP_HEADER))) return;
     if (size.QuadPart>max_dump) { site.status="too-large"; return; }
     if (!SetFilePointerEx(file.h,origin,nullptr,FILE_BEGIN)) return;
     vector<char> dump(size_t(size.QuadPart));
@@ -288,13 +300,33 @@ static void capture_live_minidump(HANDLE process, DWORD pid, NativeSite &site)
     site.status="captured";
 }
 
+static string scan_third_party_dlls(const fs::path &dir)
+{
+    static constexpr const wchar_t *kProxies[] = {
+        L"d3d9.dll", L"d3d11.dll", L"dinput8.dll", L"dsound.dll",
+        L"dxgi.dll", L"opengl32.dll", L"version.dll", L"winhttp.dll",
+        L"winmm.dll", L"xinput1_3.dll", L"xinput1_4.dll"
+    };
+    string out;
+    for (const wchar_t *dll : kProxies) {
+        DWORD attr=GetFileAttributesW((dir/dll).c_str());
+        if (attr!=INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (!out.empty()) out+=',';
+            out+=fs::path(dll).u8string();
+        }
+    }
+    return out;
+}
+
 struct WinProcess final : Process {
     using Process::Process;
-    Handle process, data, map;
+    Handle process, data, map, crash_req, crash_ack;
     FILETIME started{};
     DWORD code=0;
     LogTail tail;
     bool can_dump=false;
+    bool jit_dump_captured=false;
+    NativeSite jit_dump_site;
     fs::path telemetry_file;
     ULONGLONG next_sample=0;
     std::map<uint64_t,DebugImage> images;
@@ -377,7 +409,10 @@ struct WinProcess final : Process {
         }
     }
 
-    ~WinProcess() override { if (page) UnmapViewOfFile(page); }
+    ~WinProcess() override {
+        if (crash_ack.h) SetEvent(crash_ack.h);
+        if (page) UnmapViewOfFile(page);
+    }
     bool open(const fs::path &telemetry, Diagnostics &s) override {
         process.h=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_INFORMATION|PROCESS_VM_READ,FALSE,pid);
         can_dump=process.h!=nullptr;
@@ -387,12 +422,14 @@ struct WinProcess final : Process {
         DWORD length=DWORD(size(image));
         if (!process.h || !GetProcessTimes(process.h,&started,&end,&kernel,&user) ||
             !QueryFullProcessImageNameW(process.h,0,image,&length)) return false;
-        auto leaf=fs::path(image).filename();
+        auto image_path=fs::path(image);
+        auto leaf=image_path.filename();
 #ifdef SJ_TEST_FIXTURES
         fixture=!_wcsicmp(leaf.c_str(), L"SJReportFixture.exe");
 #endif
         auto expected=client ? L"dontstarve_steam_x64.exe" : L"dontstarve_dedicated_server_nullrenderer_x64.exe";
         if (!fixture && _wcsicmp(leaf.c_str(),expected)) return false;
+        s.third_party_dlls=scan_third_party_dlls(image_path.parent_path());
         if (!telemetry.empty()) {
             data.h=CreateFileW(telemetry.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                                nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
@@ -406,11 +443,39 @@ struct WinProcess final : Process {
                 }
             }
         }
+        if (can_dump && page) {
+            wstring pid_str=to_wstring(pid);
+            crash_req.h=CreateEventW(nullptr,TRUE,FALSE,(L"Local\\StarveJITCrashReq_"+pid_str).c_str());
+            crash_ack.h=CreateEventW(nullptr,TRUE,FALSE,(L"Local\\StarveJITCrashAck_"+pid_str).c_str());
+        }
         system_info(s.sys,client);
         sample(s,false);
         return true;
     }
     bool wait(unsigned millis) override {
+        if (crash_req.h && !jit_dump_captured) {
+            HANDLE handles[2]={process.h,crash_req.h};
+            DWORD result=WaitForMultipleObjects(2,handles,FALSE,millis);
+            if (result==WAIT_FAILED) throw runtime_error("Process wait failed");
+            if (result==WAIT_OBJECT_0) {
+                GetExitCodeProcess(process.h,&code);
+                return true;
+            }
+            if (result==WAIT_OBJECT_0+1) {
+                jit_dump_captured=true;
+                if (images.empty()) sample_images();
+                DWORD tid=0;
+                uint64_t ep=0;
+                if (valid_page() && page->crash_recorded) {
+                    tid=page->crash_tid;
+                    ep=page->crash_ep;
+                }
+                capture_live_minidump(process.h,pid,jit_dump_site,tid,ep);
+                if (crash_ack.h) SetEvent(crash_ack.h);
+                return false;
+            }
+            return false;
+        }
         DWORD result=WaitForSingleObject(process.h,millis);
         if (result==WAIT_FAILED) throw runtime_error("Process wait failed");
         if (result==WAIT_OBJECT_0) {
@@ -472,6 +537,7 @@ struct WinProcess final : Process {
             tail.consume(s,buf,n);
         if (exited) tail.end(s);
     }
+    uint64_t log_offset() const override { return tail.offset; }
     void diagnose(Diagnostics &s, bool hang, bool exited) override {
         if (!hang) {
             const auto dir=log.parent_path();
@@ -502,6 +568,10 @@ struct WinProcess final : Process {
                 s.native.images.clear();
             }
             if (s.native.frames.empty()) fallback_stack(s);
+            if (!jit_dump_site.dump.empty()) {
+                s.native.dump=move(jit_dump_site.dump);
+                s.native.status="captured";
+            }
         }
         if (s.dump_written && s.native.status.empty()) s.native.status="incomplete";
         if (!exited && can_dump && (hang || (!s.assertion.empty() && s.native.dump.empty() && s.native.status!="too-large")))

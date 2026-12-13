@@ -717,8 +717,17 @@ static inline int sj_client_done_loading_map(void)
   return (net_mgr != NULL && net_mgr[0x500] != 0);
 }
 
+#ifdef STARVEJIT_WIN64_CLI_UNIT_TEST
+static int     g_sj_test_qpc_override = 0;
+static int64_t g_sj_test_qpc_now = 0;
+#endif
+
 static inline int64_t sj_qpc_now(void)
 {
+#ifdef STARVEJIT_WIN64_CLI_UNIT_TEST
+  if (g_sj_test_qpc_override)
+    return g_sj_test_qpc_now;
+#endif
   LARGE_INTEGER li;
   QueryPerformanceCounter(&li);
   return (int64_t)li.QuadPart;
@@ -1347,8 +1356,7 @@ static void sj_phys_sync_transform_if_needed(uint8_t *phys, uint8_t *body)
 
 static void sj_phys_add_rigid_body_hook(void *phys)
 {
-  if (g_opt3_phys_defer && g_pending.active && phys != NULL &&
-      g_pending.phase != SJ_PHASE_PHYSICS_WAKE) {
+  if (g_opt3_phys_defer && g_pending.active && phys != NULL) {
     if (g_in_paced_construct) {
       const uint8_t *body = *(const uint8_t *const *)((const uint8_t *)phys + 0x78);
       if (body != NULL && *(void *const *)(body + 0xc8) == NULL) {
@@ -1358,14 +1366,26 @@ static void sj_phys_add_rigid_body_hook(void *phys)
     } else if (g_in_paced_serialize) {
       /* NetworkComponent::Deserialize (0x1400a9270) runs Transform::Deserialize
          before PhysicsComponent::Deserialize, so entity is already at real (x,y,z). */
-      if (g_pending.deferred_cnt > 0)
-        sj_deferred_phys_remove(phys);
-    } else {
-      /* Between paced frames: keep already-deferred unpositioned entities out
-         of Bullet until PHASE_SERIALIZE / PHASE_PHYSICS_WAKE, while pre-existing
-         live entities add immediately. */
-      if (g_pending.deferred_cnt > 0 && sj_deferred_phys_contains(phys))
+      if (g_pending.deferred_cnt > 0 && sj_deferred_phys_remove(phys)) {
+        uint8_t *body = *(uint8_t *const *)((uint8_t *)phys + 0x78);
+        if (body != NULL)
+          sj_phys_sync_transform_if_needed((uint8_t *)phys, body);
+      }
+    } else if (g_pending.deferred_cnt > 0) {
+      if (g_pending.phase == SJ_PHASE_PHYSICS_WAKE) {
+        /* Between frames during PHYSICS_WAKE, CONSTRUCT..SERIALIZE have already
+           completed at real world positions. If Lua/engine explicitly adds a
+           still-deferred body now, erase it from deferred_phys, sync its
+           transform if needed, and let Bullet add it immediately. */
+        if (sj_deferred_phys_remove(phys)) {
+          uint8_t *body = *(uint8_t *const *)((uint8_t *)phys + 0x78);
+          if (body != NULL)
+            sj_phys_sync_transform_if_needed((uint8_t *)phys, body);
+        }
+      } else if (sj_deferred_phys_contains(phys)) {
+        /* Still inside CONSTRUCT..DESTRUCT before SERIALIZE positions entities. */
         return;
+      }
     }
   }
   g_orig_phys_add_body(phys);
@@ -1512,25 +1532,48 @@ static void sj_pending_release(int dealloc_pkt)
   g_pending.conn = NULL;
 }
 
-/* Drain one QPC-budgeted slice across all 5 phases (or synchronously to
-   completion when ignore_budget != 0). Guarantees >= 1 record of forward
-   progress per call. Returns 1 when all phases are complete (or aborted by
-   re-entrant teardown), 0 when paused mid-packet. */
-static int sj_pending_drain(int ignore_budget)
+static inline int64_t sj_pace_budget_ticks(void)
+{
+  int64_t budget_ticks = (int64_t)(g_client_net_budget_ms * (double)g_qpc_freq / 1000.0);
+  return (budget_ticks < 1) ? 1 : budget_ticks;
+}
+
+static inline int64_t sj_pace_stale_yield_ticks(void)
+{
+  int64_t ticks = g_qpc_freq / 100LL; /* 10ms stale-yield safety cap */
+  return (ticks < 1) ? 1 : ticks;
+}
+
+/* Execute CONSTRUCT -> POST_CONSTRUCT -> DESTRUCT -> SERIALIZE atomically in
+   one frame (never yielding to StaticScheduler between CONSTRUCT and SERIALIZE;
+   splitting them lets tick-0 tasks like container_classified's
+   RegisterNetListeners run before initial Deserialize / ReplicateEntity).
+   Once SERIALIZE finishes, SJ_PHASE_PHYSICS_WAKE drains deferred Bullet rigid
+   bodies in QPC-budgeted 16-body slices across frames (or synchronously to
+   completion when ignore_budget != 0). Guarantees >= 1 batch of forward
+   progress per call in PHYSICS_WAKE. Returns 1 when complete (or aborted by
+   re-entrant teardown), 0 when yielded in PHYSICS_WAKE. */
+static int sj_pending_drain(int ignore_budget, int64_t prior_ticks)
 {
   int64_t start_ticks = sj_qpc_now();
-  int64_t budget_ticks = (int64_t)(g_client_net_budget_ms * (double)g_qpc_freq / 1000.0);
+  int64_t budget_ticks = sj_pace_budget_ticks();
   uint32_t work_done = 0;
   SjRM3World *world = g_pending.world;
   void *rm   = g_pending.rm;
   void *conn = g_pending.conn;
 
-  if (budget_ticks < 1)
-    budget_ticks = 1;
+  if (prior_ticks < 0)
+    prior_ticks = 0;
 
   while (g_pending.active && g_pending.phase != SJ_PHASE_DONE) {
-    if (!ignore_budget && work_done > 0 && (sj_qpc_now() - start_ticks) >= budget_ticks)
-      return 0;
+    if (!ignore_budget && g_pending.phase == SJ_PHASE_PHYSICS_WAKE &&
+        work_done > 0) {
+      int64_t elapsed = sj_qpc_now() - start_ticks;
+      if (elapsed < 0)
+        elapsed = 0;
+      if (prior_ticks + elapsed >= budget_ticks)
+        return 0;
+    }
 
     if (g_pending.phase == SJ_PHASE_CONSTRUCT) {
       if (g_pending.idx >= g_pending.construct_count) {
@@ -1767,7 +1810,7 @@ static int sj_pending_drain(int ignore_budget)
       uint32_t before_off;
 
       if (unread < 0x28U) {
-        g_pending.phase = SJ_PHASE_PHYSICS_WAKE;
+        g_pending.phase = (g_pending.deferred_cnt > 0) ? SJ_PHASE_PHYSICS_WAKE : SJ_PHASE_DONE;
         g_pending.idx = 0;
         continue;
       }
@@ -1780,7 +1823,7 @@ static int sj_pending_drain(int ignore_budget)
         return 1;
       if (g_pending.bs.read_offset <= before_off) {
         /* Serialize record consumed no input; stop to mirror 0x140393c42. */
-        g_pending.phase = SJ_PHASE_PHYSICS_WAKE;
+        g_pending.phase = (g_pending.deferred_cnt > 0) ? SJ_PHASE_PHYSICS_WAKE : SJ_PHASE_DONE;
         g_pending.idx = 0;
         continue;
       }
@@ -1822,6 +1865,29 @@ static int64_t    g_pace_last_join_burst_qpc = 0;
 static void      *g_pace_sim = NULL;
 static lua_State *g_pace_sim_L = NULL;
 
+/* Per-frame packet-boundary pacing state for cNetworkManager::Update's
+   `while ((pkt = peer->Receive()) != NULL)` loop. Guarantees >= 1 complete
+   atomic packet per frame while yielding between queued packets once the
+   cumulative construction time in this receive pass reaches budget_ticks. */
+static int        g_pace_recv_loop_active = 0;
+static void      *g_pace_recv_loop_peer = NULL;
+static int64_t    g_pace_recv_loop_ticks = 0;
+static int64_t    g_pace_recv_loop_last_qpc = 0;
+static int        g_pace_frame_yield_pending = 0;
+static void      *g_pace_frame_yield_peer = NULL;
+static int64_t    g_pace_frame_yield_qpc = 0;
+
+static void sj_pace_reset_frame_budget(void)
+{
+  g_pace_recv_loop_active = 0;
+  g_pace_recv_loop_peer = NULL;
+  g_pace_recv_loop_ticks = 0;
+  g_pace_recv_loop_last_qpc = 0;
+  g_pace_frame_yield_pending = 0;
+  g_pace_frame_yield_peer = NULL;
+  g_pace_frame_yield_qpc = 0;
+}
+
 static void sj_pace_clear_sim_ref(void)
 {
   g_pace_sim = NULL;
@@ -1835,6 +1901,7 @@ static void sj_pace_reset_join_state(void)
   g_pace_saw_join_burst = 0;
   g_pace_map_done_qpc = 0;
   g_pace_last_join_burst_qpc = 0;
+  sj_pace_reset_frame_budget();
 }
 
 /* Stack-neutral, metamethod-free check of _G.ThePlayer.
@@ -1950,11 +2017,36 @@ static int sj_on_frame_packet_impl(void *rm, void *pkt, uint8_t *data,
   /* Exempt small ticks and the entire initial world-join snapshot burst until
      2.0s after the final initial-join burst packet (or 5.0s after DoneLoadingMap
      if no >16 burst occurred). Splitting the initial join snapshot breaks
-     player_classified._parent / inventorybar / PostProcessor bloom init. */
+     player_classified._parent / inventorybar / PostProcessor bloom init.
+     Post-join packets with 1..16 constructions run natively (zero alloc, 100%
+     atomic) while still accounting toward the per-frame packet-boundary budget
+     so multi-packet construction bursts pace smoothly across frames. */
   if (construct_count <= 16) {
+    int orig_ret;
+    int64_t orig_start = 0;
+    int track_budget = (construct_count > 0 && g_pace_join_complete &&
+                        g_pace_recv_loop_active && g_pace_recv_loop_peer == peer);
     g_bs_dtor(&peek_bs);
-    return g_orig_on_frame_packet(rm, pkt, data, length, guid,
-                                  ignore_bytes, world_id, timestamp, has_construction);
+    if (track_budget)
+      orig_start = sj_qpc_now();
+    orig_ret = g_orig_on_frame_packet(rm, pkt, data, length, guid,
+                                      ignore_bytes, world_id, timestamp, has_construction);
+    if (track_budget && orig_ret == 1 &&
+        g_pace_recv_loop_active && g_pace_recv_loop_peer == peer) {
+      int64_t done_qpc = sj_qpc_now();
+      int64_t elapsed = done_qpc - orig_start;
+      if (elapsed > 0)
+        g_pace_recv_loop_ticks += elapsed;
+      if (g_pace_recv_loop_ticks >= sj_pace_budget_ticks() &&
+          g_pace_join_complete && g_pace_conn_seen == conn &&
+          sj_is_pure_client() && sj_client_done_loading_map() &&
+          sj_client_has_local_player()) {
+        g_pace_frame_yield_pending = 1;
+        g_pace_frame_yield_peer = peer;
+        g_pace_frame_yield_qpc = done_qpc;
+      }
+    }
+    return orig_ret;
   }
   if (!g_pace_join_complete) {
     g_pace_saw_join_burst = 1;
@@ -2021,16 +2113,39 @@ static int sj_on_frame_packet_impl(void *rm, void *pkt, uint8_t *data,
   g_bs_init_default(&g_pending.temp_bs);
   g_raknet_guid_init(&g_pending.creating_guid);
 
-  if (sj_pending_drain(0)) {
-    if (!g_pending.active)
-      return 3; /* Re-entrant teardown already released/deallocated `pkt`. */
-    /* Completed within this frame's budget: let caller deallocate `pkt`. */
-    sj_pending_release(0);
-    return 1;
+  {
+    int64_t drain_start = sj_qpc_now();
+    int64_t prior_ticks = (g_pace_recv_loop_active && g_pace_recv_loop_peer == peer)
+                          ? g_pace_recv_loop_ticks : 0;
+
+    if (sj_pending_drain(0, prior_ticks)) {
+      if (!g_pending.active)
+        return 3; /* Re-entrant teardown already released/deallocated `pkt`. */
+      /* Completed CONSTRUCT..SERIALIZE and all deferred physics wake: let
+         caller deallocate `pkt` normally, and if the frame budget is spent,
+         arm packet-boundary yield before the next Receive() in this frame. */
+      sj_pending_release(0);
+      if (g_pace_recv_loop_active && g_pace_recv_loop_peer == peer) {
+        int64_t done_qpc = sj_qpc_now();
+        int64_t elapsed = done_qpc - drain_start;
+        if (elapsed > 0)
+          g_pace_recv_loop_ticks += elapsed;
+        if (g_pace_recv_loop_ticks >= sj_pace_budget_ticks() &&
+            g_pace_join_complete && g_pace_conn_seen == conn &&
+            sj_is_pure_client() && sj_client_done_loading_map() &&
+            sj_client_has_local_player()) {
+          g_pace_frame_yield_pending = 1;
+          g_pace_frame_yield_peer = peer;
+          g_pace_frame_yield_qpc = done_qpc;
+        }
+      }
+      return 1;
+    }
   }
 
   /* Return 3 (RR_STOP_PROCESSING): RakPeer::Receive keeps `pkt` alive and
-     returns NULL immediately to yield the rest of this frame. */
+     returns NULL immediately to yield the rest of this frame while
+     SJ_PHASE_PHYSICS_WAKE drains deferred Bullet bodies on subsequent frames. */
   return 3;
 }
 
@@ -2052,8 +2167,50 @@ static int sj_on_frame_packet_hook(void *rm, void *pkt, uint8_t *data,
 
 static void *sj_rakpeer_receive_hook(void *peer)
 {
-  if (!g_opt3_ready || !g_pending.active || g_pending.peer != peer)
+  if (!g_opt3_ready || g_client_net_budget_ms <= 0.0)
     return g_orig_rakpeer_receive(peer);
+
+  /* Packet-boundary yield: previous packet in this frame's receive pass
+     completed atomically and exhausted the frame budget. Return NULL once to
+     exit cNetworkManager::Update's receive loop while leaving subsequent
+     packets strictly in FIFO order for the next frame. A 10ms staleness cap
+     plus UpdateGC resets guarantee zero starvation even when paused. */
+  if (!g_pending.active && g_pace_frame_yield_pending &&
+      peer == g_pace_frame_yield_peer) {
+    int64_t since_yield = sj_qpc_now() - g_pace_frame_yield_qpc;
+    int64_t stale_limit = sj_pace_stale_yield_ticks();
+    sj_pace_reset_frame_budget();
+    if (since_yield >= 0 && since_yield < stale_limit &&
+        sj_is_pure_client() && sj_client_done_loading_map() &&
+        sj_client_has_local_player() && g_pace_join_complete &&
+        sj_rakpeer_is_active(peer)) {
+      return NULL;
+    }
+  }
+
+  if (!g_pending.active) {
+    void *pkt;
+    int64_t now_qpc = sj_qpc_now();
+    if (!g_pace_recv_loop_active || g_pace_recv_loop_peer != peer ||
+        (g_pace_recv_loop_last_qpc != 0 &&
+         (now_qpc - g_pace_recv_loop_last_qpc) >= sj_pace_stale_yield_ticks())) {
+      g_pace_recv_loop_active = 1;
+      g_pace_recv_loop_peer = peer;
+      g_pace_recv_loop_ticks = 0;
+      g_pace_recv_loop_last_qpc = 0;
+    }
+    pkt = g_orig_rakpeer_receive(peer);
+    if (!pkt)
+      sj_pace_reset_frame_budget();
+    else if (g_pace_recv_loop_active && g_pace_recv_loop_peer == peer)
+      g_pace_recv_loop_last_qpc = sj_qpc_now();
+    return pkt;
+  }
+
+  if (g_pending.peer != peer)
+    return g_orig_rakpeer_receive(peer);
+
+  sj_pace_reset_frame_budget();
 
   if (!sj_rakpeer_is_active(peer)) {
     sj_pending_release(0);
@@ -2081,20 +2238,19 @@ static void *sj_rakpeer_receive_hook(void *peer)
     }
   }
 
-  /* If ThePlayer went nil mid-packet on a live connection with a live Lua state
-     (e.g. Celestial Portal / c_despawn), flush this already-started packet
-     synchronously so no RM3 records are dropped and no deferred physics bodies
-     are stranded, then reset join state so subsequent lobby/respawn packets
-     run atomically. */
+  /* If ThePlayer went nil between frames while paused in PHYSICS_WAKE
+     (e.g. Celestial Portal / c_despawn), flush any remaining deferred physics
+     bodies synchronously so none are stranded, then reset join state so
+     subsequent lobby/respawn packets run atomically. */
   if (!sj_client_has_local_player()) {
-    (void)sj_pending_drain(1);
+    (void)sj_pending_drain(1, 0);
     if (g_pending.active)
       sj_pending_release(1);
     sj_pace_reset_join_state();
     return NULL;
   }
 
-  if (sj_pending_drain(0) && g_pending.active)
+  if (sj_pending_drain(0, 0) && g_pending.active)
     sj_pending_release(1);
 
   return NULL;
@@ -2356,6 +2512,7 @@ static float *sj_mat4_mul_win64(float *out, const float *a, const float *b)
 
 static void sj_client_on_sim_update_gc(void *sim, lua_State *L)
 {
+  sj_pace_reset_frame_budget();
   if (!sim)
     return;
   if (L) {

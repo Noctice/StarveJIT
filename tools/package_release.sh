@@ -8,7 +8,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-VERSION="v1.1.3"
+VERSION="v$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/workshop/modinfo.lua")"
+if [[ -z "${VERSION#v}" ]]; then
+    echo "Error: failed to parse version from $ROOT_DIR/workshop/modinfo.lua" >&2
+    exit 1
+fi
 PGO_DIR=""
 OUT_DIR=""
 
@@ -81,6 +85,7 @@ mkdir -p "$W_DIR"
 cp -f "$WIN64_DLL" "$W_DIR/dbghelp.dll"
 stage_reporter "$W_DIR" "${VERSION#v}" win64
 cp -f "$ROOT_DIR/tools/install.ps1" "$W_DIR/install.ps1"
+install -m 755 "$ROOT_DIR/tools/install.sh" "$W_DIR/install_linux.sh"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install.bat" "$W_DIR/install_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall.bat" "$W_DIR/uninstall_windows.bat"
 # Keep the direct download and bundled copy identical.
@@ -103,8 +108,9 @@ StarveJIT ${VERSION} — Windows & Proton Installation Guide / 安装说明
    - 手动方式：将本目录中的 dbghelp.dll 和整个 StarveJIT/ 目录复制到游戏根目录的 bin64\\ 文件夹
 
 2. Linux / Steam Deck (Proton) 客户端：
-   - 安装：终端运行 ./install_proton.sh
-   - 卸载：终端运行 ./uninstall_proton.sh
+   - 需要 Bash 和 Python 3.8+。先用 Proton 启动游戏一次并退出。
+   - 运行 bash install_proton.sh 安装或更新，运行 bash uninstall_proton.sh 卸载。
+   - 加 --dry-run 只预览路径，或用 --dst-dir "游戏目录" --compat-dir "库目录/steamapps/compatdata/322330" 手动指定。
 
 ------------------------------------------------------------------------
 
@@ -118,8 +124,9 @@ This archive targets Don't Starve Together (Build 765779, 64-bit):
    - Manual:    Copy dbghelp.dll and the StarveJIT/ folder from this folder into <DST>\\bin64\\
 
 2. Linux / Steam Deck (Proton):
-   - Install:   ./install_proton.sh
-   - Uninstall: ./uninstall_proton.sh
+   - Requires Bash and Python 3.8+. Start DST once with Proton, then quit.
+   - Run bash install_proton.sh to install or update and bash uninstall_proton.sh to remove.
+   - Add --dry-run to preview paths or --dst-dir "game directory" --compat-dir "library/steamapps/compatdata/322330" to select them.
 
 GitHub: https://github.com/f1sherb0y/StarveJIT
 License: MIT
@@ -151,6 +158,7 @@ L_NAME="StarveJIT-${VERSION}-linux-x64-dst-server"
 L_DIR="$STAGE_DIR/$L_NAME"
 mkdir -p "$L_DIR"
 stage_reporter "$L_DIR" "${VERSION#v}" linux
+install -m 755 "$ROOT_DIR/tools/install.sh" "$L_DIR/install_linux.sh"
 cp -f "$LINUX_VM_SO" "$L_DIR/libstarvejit.so"
 cp -f "$LINUX_DST_SO" "$L_DIR/libstarvejit_dst.so"
 cp -f "$ROOT_DIR/dst/starvejit-dst-launch" "$L_DIR/starvejit-dst-launch"
@@ -161,6 +169,7 @@ StarveJIT ${VERSION} — Linux x64 Dedicated Server Guide / 专用服安装说�
 
 [中文说明]
 Linux x86-64《饥荒联机版》专用服务器（Build 765779，64位）：
+- 运行 bash install_linux.sh --server 安装到 ~/.local/share/StarveJIT，卸载时加 --uninstall。SteamCMD 可加 --server-dir "专服目录"。
 - 使用封装脚本启动：./starvejit-dst-launch "<服务器可执行文件路径>" -cluster Cluster_1 -shard Master
 - 或设置环境变量：LD_PRELOAD="<本目录>/libstarvejit_dst.so" ./dontstarve_dedicated_server_nullrenderer_x64 ...
 - 卸载：移除上述启动前缀即可恢复原版。
@@ -169,6 +178,7 @@ Linux x86-64《饥荒联机版》专用服务器（Build 765779，64位）：
 
 [English]
 Linux x86-64 Don't Starve Together Dedicated Server (Build 765779, 64-bit):
+- Run bash install_linux.sh --server to install in ~/.local/share/StarveJIT. Add --uninstall to remove. For SteamCMD use --server-dir "server directory".
 - Wrapper:    ./starvejit-dst-launch "<path-to-server-bin>" -cluster Cluster_1 -shard Master
 - LD_PRELOAD: LD_PRELOAD="<this-dir>/libstarvejit_dst.so" ./dontstarve_dedicated_server_nullrenderer_x64 ...
 - Uninstall:  Remove the wrapper / LD_PRELOAD prefix.

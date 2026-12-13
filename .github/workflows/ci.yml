@@ -6,12 +6,18 @@ on:
   pull_request:
     branches: [ main ]
 
+env:
+  STARVEJIT_REPORTS: "0"
+
 jobs:
   linux-build-and-test:
     name: Linux x86-64 Build & Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check repository invariants
+        run: python3 tools/check_repo_invariants.py
 
       - name: Install dependencies
         run: |
@@ -23,13 +29,16 @@ jobs:
           make -j2 vm
           make dst
 
-      - name: Run conformance & C-API test suite
-        run: make test
+      - name: Run Linux installer, conformance & C-API test suites
+        run: |
+          python3 tests/dst/test_linux_setup.py
+          make test
+          make test-dst-opt
 
       - name: Run PUC-Rio Lua 5.1 differential test suite
         run: make diff-test
 
-      - name: Cross-compile Windows x86-64 VM & dbghelp.dll proxy
+      - name: Cross-compile Windows x86-64 VM, dbghelp.dll proxy & Win64 tests
         run: |
           make vm-win64
           make dst-win64
@@ -38,6 +47,63 @@ jobs:
           check_windows_imports lib/win64/dbghelp.dll
           check_windows_imports lib/win64/StarveJIT/StarveJITReporter.exe
           python3 tests/dst/test_win64_rvas.py
+
+          mkdir -p build/ci-win64/pkg/StarveJIT
+          cp -f lib/win64/dbghelp.dll build/ci-win64/pkg/dbghelp.dll
+          cp -f tools/install.ps1 build/ci-win64/pkg/install.ps1
+          cp -f dst/starvejit-dst-win64-install.bat build/ci-win64/pkg/install_windows.bat
+          cp -f dst/starvejit-dst-win64-uninstall.bat build/ci-win64/pkg/uninstall_windows.bat
+          cp -f lib/win64/StarveJIT/* build/ci-win64/pkg/StarveJIT/
+
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -fno-strict-aliasing \
+            -DSTARVEJIT=1 -DLUAJIT_DISABLE_FFI -Ivm/src \
+            tests/c_api/test_win64_seh_av.c lib/libstarvejit_win64.a \
+            -static -static-libgcc -lm -o build/ci-win64/test_win64_seh_av.exe
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -fno-strict-aliasing \
+            -DSTARVEJIT=1 -DLUAJIT_DISABLE_FFI -Ivm/src -Idst \
+            tests/c_api/test_dst_opt_win64_client.c lib/libstarvejit_win64.a \
+            -static -static-libgcc -lm -o build/ci-win64/test_dst_opt_win64_client.exe
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -fno-strict-aliasing \
+            -DSTARVEJIT=1 -DLUAJIT_DISABLE_FFI -DSTARVEJIT_WIN64_SRV_UNIT_TEST=1 \
+            -Ivm/src -Idst dst/sj_dst_opt_win64_server.c tests/c_api/test_dst_opt_win64_server.c \
+            lib/libstarvejit_win64.a -static -static-libgcc -lm \
+            -o build/ci-win64/test_dst_opt_win64_server.exe
+
+      - name: Upload Win64 test bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-win64
+          path: build/ci-win64
+          retention-days: 1
+
+  windows-win64-tests:
+    name: Windows x86-64 Native Installer & Engine Tests
+    needs: linux-build-and-test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Win64 test bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-win64
+          path: build/ci-win64
+
+      - name: Run Windows installer setup tests (PowerShell 5.1 & batch)
+        shell: cmd
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\dst\test_win64_setup.ps1 -Package build\ci-win64\pkg
+
+      - name: Run Win64 SEH / AV unwind tests
+        shell: cmd
+        run: build\ci-win64\test_win64_seh_av.exe
+
+      - name: Run Win64 Client NetPace / PhysDefer unit tests
+        shell: cmd
+        run: build\ci-win64\test_dst_opt_win64_client.exe
+
+      - name: Run Win64 Unified Server/Client Opt 64A & Direct-Bridge unit tests
+        shell: cmd
+        run: build\ci-win64\test_dst_opt_win64_server.exe
 
   reporter:
     name: Crash reporter (${{ matrix.os }})

@@ -169,6 +169,70 @@ class TestDiagnose(unittest.TestCase):
         self.assertNotIn("诊断编号".encode(), failed.stdout)
         self.assertNotRegex(failed.stdout, rb"(?m)^[0-9a-f]{32}\r?$")
 
+    def test_wer_event_1001_p3_stale_filtering(self):
+        import struct
+        tmp = tempfile.TemporaryDirectory(prefix="SJ diag1001 ")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        bin64 = root / "bin64"
+        bin64.mkdir()
+        # Build minimal valid AMD64 PE header with Build 765779 TimeDateStamp 0x6b0f537a
+        pe = bytearray(512)
+        pe[0:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3c, 0x80)
+        pe[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<H", pe, 0x84, 0x8664)
+        struct.pack_into("<I", pe, 0x88, 0x6b0f537a)
+        struct.pack_into("<H", pe, 0x98, 0x20b)
+        struct.pack_into("<I", pe, 0x98 + 16, 0x004acb7c)
+        struct.pack_into("<I", pe, 0x98 + 56, 0x00773000)
+        (bin64 / "dontstarve_steam_x64.exe").write_bytes(bytes(pe))
+        # Intentionally leave bin64/dbghelp.dll missing (like STARVEJIT-E #2) to prove
+        # Event 1001 P3 PE timestamp alone filters stale APPCRASH records!
+        wer_stale = root / "wer_1001_stale.xml"
+        wer_stale.write_text("""<Events><Event>
+          <System><Provider Name="Windows Error Reporting"/><EventID>1001</EventID><TimeCreated SystemTime="2026-11-30T02:42:09.000Z"/></System>
+          <RenderingInfo><Message>事件名称: APPCRASH
+问题签名:
+P1: dontstarve_steam_x64.exe
+P2: 0.0.0.0
+P3: 6aff4dc6
+P7: c0000374</Message></RenderingInfo>
+        </Event></Events>""", encoding="utf8")
+        wer_fresh = root / "wer_1001_fresh.xml"
+        wer_fresh.write_text("""<Events><Event>
+          <System><Provider Name="Windows Error Reporting"/><EventID>1001</EventID><TimeCreated SystemTime="2030-01-01T00:00:00.000Z"/></System>
+          <RenderingInfo><Message>事件名称: APPCRASH
+问题签名:
+P1: dontstarve_steam_x64.exe
+P2: 0.0.0.0
+P3: 6b0f537a
+P7: c0000374</Message></RenderingInfo>
+        </Event></Events>""", encoding="utf8")
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+        self.addCleanup(httpd.server_close)
+        httpd.received, httpd.code, httpd.delay = [], 200, 0
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        base_env = dict(os.environ, SENTRY_DSN=f"http://abc@127.0.0.1:{httpd.server_port}/1",
+                        SJ_DIAG_KLEI_DIR=str(root), STARVEJIT_DST_LOG=str(root / "missing.log"),
+                        SENTRY_ENVIRONMENT="development", SJ_DIAG_FB_URL="", SJ_DIAG_LANG="en")
+        args = ["cmd.exe", "/d", "/c", r"dst\starvejit-dst-win64-diagnose.bat", str(root), "--no-pause"]
+        subprocess.run(args, cwd=ROOT, env=dict(base_env, SJ_DIAG_WER_XML=str(wer_stale)),
+                       capture_output=True, timeout=60, check=True)
+        ev, files = unpack(httpd.received[-1][2])
+        self.assertEqual(ev["tags"]["wer.crash"], "no")
+        self.assertNotIn("WER_CRASH_FOUND", ev["extra"]["detected_issues"])
+        self.assertEqual(ev["contexts"]["diagnose"]["wer_stale_count"], 1)
+        self.assertIn(b"old_build_ts=0x6aff4dc6", files["wer-events.txt"])
+
+        subprocess.run(args, cwd=ROOT, env=dict(base_env, SJ_DIAG_WER_XML=str(wer_fresh)),
+                       capture_output=True, timeout=60, check=True)
+        ev2, _ = unpack(httpd.received[-1][2])
+        self.assertEqual(ev2["tags"]["wer.crash"], "yes")
+        self.assertIn("WER_CRASH_FOUND", ev2["extra"]["detected_issues"])
+
 
 class TestReporter(unittest.TestCase):
     @classmethod
@@ -216,7 +280,7 @@ class TestReporter(unittest.TestCase):
 
     def run_case(self, mode="clean", body="", role=ROLE, stale=False, later=None, enabled=None,
                  prefix=START, no_page=False, expected=0, during=None, shard=None, parallel=False,
-                 coarse=False):
+                 coarse=False, fixture_bin=None):
         work = self.cwd / shard if shard else self.cwd
         work.mkdir(exist_ok=True)
         if not parallel:
@@ -230,7 +294,7 @@ class TestReporter(unittest.TestCase):
             os.utime(log, (1, 1))
         page = work / "telemetry.bin"
         with tempfile.TemporaryFile() as output, subprocess.Popen(
-                [*PREFIX, FIXTURE, mode, role], cwd=work, env=env, stdin=subprocess.PIPE,
+                [*PREFIX, fixture_bin or FIXTURE, mode, role], cwd=work, env=env, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=output) as child:
             try:
                 pid = int(child.stdout.readline().strip())
@@ -355,6 +419,7 @@ class TestReporter(unittest.TestCase):
         self.assertEqual(tags["dst.role"],ROLE)
         self.assertEqual(tags["companion"],"1.1.3")
         self.assertEqual(tags["dst.platform"],"proton" if WINE else "windows" if WINDOWS else "linux")
+        self.assertEqual(tags["log_attached"],"true")
         self.assertNotIn("steam.build", tags)
         c=e["contexts"]
         self.assertEqual(c["device"]["arch"],"x86_64")
@@ -453,6 +518,133 @@ LUA ERROR stack traceback:
         self.assertEqual(len(events),2)
         self.assertNotEqual(events[0][0]["fingerprint"],events[1][0]["fingerprint"])
 
+    def test_lua_error_dedup_and_modsafestartup_frames(self):
+        # 1. Verbatim STARVEJIT-17..1B pattern (MOD ERROR + unstamped modimport + file(line,col) + CRSM)
+        c1 = """[00:02:03]: MOD ERROR: fumoqianghuaS (【附魔-强化S】): Mod: fumoqianghuaS (【附魔-强化S】)  Error loading mod!
+[string "scripts/mods.lua"]:310: Error in modimport: fumoqianghuaS (【附魔-强化S】) importing postinit/monster_skill_effects.lua!
+[string "../mods/fumoqianghuaS/postinit/monster_skill_..."]:3077: main function has more than 200 local variables
+LUA ERROR stack traceback:
+        =[C] in function 'error'
+        scripts/mods.lua(310,1) in function 'modimport'
+        ../mods/fumoqianghuaS/main/bj_main.lua(124,1) in function 'result'
+        ../mods/fumoqianghuaS/modmain.lua(38,1) in main chunk
+        =[C] in function 'xpcall'
+[00:02:03]: [string "scripts/mods.lua"]:310: Error in modimport: fumoqianghuaS (【附魔-强化S】) importing postinit/monster_skill_effects.lua!
+[string "../mods/fumoqianghuaS/postinit/monster_skill_..."]:3077: main function has more than 200 local variables
+LUA ERROR stack traceback:
+        =[C] in function 'error'
+        scripts/mods.lua(310,1) in function 'modimport'
+        ../mods/fumoqianghuaS/main/bj_main.lua(124,1) in function 'result'
+        ../mods/fumoqianghuaS/modmain.lua(38,1) in main chunk
+        =[C] in function 'xpcall'
+[00:02:03]: [CRSM] OnDisplayError\t
+[00:02:03]: ERROR\t[string "scripts/mods.lua"]:310: Error in modimport: fumoqianghuaS (【附魔-强化S】) importing postinit/monster_skill_effects.lua!
+[string "../mods/fumoqianghuaS/postinit/monster_skill_..."]:3077: main function has more than 200 local variables
+LUA ERROR stack traceback:
+        =[C] in function 'error'
+        scripts/mods.lua(310,1) in function 'modimport'
+        ../mods/fumoqianghuaS/main/bj_main.lua(124,1) in function 'result'
+        ../mods/fumoqianghuaS/modmain.lua(38,1) in main chunk
+        =[C] in function 'xpcall'
+[00:02:03]: ----------Lua Error Start----------\t
+[00:02:03]: [string "scripts/mods.lua"]:310: Error in modimport: fumoqianghuaS (【附魔-强化S】) importing postinit/monster_skill_effects.lua!\t
+[00:02:03]: [string "../mods/fumoqianghuaS/postinit/monster_skill_..."]:3077: main function has more than 200 local variables
+LUA ERROR stack traceback:
+        =[C] in function 'error'
+        scripts/mods.lua(310,1) in function 'modimport'
+        ../mods/fumoqianghuaS/main/bj_main.lua(124,1) in function 'result'
+        ../mods/fumoqianghuaS/modmain.lua(38,1) in main chunk
+        =[C] in function 'xpcall'
+"""
+        e, _ = self.single("LuaError", body=c1)
+        ex = e["exception"]["values"][0]
+        self.assertEqual(ex["value"], "main function has more than 200 local variables")
+        files = [f["filename"] for f in ex["stacktrace"]["frames"]]
+        self.assertIn("../mods/fumoqianghuaS/modmain.lua", files)
+        self.assertIn("../mods/fumoqianghuaS/main/bj_main.lua", files)
+        self.assertIn("scripts/mods.lua", files)
+
+        # 2. Verbatim STARVEJIT-1D..1H pattern (truncated locals + CRSM ERROR\t + TRACEBACK\t# + chunked waiting2hm)
+        c2 = """[00:15:14]: [string "scripts/entityscript.lua"]:1382: attempt to index field 'Transform' (a nil value)
+LUA ERROR stack traceback:
+scripts/entityscript.lua:1382 in (method) GetPosition (Lua) <1381-1383>
+   self (valid:true) =
+      GUID = 153252
+      action
+[00:15:14]: [CRSM] OnDisplayError\t
+[00:15:14]: ERROR\t[string "scripts/entityscript.lua"]:1382: attempt to index field 'Transform' (a nil value)
+LUA ERROR stack traceback:
+    scripts/entityscript.lua:1382 in (method) GetPosition (Lua) <1381-1383>
+    scripts/componentactions.lua:2281 in (local) collector (Lua) <2272-2290>
+    scripts/componentactions.lua:3245 in (method) CollectActions (Lua) <3236-3263>
+    =(tail call):-1 in ()  (tail) <-1--1>
+    ../mods/workshop-3807703087/scripts/alignmenthooks.lua:418 in (method) GetEquippedItemActions (Lua) <412-426>
+[00:15:14]: TRACEBACK\t#[string "scripts/entityscript.lua"]:1382: attempt to index field 'Transform' (a nil value)
+#LUA ERROR stack traceback:
+@scripts/entityscript.lua:1382 in (method) GetPosition (Lua) <1381-1383>
+   tick2hm = 13408\t
+[00:15:14]:    waiting2hm = table: 0x0c7efda0
+   bucket2hm = nil
+[00:15:14]: ----------Lua Error Start----------\t
+[00:15:14]: [string "scripts/entityscript.lua"]:1382: attempt to index field 'Transform' (a nil value)\t
+[00:15:14]: #[string "scripts/entityscript.lua"]:1382: attempt to index field 'Transform' (a nil value)
+#LUA ERROR stack traceback:
+"""
+        e2, _ = self.single("LuaError", body=c2)
+        ex2 = e2["exception"]["values"][0]
+        self.assertEqual(ex2["value"], "attempt to index field 'Transform' (a nil value)")
+        files2 = [f["filename"] for f in ex2["stacktrace"]["frames"]]
+        self.assertIn("../mods/workshop-3807703087/scripts/alignmenthooks.lua", files2)
+        self.assertIn("scripts/componentactions.lua", files2)
+
+        # 3. Verbatim STARVEJIT-Y/Z pattern (MOD ERROR + unstamped require + (164,1) in main chunk)
+        c3 = """[00:00:47]: MOD ERROR: workshop-343753877 (Status Announcements): Mod: workshop-343753877 (Status Announcements)  Error loading mod!
+[string "../mods/workshop-343753877/modmain.lua"]:164: module 'statusannouncer' not found:
+\tno file 'scripts\\statusannouncer.lua'
+LUA ERROR stack traceback:
+        =[C] in function 'require'
+        ../mods/workshop-343753877/modmain.lua(164,1) in main chunk
+        =[C] in function 'xpcall'
+[00:00:48]: [string "../mods/workshop-343753877/modmain.lua"]:164: module 'statusannouncer' not found:
+\tno file 'scripts\\statusannouncer.lua'
+LUA ERROR stack traceback:
+        =[C] in function 'require'
+        ../mods/workshop-343753877/modmain.lua(164,1) in main chunk
+        =[C] in function 'xpcall'
+"""
+        e3, _ = self.single("LuaError", body=c3)
+        ex3 = e3["exception"]["values"][0]
+        self.assertEqual(ex3["value"], "module 'statusannouncer' not found:")
+        self.assertIn("../mods/workshop-343753877/modmain.lua", [f["filename"] for f in ex3["stacktrace"]["frames"]])
+
+    def test_teardown_exit_one_and_tabbed_load_fe(self):
+        # STARVEJIT-1J: post-lua_close + auth-ticket-cancelled exit(1) must be suppressed.
+        teardown = (
+            "[00:05:31]: Online Server Started on port: 10999\n"
+            "[00:05:40]: lua_close took 0.91 seconds\n"
+            "[00:05:41]: \tLoad FE\t\n"
+            "[00:05:42]: \tLoad FE: done\t\n"
+            "[00:05:43]: Reset() returning\n"
+            "[00:06:31]: lua_close took 0.04 seconds\n"
+            "[00:06:31]: [Steam] Auth ticket cancelled\n"
+        )
+        self.assertEqual(self.run_case("exit_one", teardown), [])
+        # After returning to Main Menu (\tLoad FE\t), session must be 'menu' on client,
+        # and teardown_done must reset so a mid-menu exit(1) IS still reported.
+        back_to_menu = (
+            "[00:05:31]: Online Server Started on port: 10999\n"
+            "[00:05:40]: lua_close took 0.91 seconds\n"
+            "[00:05:40]: [Steam] Auth ticket cancelled\n"
+            "[00:05:41]: \tLoad FE\t\n"
+            "[00:05:42]: \tLoad FE: done\t\n"
+            "[00:05:43]: Reset() returning\n"
+        )
+        e, _ = self.single("UnexpectedExit", "exit_one", back_to_menu)
+        self.assertNotIn("0x", e["fingerprint"][1])
+        self.assertIn("exit-00000001", e["fingerprint"][1])
+        if WINDOWS:
+            self.assertEqual(e["tags"]["session"], "menu")
+
 
     def test_hang(self):
         e,files=self.single("GameHang","hang")
@@ -466,6 +658,29 @@ LUA ERROR stack traceback:
             self.assertEqual(self.run_case("paused","[00:00:05]: Sim paused\n"),[])
             self.assertEqual(self.run_case("ticks"),[])
             self.assertEqual(self.run_case("hang",no_page=True),[])
+
+    def test_hang_suppressed_while_log_grows(self):
+        stop = threading.Event()
+        log = self.cwd / f"{ROLE}_log.txt"
+        def writer():
+            i = 0
+            while not stop.is_set() and i < 12:
+                time.sleep(0.25)
+                if stop.is_set():
+                    break
+                with log.open("a", encoding="utf8") as handle:
+                    handle.write(f"[00:00:10]: Loading mod asset {i}\n")
+                i += 1
+        t = threading.Thread(target=writer, daemon=True)
+        def start_writer():
+            t.start()
+        try:
+            events = self.run_case("hang", during=start_writer)
+            self.assertEqual(events, [])
+        finally:
+            stop.set()
+            if t.is_alive():
+                t.join(timeout=5)
 
     def test_native(self):
         e,files=self.single("NativeCrash","av",LUA+LUA)
@@ -540,6 +755,8 @@ LUA ERROR stack traceback:
         e,files=self.single("DSTAssertion","av",LUA+ASSERT)
         self.assertTrue(files["dst.dmp"])
         self.assertEqual(e["contexts"]["dst"]["assertion"],EXPR)
+        self.assertEqual(e["tags"]["assertion.site"],"asyncfilesexist.cpp:54")
+        self.assertEqual(e["message"],"DSTAssertion: asyncfilesexist.cpp:54")
         self.assertNotIn(EXPR,e["message"])
         self.assertEqual(len(e["extra"]["related_lua"]),1)
         e,files=self.single("DSTAssertion","assert",ASSERT)
@@ -554,10 +771,75 @@ LUA ERROR stack traceback:
                 self.assertEqual(e["debug_meta"]["images"][0]["code_file"].lower(),"sjreportfixture.exe")
         self.assertEqual(self.run_case(during=lambda:os.utime(self.cwd/"donotstarvetogether_client.dmp")),[])
 
+    @unittest.skipUnless(WINDOWS,"Windows crash telemetry and proxy scan")
+    def test_win64_crash_telemetry_and_jit_live_dump(self):
+        e, files = self.single("NativeCrash", "nodump")
+        sj = e["contexts"]["starvejit"]
+        self.assertEqual(sj["crash_fault_addr"], "0x0")
+        self.assertEqual(sj["crash_access_type"], "write")
+        self.assertIn("crash_regs", sj)
+        for reg in ("rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r15", "rsp", "rbp", "rip"):
+            self.assertIn(reg, sj["crash_regs"])
+        self.assertTrue(sj.get("crash_mcode"))
+        self.assertLessEqual(sj["crash_mcode_offset"], 0)
+
+        e, files = self.single("NativeCrash", "jit_live")
+        self.assertEqual(e["tags"]["minidump"], "captured")
+        self.assertTrue(files["dst.dmp"].startswith(b"MDMP"))
+        self.assertEqual(e["tags"]["crash.region"], "jit_trace_mcode")
+        sj = e["contexts"]["starvejit"]
+        self.assertEqual(sj["crash_fault_addr"], "0x1234")
+        self.assertEqual(sj["crash_access_type"], "read")
+        self.assertEqual(sj["crash_regs"]["rax"], "0x1234")
+        self.assertIn("8b 00", sj["crash_mcode"])
+        self.assertEqual(sj["crash_trace"], {"number": 77, "location": "scripts/jit_crash.lua:99"})
+
+    @unittest.skipUnless(WINDOWS,"Windows non-hex fingerprints and nested VEH")
+    def test_win64_non_hex_fingerprints_and_nested_veh(self):
+        # STARVEJIT-16: no-dump exit codes must use non-0x symbolic tokens so Sentry
+        # never scrubs them to "<hex>", and 0xcfffffff must classify as GameHang.
+        e1, _ = self.single("NativeCrash", "exit_0409")
+        self.assertEqual(e1["fingerprint"], ["NativeCrash", "client:STATUS_STACK_BUFFER_OVERRUN"])
+        self.assertNotIn("0x", e1["fingerprint"][1])
+
+        e2, _ = self.single("NativeCrash", "exit_0005")
+        self.assertEqual(e2["fingerprint"], ["NativeCrash", "client:STATUS_ACCESS_VIOLATION"])
+        self.assertNotEqual(e1["fingerprint"], e2["fingerprint"])
+
+        e3, _ = self.single("GameHang", "exit_hang")
+        self.assertEqual(e3["fingerprint"], ["GameHang", "client:STATUS_APPLICATION_HANG"])
+        self.assertEqual(e3["level"], "error")
+
+        # Nested/secondary VEH exception must NOT overwrite the first recorded fault.
+        e4, _ = self.single("NativeCrash", "nested_veh")
+        sj = e4["contexts"]["starvejit"]
+        self.assertEqual(sj["crash_rip"], "0x11000042")
+        self.assertEqual(sj["crash_fault_addr"], "0xdead")
+        self.assertEqual(sj["crash_access_type"], "read")
+        self.assertEqual(sj["crash_regs"]["rax"], "0x1111")
+
+    @unittest.skipUnless(WINDOWS,"Windows third-party proxy DLL detection")
+    def test_third_party_dll_detection(self):
+        local_bin = self.cwd / "bin64"
+        local_bin.mkdir()
+        local_fix = local_bin / "SJReportFixture.exe"
+        shutil.copy2(FIXTURE, local_fix)
+        (local_bin / "dinput8.dll").write_bytes(b"")
+        (local_bin / "winmm.dll").write_bytes(b"")
+        e, _ = self.single("LuaError", body=LUA, fixture_bin=local_fix)
+        self.assertEqual(e["tags"]["third_party_dlls"], "dinput8.dll,winmm.dll")
+        self.assertEqual(e["contexts"]["dst"]["third_party_dlls"], "dinput8.dll,winmm.dll")
+
     def test_panic_and_exit(self):
-        e,_=self.single("UnexpectedExit","startup",prefix="")
+        e,_=self.single("UnexpectedExit","startup_cold",prefix="")
+        self.assertEqual(e["tags"]["log_attached"],"false")
         self.assertEqual(e["contexts"]["dst"]["exit_code"],"0x0000002a")
+        self.assertEqual(e["exception"]["values"][0]["value"],"At startup 0x0000002a")
+        e,_=self.single("UnexpectedExit","startup",prefix="")
+        self.assertEqual(e["tags"]["log_attached"],"false")
+        self.assertEqual(e["exception"]["values"][0]["value"],"In game 0x0000002a")
         self.assertEqual(self.run_case("startup","[00:00:04]: Shutting down\n"),[])
+        self.assertEqual(self.run_case("startup","[00:00:04]: Parent process is dead, exiting...\n"),[])
         e,_=self.single("LuaError","panic",LUA)
         self.assertEqual(e["contexts"]["starvejit"]["panic_msg"],"unprotected Lua call")
         e,files=self.single("LuaError",body=LUA,no_page=True)

@@ -246,8 +246,18 @@ void Diagnostics::finish_trace()
                 collecting = header_pending = false;
                 return;
             }
+            const string norm_msg = normalize_for_fingerprint(current.reason());
+            const string top_loc = current.frames.empty() ? "" : current.frames.front().location();
             auto found = find_if(pending.begin(), pending.end(), [&](const LuaFault &other) {
-                return other.fingerprint_key() == key;
+                if (other.fingerprint_key() == key) return true;
+                // Merge a truncated/header-only copy (<=1 frame) with a full-stack copy
+                // of the exact same error message + top frame location in the same batch.
+                if ((other.frames.size() <= 1 || current.frames.size() <= 1) &&
+                    !top_loc.empty() && !other.frames.empty() &&
+                    other.frames.front().location() == top_loc &&
+                    normalize_for_fingerprint(other.reason()) == norm_msg)
+                    return true;
+                return false;
             });
             if (found != pending.end()) {
                 ++found->occurrences;
@@ -266,12 +276,14 @@ void Diagnostics::finish_trace()
 }
 
 // Recognize quoted chunks and paths with spaces, drive letters or UTF-8.
+// Supports both file.lua:line and DST ModSafeStartup file.lua(line,col) syntax.
 // Leave the message/function text outside the location parser.
 static bool location(string_view &text, Frame &frame, bool traceback)
 {
     auto start = text.find_first_not_of(" \t");
     if (start == string_view::npos) return false;
     text.remove_prefix(start);
+    bool paren_loc = false;
     if (text.substr(0,9) == "[string \"") {
         auto end = text.find("\"]:",9);
         if (end == string_view::npos) return false;
@@ -285,13 +297,38 @@ static bool location(string_view &text, Frame &frame, bool traceback)
     } else {
         auto end = text.find(".lua:");
         if (end != string_view::npos) end += 4;
-        else if (traceback) end = text.find(':');
+        else if (traceback) {
+            auto pend = text.find(".lua(");
+            if (pend != string_view::npos) {
+                end = pend + 4;
+                paren_loc = true;
+            } else {
+                end = text.find(':');
+            }
+        }
         if (end == string_view::npos || !end) return false;
         auto file = text.substr(0,end);
         // A log line mentioning an error elsewhere isn't an error header.
         if (!traceback && file.find(": ") != string_view::npos) return false;
         frame.file = file;
         text.remove_prefix(end);
+    }
+    if (paren_loc) {
+        if (text.empty() || text.front() != '(') return false;
+        text.remove_prefix(1);
+        auto parsed = from_chars(text.data(), text.data()+text.size(), frame.line);
+        if (parsed.ec != errc()) return false;
+        text.remove_prefix(size_t(parsed.ptr - text.data()));
+        if (!text.empty() && text.front() == ',') {
+            text.remove_prefix(1);
+            int col = 0;
+            auto cp = from_chars(text.data(), text.data()+text.size(), col);
+            if (cp.ec != errc()) return false;
+            text.remove_prefix(size_t(cp.ptr - text.data()));
+        }
+        if (text.empty() || text.front() != ')') return false;
+        text.remove_prefix(1);
+        return true;
     }
     if (text.empty() || text.front() != ':') return false;
     text.remove_prefix(1);
@@ -303,9 +340,12 @@ static bool location(string_view &text, Frame &frame, bool traceback)
 
 static bool parse_lua_error_header(string_view body, Frame &frame, string &msg)
 {
+    if (body.substr(0, 6) == "ERROR\t") body.remove_prefix(6);
     if (!location(body,frame,false) || body.empty() || body.front() != ':') return false;
     body.remove_prefix(1);
     if (!body.empty() && body.front() == ' ') body.remove_prefix(1);
+    while (!body.empty() && (body.back() == ' ' || body.back() == '\t' || body.back() == '\r'))
+        body.remove_suffix(1);
     msg = body;
     return !msg.empty();
 }
@@ -316,6 +356,7 @@ static bool parse_traceback_frame(string_view body, Frame &frame)
     if (body.empty()) return true;
     if (body.front() == ':') body.remove_prefix(1);
     string desc = trim(string(body));
+    if (desc.empty()) return true;
     if (desc.compare(0,3,"in ")) return false;
     desc = trim(desc.substr(3));
     if (!desc.empty() && desc.front() == '(') {
@@ -323,11 +364,20 @@ static bool parse_traceback_frame(string_view body, Frame &frame)
         if (end == string::npos) return false;
         frame.scope = desc.substr(1,end-1);
         desc = trim(desc.substr(end+1));
+    } else if (desc.compare(0, 9, "function ") == 0) {
+        frame.scope = "function";
+        desc = trim(desc.substr(9));
+        if (desc.size() >= 2 && desc.front() == '\'' && desc.back() == '\'')
+            desc = desc.substr(1, desc.size() - 2);
+    } else if (desc == "main chunk") {
+        frame.scope = "main";
+        frame.function = "main chunk";
+        return true;
     }
     auto range = desc.rfind(" <");
     if (range != string::npos && desc.back() == '>' &&
         desc.find_first_not_of("0123456789->",range+2) == string::npos) desc.resize(range);
-    for (string suffix : {" (Lua)"," (C)"," (main)"," (tail call)"}) {
+    for (string suffix : {" (Lua)"," (C)"," (main)"," (tail call)"," (tail)"}) {
         if (desc.size() >= suffix.size() && desc.compare(desc.size()-suffix.size(),suffix.size(),suffix) == 0) {
             desc.resize(desc.size()-suffix.size());
             break;
@@ -359,6 +409,36 @@ void Diagnostics::parse(const string &line)
 
     // Record every real log line into the repeat-folded real log tail.
     log.push(stamped ? stamp : "", body);
+
+    const string tbody = trim(body);
+
+    // Ignore CRSM (crash_recovery mod) formatted re-dump blocks so one error
+    // never splits into duplicate header-only or local-variable Sentry issues.
+    if (stamped && (tbody == "----------Lua Error Start----------" ||
+                    tbody.find("TRACEBACK\t#") == 0)) {
+        if (collecting || header_pending) finish_trace();
+        in_crsm_summary = true;
+        crsm_stamp = stamp;
+        prev_was_lifecycle = true;
+        return;
+    }
+    if (in_crsm_summary) {
+        if (tbody == "----------Lua Error End----------") {
+            in_crsm_summary = false;
+            prev_was_lifecycle = true;
+            return;
+        }
+        bool crsm_line = !stamped ||
+            (!body.empty() && (body[0] == ' ' || body[0] == '\t' || body[0] == '#' || body[0] == '@')) ||
+            (stamp == crsm_stamp && (body.find("[string \"") == 0 ||
+                                     body.find("----------") == 0 ||
+                                     tbody.find("[涉及模组") == 0));
+        if (crsm_line) {
+            prev_was_lifecycle = true;
+            return;
+        }
+        in_crsm_summary = false;
+    }
 
     if (body.find("LUA ERROR stack traceback:") == 0) {
         if (collecting) finish_trace();
@@ -402,12 +482,20 @@ void Diagnostics::parse(const string &line)
         return;
     }
 
-    if (!stamped) return;
-
-    // If a previous stamped line looked like a Lua error header without a following
-    // traceback, commit it now before parsing the next stamped line.
-    if (header_pending) {
-        finish_trace();
+    // Recognize unstamped [string "..."] error headers (e.g. immediately after
+    // "MOD ERROR: ..." or nested inside a modimport error header) before
+    // dropping unstamped non-error lines.
+    if (!stamped) {
+        Frame f;
+        string msg;
+        if (parse_lua_error_header(body, f, msg)) {
+            current = {};
+            current.message = move(msg);
+            current.frames.push_back(move(f));
+            header_pending = true;
+            prev_was_lifecycle = false;
+        }
+        return;
     }
 
     // Check if this stamped line is a Lua error header (usually immediately before traceback).
@@ -415,6 +503,13 @@ void Diagnostics::parse(const string &line)
         Frame f;
         string msg;
         if (parse_lua_error_header(body, f, msg)) {
+            // Chain consecutive outer modimport header -> inner error header
+            // rather than emitting the outer wrapper as a separate 1-frame error.
+            bool chain_nested = header_pending &&
+                current.message.find("Error in modimport") != string::npos;
+            if (header_pending && !chain_nested) {
+                finish_trace();
+            }
             current = {};
             current.message = move(msg);
             current.frames.push_back(move(f));
@@ -425,8 +520,22 @@ void Diagnostics::parse(const string &line)
         }
     }
 
-    prev_stamped_body = body;
-    prev_was_lifecycle = false;
+    // If a previous stamped line looked like a Lua error header without a following
+    // traceback, commit it now before parsing the next stamped line.
+    if (header_pending) {
+        finish_trace();
+    }
+
+    // Never let CRSM wrappers, #-prefixed dumps, or indented local-variable
+    // continuations ("   waiting2hm = table: ...") poison prev_stamped_body.
+    bool non_error_dump = tbody == "[CRSM] OnDisplayError" ||
+        (!body.empty() && (body[0] == ' ' || body[0] == '\t' || body[0] == '#' || body[0] == '@'));
+    if (non_error_dump) {
+        prev_was_lifecycle = true;
+    } else {
+        prev_stamped_body = tbody;
+        prev_was_lifecycle = false;
+    }
 
     if (regex_match(body, m, version)) {
         build = m[1].str();
@@ -490,28 +599,45 @@ void Diagnostics::parse(const string &line)
                 return;
             }
         }
-        if (body.find("Reset() returning") == 0 || body.find("LOAD BE: done") == 0 ||
-            body.find("Online Server Started on port:") == 0 || body.find("Lan Server Started on port:") == 0 ||
-            body.find("Sim unpaused") == 0) ready = true;
-        if (body.find("Online Server Started on port:") == 0 ||
-            body.find("Lan Server Started on port:") == 0)
+        if (tbody.find("Reset() returning") == 0 || tbody.find("LOAD BE: done") == 0 ||
+            tbody.find("Online Server Started on port:") == 0 || tbody.find("Lan Server Started on port:") == 0 ||
+            tbody.find("Sim unpaused") == 0) ready = true;
+        if (tbody.find("Online Server Started on port:") == 0 ||
+            tbody.find("Lan Server Started on port:") == 0)
             session = role == "client" ? "self-hosted" : "dedicated";
-        if (body.find("[Connect] Init client connection") == 0) {
+        if (tbody.find("[Connect] Init client connection") == 0) {
             session = "joining";
             phase = "Connecting";
             prev_was_lifecycle = true;
         }
-        if (body.find("Load FE") == 0 && role == "client") session = "menu";
-        if (body.find("Shutting down") == 0) shutting_down = true;
-        if (body.find("Sim paused") == 0) paused = true;
-        if (body.find("Sim unpaused") == 0) paused = false;
+        if (tbody.find("Load FE") == 0 && role == "client") {
+            session = "menu";
+            lua_closed = false;
+            teardown_done = false;
+        }
+        if (tbody.find("Reset() returning") == 0 || tbody.find("Starting Up") == 0) {
+            lua_closed = false;
+            teardown_done = false;
+        }
+        if (tbody.find("lua_close took ") == 0) {
+            lua_closed = true;
+            prev_was_lifecycle = true;
+        }
+        if (lua_closed && tbody.find("[Steam] Auth ticket cancelled") == 0) {
+            teardown_done = true;
+            prev_was_lifecycle = true;
+        }
+        if (tbody.find("Shutting down") == 0 ||
+            tbody.find("Parent process is dead, exiting") == 0) shutting_down = true;
+        if (tbody.find("Sim paused") == 0) paused = true;
+        if (tbody.find("Sim unpaused") == 0) paused = false;
         for (auto step : {"Starting Up", "LOADING LUA SUCCESS", "LOADING LUA", "Load FE: done", "Load FE",
                           "Loading world", "LOAD BE: done", "LOAD BE", "Reset() returning",
                           "Starting Dedicated Server Game", "Begin Session", "Loading Nav Grid",
                           "MiniMapComponent::AddAtlas", "Deserializing tile data",
                           "WorldSim::SimThread::Main() complete", "Movement prediction enabled",
                           "Sim paused", "Sim unpaused", "Shutting down"}) {
-            if (body.find(step) == 0) {
+            if (tbody.find(step) == 0) {
                 phase = step;
                 prev_was_lifecycle = true;
                 break;

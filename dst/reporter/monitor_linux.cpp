@@ -290,6 +290,7 @@ struct LinuxProcess final : Process {
         }
         if (exited) tail.end(s);
     }
+    uint64_t log_offset() const override { return tail.offset; }
     void diagnose(Diagnostics &s, bool hang, bool exited) override {
         auto &site=s.native;
         if (!exited) update_maps();

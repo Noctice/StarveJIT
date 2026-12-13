@@ -418,6 +418,7 @@ static void sj_dst_openlibs(lua_State *L)
   if (jit_env && strcmp(jit_env, "0") == 0) {
     luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF);
   }
+  sj_telemetry_set_lua_state_win64(L);
   sj_telemetry_sync_lua(L);
 
   if (g_dst_debug)
@@ -465,6 +466,7 @@ static void sj_dst_lua_close(lua_State *L)
       sj_dst_opt_win64_on_lua_close(L);
     sj_dst_opt_win64_server_on_lua_close(L);
   }
+  sj_telemetry_clear_lua_state_win64(L);
   lua_close(L);
 }
 

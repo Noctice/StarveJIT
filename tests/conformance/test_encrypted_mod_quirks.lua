@@ -1427,4 +1427,366 @@ local function test_antitamper_and_errors()
 end
 test_antitamper_and_errors()
 
+-- =========================================================================
+-- 9. STARVEJIT-F: JIT Tail-Call Flush Across Non-Side-Exit Trace Links
+--    (LJ_TRLINK_ROOT, LJ_TRLINK_STITCH, LJ_TRLINK_INTERP, LJ_TRLINK_RETURN)
+--    + side-exit-before-link vs link-to-root parity (no drops / no double-count)
+-- =========================================================================
+local function test_jit_tailcall_trace_links()
+  local raw_getinfo = debug.getinfo
+  local dummy = { a = 1, b = 2, c = 3, d = 4 }
+
+  -- (a) Wrapped debug.getinfo compiling to a BC_JFUNCF root trace (stitching to C),
+  --     matching workshop-3750536829 bbgoat_upvaluehelper + workshop-2130351510 Auto Refuel.
+  local function getinfo_stitch(level, what)
+    local s = dummy.a + dummy.b + dummy.c + dummy.d
+    if s < 0 then return nil end
+    if type(level) == "number" then level = level + 1 end
+    local r = raw_getinfo(level, what)
+    return r
+  end
+  local function getinfo_tailret(level, what)
+    local s = dummy.a + dummy.b + dummy.c + dummy.d
+    if s < 0 then return nil end
+    if type(level) == "number" then level = level + 1 end
+    return raw_getinfo(level, what)
+  end
+  for i = 1, 200 do
+    local ok1, i1 = pcall(getinfo_stitch, 1, "f")
+    local ok2, i2 = pcall(getinfo_tailret, 1, "f")
+    assert(ok1 and i1 and ok2 and i2)
+  end
+
+  -- (b) load(reader) with BC_CALLT -> M hitting:
+  --     - root trace -> LJ_TRLINK_ROOT into getinfo_stitch & getinfo_tailret
+  --     - uncompiled side exit BEFORE link (lj_snap_restore)
+  --     - hot side trace -> LJ_TRLINK_ROOT into getinfo_stitch
+  local side_mode = 0
+  local side1_hits, side2_hits, root_hits = 0, 0, 0
+  local snap_anchor = { v = 0 }
+
+  local function M(idx)
+    snap_anchor.v = idx  -- force snapshot after BC_CALLT so side-exit uses snap->sj_tc_*
+    if side_mode == 1 then
+      side1_hits = side1_hits + 1
+      local it = raw_getinfo(2, "S")
+      local il = raw_getinfo(3, "f")
+      assert(it and it.what == "tail", "side-exit missing tail at idx=" .. idx)
+      assert(il and il.func == load, "side-exit wrong depth at idx=" .. idx)
+    elseif side_mode == 2 then
+      side2_hits = side2_hits + 1
+      local it = getinfo_stitch(2, "S")
+      local il = getinfo_stitch(3, "f")
+      assert(it and it.what == "tail", "side-trace missing tail at idx=" .. idx)
+      assert(il and il.func == load, "side-trace wrong depth at idx=" .. idx)
+    else
+      root_hits = root_hits + 1
+      local i1 = getinfo_stitch(1, "f")
+      local i2 = getinfo_stitch(2, "S")
+      local i3 = getinfo_stitch(3, "f")
+      assert(i1 and i1.func == M, "root func mismatch at idx=" .. idx)
+      assert(i2 and i2.what == "tail", "root missing tail at idx=" .. idx)
+      assert(i3 and i3.func == load, "root wrong depth at idx=" .. idx)
+      local j2 = getinfo_tailret(2, "S")
+      local j3 = getinfo_tailret(3, "f")
+      assert(j2 and j2.what == "tail", "tailret missing tail at idx=" .. idx)
+      assert(j3 and j3.func == load, "tailret wrong depth at idx=" .. idx)
+    end
+    if idx > 400 then return nil end
+    if idx == 1 then return "local acc = 0\n" end
+    if idx == 400 then return "return acc\n" end
+    return "acc = acc + 1\n"
+  end
+
+  local idx = 0
+  local function reader()
+    idx = idx + 1
+    if idx >= 120 and idx <= 130 then
+      side_mode = 1
+    elseif idx >= 200 and idx <= 320 then
+      side_mode = 2
+    else
+      side_mode = 0
+    end
+    return M(idx)
+  end
+
+  local fn, err = load(reader, "=starvejit_f_repro")
+  assert(fn, "load(reader) failed: " .. tostring(err))
+  assert(fn() == 398)
+  assert(side1_hits == 11 and side2_hits == 121 and root_hits == 269)
+
+  -- (c) IR_RETF runtime L->sj_tc prune: tail-called callee returns via compiled
+  --     IR_RETF, then caller reuses the exact same stack slot for a non-tail
+  --     wrapped debug.getinfo call — must NOT leave phantom (tail call) frames!
+  do
+    local function getinfo_wrapper(lvl)
+      if lvl >= 1 then lvl = lvl + 1 end
+      local info = raw_getinfo(lvl, "Sl")
+      return info
+    end
+    local function inner(n)
+      local s = 0
+      for i = 1, n do s = s + i end
+      return s
+    end
+    local function tail_to_inner(n) return inner(n) end
+    local function driver()
+      local acc = 0
+      for iter = 1, 200 do
+        acc = acc + tail_to_inner(60)
+        local info = getinfo_wrapper(1)
+        assert(info and info.what == "Lua",
+               ("IR_RETF phantom tail call at iter=%d: what=%s (%s)"):format(
+                 iter, tostring(info and info.what), tostring(info and info.short_src)))
+      end
+      return acc
+    end
+    assert(driver() == 200 * 1830)
+    -- Also verify an outer (tail call) below old_slot is PRESERVED while inner IR_RETF prunes >= old_slot
+    local function outer_body()
+      local acc = 0
+      for iter = 1, 200 do
+        acc = acc + tail_to_inner(60)
+        local i1 = getinfo_wrapper(1)
+        local i2 = getinfo_wrapper(2)
+        assert(i1 and i1.what == "Lua", "inner stale tail at iter=" .. iter)
+        assert(i2 and i2.what == "tail", "outer tail lost by IR_RETF at iter=" .. iter)
+      end
+      return acc
+    end
+    local function outer_tail() return outer_body() end
+    assert(outer_tail() == 200 * 1830)
+  end
+
+  -- (d) Same-trace return after tail-call + continuation (metamethod) tail-call return:
+  --     returning out of a tail-called frame inside a trace must prune J->sj_tc_rec
+  --     so subsequent calls at the same slot see zero phantom tail-call frames.
+  do
+    local function leaf(x) return x + 1 end
+    local function tc_leaf(x) return leaf(x) end
+    local mt = {
+      __add = function(a, b)
+        return leaf(a.v + b)
+      end,
+    }
+    local obj = setmetatable({ v = 10 }, mt)
+    local function driver_same_trace()
+      local s = 0
+      for iter = 1, 200 do
+        s = s + tc_leaf(iter) + (obj + iter)
+        if iter >= 180 then
+          local info1 = raw_getinfo(1, "S")
+          local info2 = raw_getinfo(2, "S")
+          assert(info1 and info1.what == "Lua" and info2 and info2.what ~= "tail",
+                 "stale sj_tc after same-trace/metamethod return at iter=" .. iter)
+        end
+      end
+      return s
+    end
+    assert(driver_same_trace() > 0)
+  end
+end
+test_jit_tailcall_trace_links()
+
+-- =========================================================================
+-- 10. STARVEJIT-C/D: Lua 5.1 Call-Frame Depth Parity (LUAI_MAXCALLS=20000),
+--     High-Stack lua_Debug.i_ci (>65536 slots + >1022 sentinel), & s0101
+-- =========================================================================
+local function test_lua51_call_frame_depth_parity()
+  -- 10a. Layer 1 (Chilla-VM runtime classifier): wide ~80-slot 16-arg recursion
+  --      depth=4096 must succeed cleanly AND debug APIs/hooks must work >65536 slots.
+  local function wide_probe(n, a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16)
+    local l1,l2,l3,l4,l5,l6,l7,l8,l9,l10 = a1,a2,a3,a4,a5,a6,a7,a8,a9,a10
+    local l11,l12,l13,l14,l15,l16,l17,l18,l19,l20 = a11,a12,a13,a14,a15,a16,1,2,3,4
+    local l21,l22,l23,l24,l25,l26,l27,l28,l29,l30 = 5,6,7,8,9,10,11,12,13,14
+    local l31,l32,l33,l34,l35,l36,l37,l38,l39,l40 = 15,16,17,18,19,20,21,22,23,24
+    local l41,l42,l43,l44,l45,l46,l47,l48,l49,l50 = 25,26,27,28,29,30,31,32,33,34
+    if n <= 0 then
+      local info = debug.getinfo(1, "Snlfu")
+      assert(info and info.what == "Lua" and info.func == wide_probe and info.currentline > 0)
+      local lk, lv = debug.getlocal(1, 1)
+      assert(lk == "n" and lv == 0)
+      debug.setlocal(1, 1, 77)
+      assert(n == 77)
+      n = 0
+      local hook_hits = 0
+      debug.sethook(function()
+        hook_hits = hook_hits + 1
+        local hi = debug.getinfo(2, "Snlf")
+        assert(hi and hi.func == wide_probe)
+      end, "l")
+      local tmp = l1 + l50
+      debug.sethook()
+      assert(hook_hits >= 1)
+      return tmp - l50 + a16
+    end
+    local r = wide_probe(n - 1, a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16)
+    return r + l1 - l1 + l20 - l20 + l40 - l40 + l50 - l50
+  end
+
+  local ok1, res1 = pcall(wide_probe, 4096, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16)
+  assert(ok1 and res1 == 17, "Layer 1 4096-deep wide recursion failed: " .. tostring(res1))
+
+  -- 10b. lua_Debug.i_ci >1022-slot sentinel fallback combined with >65536 slot offset
+  local big = {}
+  for i = 1, 1200 do big[i] = i end
+  local function inspect_big(...)
+    assert(select("#", ...) == 1200)
+    local function inner()
+      local info = debug.getinfo(2, "Snlfu")
+      assert(info and info.func == inspect_big and info.what == "Lua" and info.currentline > 0)
+      local k1, v1 = debug.getlocal(2, -1)
+      local k2, v2 = debug.getlocal(2, -1200)
+      assert(k1 == "(*vararg)" and v1 == 1)
+      assert(k2 == "(*vararg)" and v2 == 1200)
+    end
+    inner()
+  end
+  local function deep_then_big(n)
+    local l1,l2,l3,l4,l5,l6,l7,l8,l9,l10,l11,l12,l13,l14,l15,l16,l17,l18,l19,l20 =
+      1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20
+    local l21,l22,l23,l24,l25,l26,l27,l28,l29,l30,l31,l32,l33,l34,l35,l36,l37,l38,l39,l40 =
+      1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20
+    if n <= 0 then
+      inspect_big(unpack(big))
+      return l1 + l40
+    end
+    local r = deep_then_big(n - 1)
+    return r + l1 - l1
+  end
+  assert(deep_then_big(1800) == 21)
+
+  -- 10c. Layer 2 (Chilla s0101): run IMMEDIATELY AFTER stack is already grown (>320k slots),
+  --      with NO GC in between! Verify exact D vs D+1 for loadstring, table.concat, rawget,
+  --      both narrow frames and wide ~78-slot frames, and verify Lua wrappers overflow at D.
+  local function probe_s0101(n, fn, ...)
+    if n <= 0 then
+      local r = fn(...)
+      return r
+    end
+    local r = probe_s0101(n - 1, fn, ...)
+    return r
+  end
+  local function run_s0101(d, fn, ...)
+    return pcall(probe_s0101, d, fn, ...)
+  end
+  local function find_D(target, ...)
+    local lo, hi = 1, 25000
+    while lo < hi do
+      local mid = math.floor((lo + hi + 1) / 2)
+      local ok = pcall(probe_s0101, mid, target, ...)
+      if ok then lo = mid else hi = mid - 1 end
+    end
+    return lo
+  end
+
+  local D_ls = find_D(loadstring, "return 42")
+  local D_tc = find_D(table.concat, { "a", "b" })
+  local D_rg = find_D(rawget, { k = 7 }, "k")
+  assert(D_ls >= 19975 and D_ls <= 20000, "unexpected LUAI_MAXCALLS D_ls=" .. D_ls)
+  assert(D_tc == D_ls and D_rg == D_ls, "inconsistent D across builtins")
+
+  local ok_ls, fn_ls = run_s0101(D_ls, loadstring, "return 42")
+  assert(ok_ls and type(fn_ls) == "function" and fn_ls() == 42)
+  local ok_ls1, err_ls1 = run_s0101(D_ls + 1, loadstring, "return 42")
+  assert(not ok_ls1 and tostring(err_ls1):find("stack overflow", 1, true))
+
+  local ok_tc, res_tc = run_s0101(D_tc, table.concat, { "a", "b" }, "-")
+  assert(ok_tc and res_tc == "a-b")
+  local ok_tc1, err_tc1 = run_s0101(D_tc + 1, table.concat, { "a", "b" }, "-")
+  assert(not ok_tc1 and tostring(err_tc1):find("stack overflow", 1, true))
+
+  local hooked_ls_tail = function(...) return loadstring(...) end
+  local hooked_tc_norm = function(...) local r = table.concat(...); return r end
+  local ok_h1, err_h1 = run_s0101(D_ls, hooked_ls_tail, "return 42")
+  assert(not ok_h1 and tostring(err_h1):find("stack overflow", 1, true))
+  local ok_h2, err_h2 = run_s0101(D_tc, hooked_tc_norm, { "a", "b" })
+  assert(not ok_h2 and tostring(err_h2):find("stack overflow", 1, true))
+
+  -- Wide ~78-slot frames at full LUAI_MAXCALLS depth (~1.56M TValue slots)
+  local function wide_s0101(n, fn, a)
+    local l1,l2,l3,l4,l5,l6,l7,l8,l9,l10 = 1,2,3,4,5,6,7,8,9,10
+    local l11,l12,l13,l14,l15,l16,l17,l18,l19,l20 = 1,2,3,4,5,6,7,8,9,10
+    local l21,l22,l23,l24,l25,l26,l27,l28,l29,l30 = 1,2,3,4,5,6,7,8,9,10
+    local l31,l32,l33,l34,l35,l36,l37,l38,l39,l40 = 1,2,3,4,5,6,7,8,9,10
+    local l41,l42,l43,l44,l45,l46,l47,l48,l49,l50 = 1,2,3,4,5,6,7,8,9,10
+    local l51,l52,l53,l54,l55,l56,l57,l58,l59,l60 = 1,2,3,4,5,6,7,8,9,10
+    local l61,l62,l63,l64,l65,l66,l67,l68,l69,l70 = 1,2,3,4,5,6,7,8,9,10
+    if n <= 0 then local r = fn(a); return r end
+    local r = wide_s0101(n - 1, fn, a)
+    return r
+  end
+  local function run_wide(d, fn, a) return pcall(wide_s0101, d, fn, a) end
+  local ok_w, fn_w = run_wide(D_ls, loadstring, "return 99")
+  assert(ok_w and type(fn_w) == "function" and fn_w() == 99)
+  local ok_w1, err_w1 = run_wide(D_ls + 1, loadstring, "return 99")
+  assert(not ok_w1 and tostring(err_w1):find("stack overflow", 1, true))
+
+  -- 10d. Error-handler overflow recovery + coroutine isolation + GC stack shrinking
+  local function boom() boom() end
+  local function bad_handler(e) local r = bad_handler(e); return r end
+  local ok_bh = xpcall(boom, bad_handler)
+  assert(not ok_bh)
+  local co = coroutine.create(function()
+    local ok_co, e_co = pcall(boom)
+    assert(not ok_co and tostring(e_co):find("stack overflow", 1, true))
+    return true
+  end)
+  local cok, cres = coroutine.resume(co)
+  assert(cok and cres == true)
+  for _ = 1, 20 do collectgarbage("collect") end
+  assert(collectgarbage("count") < 2048, "grown stack did not shrink under GC")
+
+  -- 10e. Multi-coroutine global active flags (sj_tc_active + sj_deep_active)
+  --      with yielded & GC-collected threads while another thread executes JIT IR_RETF/fib.
+  do
+    local function tc_yield_inner()
+      coroutine.yield("tc_held")
+      return debug.getinfo(2, "S").what
+    end
+    local function tc_yield_outer()
+      return tc_yield_inner()
+    end
+    local co_tc = coroutine.create(tc_yield_outer)
+    local ok1, v1 = coroutine.resume(co_tc)
+    assert(ok1 and v1 == "tc_held")
+
+    local function deep_yield(n)
+      local a,b,c,d,e,f,g,h = 1,2,3,4,5,6,7,8
+      if n <= 0 then
+        coroutine.yield("deep_held")
+        return a + b + c + d + e + f + g + h
+      end
+      local r = deep_yield(n - 1)
+      return r
+    end
+    local co_deep = coroutine.create(function() return deep_yield(4500) end)
+    local ok2, v2 = coroutine.resume(co_deep)
+    assert(ok2 and v2 == "deep_held")
+
+    -- While BOTH sj_tc_active > 0 and sj_deep_active > 0 from suspended coroutines,
+    -- run recursive fib (triggers JIT IR_RETF + calldepth cold stubs on main thread).
+    local function fib_cold(n)
+      if n < 2 then return n end
+      return fib_cold(n - 1) + fib_cold(n - 2)
+    end
+    assert(fib_cold(22) == 17711)
+
+    -- Verify suspended tail-call coroutine still sees its own tail-call frame when resumed.
+    local ok3, what3 = coroutine.resume(co_tc)
+    assert(ok3 and what3 == "tail", "coroutine tail-call entry clobbered: " .. tostring(what3))
+
+    -- Abandon a suspended deep+tail coroutine and let GC free it (tests lj_state_free cleanup).
+    local co_abandoned = coroutine.create(function() return tc_yield_outer() end)
+    local ok4, v4 = coroutine.resume(co_abandoned)
+    assert(ok4 and v4 == "tc_held")
+    co_abandoned = nil
+    co_deep = nil
+    for _ = 1, 10 do collectgarbage("collect") end
+    assert(fib_cold(20) == 6765)
+  end
+end
+test_lua51_call_frame_depth_parity()
+
 print("CONFORMANCE_ENCRYPTED_MOD_QUIRKS_OK")

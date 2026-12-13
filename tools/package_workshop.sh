@@ -78,6 +78,7 @@ version="$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/workshop/modinf
 stage_reporter "$OUT_DIR/bin64" "$version" win64
 stage_reporter "$OUT_DIR/linux64" "$version" linux
 cp -f "$ROOT_DIR/tools/install.ps1" "$OUT_DIR/install.ps1"
+install -m 755 "$ROOT_DIR/tools/install.sh" "$OUT_DIR/install_linux.sh"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install.bat" "$OUT_DIR/install_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall.bat" "$OUT_DIR/uninstall_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-diagnose.bat" "$OUT_DIR/diagnose_windows.bat"
@@ -96,6 +97,7 @@ chmod +x "$OUT_DIR/linux64/starvejit-dst-launch"
     cd "$OUT_DIR"
     sha256sum \
         install.ps1 install_windows.bat uninstall_windows.bat diagnose_windows.bat \
+        install_linux.sh install_proton.sh uninstall_proton.sh linux64/starvejit-dst-launch \
         bin64/dbghelp.dll \
         linux64/libstarvejit.so \
         linux64/libstarvejit_dst.so > SHA256SUMS.txt

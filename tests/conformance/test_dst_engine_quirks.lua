@@ -652,6 +652,10 @@ local function test_lua51_legacy_and_hygiene()
   assert(assert(loadstring("local goto = 1; return goto"))() == 1)
   assert(assert(loadstring("local t = { goto = 42 }; return t.goto"))() == 42)
   assert(assert(loadstring("local function goto(x) return x + 1 end; return goto(9)"))() == 10)
+
+  -- 6e. Lua 5.1 permissive unknown string escapes (STARVEJIT-H/J/K)
+  assert(assert(loadstring('return "\\n\\You\\\232\191\153\\/\\.\\ \\d"'))() == "\nYou\232\191\153/. d")
+  assert(loadstring('return "\\256"') == nil)
 end
 test_lua51_legacy_and_hygiene()
 

@@ -144,6 +144,13 @@ if exist "%TEMP%\starvejit_dst.log" (
     echo ^(not found: %TEMP%\starvejit_dst.log^)
 )
 echo.
+echo --- StarveJIT Installer Log ---
+if exist "%TEMP%\starvejit_install.log" (
+    type "%TEMP%\starvejit_install.log"
+) else (
+    echo ^(not found: %TEMP%\starvejit_install.log^)
+)
+echo.
 echo --- Windows Application Error Events (1000/1001) ---
 wevtutil qe Application /q:"*[System[(EventID=1000 or EventID=1001)]]" /c:10 /rd:true /f:text 2>nul
 if defined SJ_DIAG_DST_ARG if exist "%SJ_DIAG_DST_ARG%\bin64" (
@@ -168,10 +175,10 @@ set "FB_SENV=production"
 if defined SENTRY_ENVIRONMENT set "FB_SENV=%SENTRY_ENVIRONMENT%"
 set "FB_URL=https://sentry.io/api/4512590054490112/envelope/"
 if defined SJ_DIAG_FB_URL set "FB_URL=%SJ_DIAG_FB_URL%"
-set "FB_AUTH=Sentry sentry_version=7, sentry_key=424d44c0c132cfd93d926effa825c44e, sentry_client=starvejit-diagnose/1.1.3"
+set "FB_AUTH=Sentry sentry_version=7, sentry_key=424d44c0c132cfd93d926effa825c44e, sentry_client=starvejit-diagnose/1.1.4"
 for %%F in ("%~1") do set "FB_LEN=%%~zF"
 echo var fso=new ActiveXObject("Scripting.FileSystemObject"),a=WScript.Arguments;> "%FB_JS%"
-echo var ev='{"event_id":"'+a.Item(0)+'","level":"warning","platform":"other","release":"starvejit@1.1.3","environment":"'+a.Item(1)+'","message":"StarveJIT Windows diagnosis - pure-batch fallback","tags":{"tool":"diagnose","dst.platform":"windows","primary_issue":"POWERSHELL_UNAVAILABLE"},"fingerprint":["StarveJITDiagnose","POWERSHELL_UNAVAILABLE"]}';>> "%FB_JS%"
+echo var ev='{"event_id":"'+a.Item(0)+'","level":"warning","platform":"other","release":"starvejit@1.1.4","environment":"'+a.Item(1)+'","message":"StarveJIT Windows diagnosis - pure-batch fallback","tags":{"tool":"diagnose","dst.platform":"windows","primary_issue":"POWERSHELL_UNAVAILABLE"},"fingerprint":["StarveJITDiagnose","POWERSHELL_UNAVAILABLE"]}';>> "%FB_JS%"
 echo var h='{"event_id":"'+a.Item(0)+'"}\n{"type":"event","length":'+ev.length+'}\n'+ev+'\n{"type":"attachment","filename":"diagnosis-report.txt","attachment_type":"event.attachment","content_type":"text/plain","length":'+a.Item(2)+'}\n';>> "%FB_JS%"
 echo var f=fso.CreateTextFile(a.Item(3),true,false);f.Write(h);f.Close();>> "%FB_JS%"
 echo var n=fso.CreateTextFile(a.Item(4),true,false);n.Write('\n');n.Close();>> "%FB_JS%"
@@ -191,7 +198,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$SJ_RELEASE = '1.1.3'
+$SJ_RELEASE = '1.1.4'
 $DEFAULT_DSN = 'https://424d44c0c132cfd93d926effa825c44e@sentry.io/4512590054490112'
 
 # Expected Steam Build 765779 Win64 PE fingerprints (matches dst/sj_dst_inject_win64.c)
@@ -420,6 +427,8 @@ function Read-PeInfo([string]$path, [bool]$scanStarveJit) {
         EmbeddedDstTargets = ''
         MinGWRuntime = ''
         Error = ''
+        MtimeUtcDt = $null
+        CtimeUtcDt = $null
     }
     if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $info }
     $info.Exists = $true
@@ -427,6 +436,8 @@ function Read-PeInfo([string]$path, [bool]$scanStarveJit) {
         $fi = Get-Item -LiteralPath $path -ErrorAction Stop
         $info.Size = [int64]$fi.Length
         $info.MtimeUtc = $fi.LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm:ssZ')
+        $info.MtimeUtcDt = $fi.LastWriteTimeUtc
+        $info.CtimeUtcDt = $fi.CreationTimeUtc
     } catch { $info.Error = $_.Exception.Message }
 
     $info.Sha256 = Get-Sha256Hex $path
@@ -1014,6 +1025,17 @@ foreach ($sr in $steamRoots) {
 
 $appManifestBuild = ''
 $appManifestInfo = New-Object System.Collections.Generic.List[string]
+$dstBuildMap = @{}
+function Set-DstBuildId([string]$candPath, [string]$bidStr) {
+    if (-not $candPath -or -not ($bidStr -match '^\d+$')) { return }
+    $norm = $candPath.Trim().Trim('"')
+    if ($isWinPath) { $norm = $norm.Replace('/', '\').TrimEnd('\') } else { $norm = $norm.TrimEnd('/') }
+    $key = $norm.ToLowerInvariant()
+    $val = [int64]$bidStr
+    if (-not $dstBuildMap.ContainsKey($key) -or $val -gt $dstBuildMap[$key]) {
+        $dstBuildMap[$key] = $val
+    }
+}
 foreach ($lib in $steamLibs) {
     foreach ($appId in @('322330', '343050')) {
         $acf = Join-Sub $lib ("steamapps\appmanifest_{0}.acf" -f $appId)
@@ -1026,10 +1048,14 @@ foreach ($lib in $steamLibs) {
                 $bid  = if ($mBid.Success) { $mBid.Groups[1].Value } else { '' }
                 $stf  = if ($mSt.Success)  { $mSt.Groups[1].Value }  else { '' }
                 $idir = if ($mDir.Success) { $mDir.Groups[1].Value } else { '' }
-                if ($appId -eq '322330' -and $bid -and -not $appManifestBuild) { $appManifestBuild = $bid }
+                if ($appId -eq '322330' -and ($bid -match '^\d+$')) {
+                    if (-not $appManifestBuild -or [int64]$bid -gt [int64]$appManifestBuild) { $appManifestBuild = $bid }
+                }
                 $appManifestInfo.Add("  appmanifest_$appId ($lib): installdir=$idir, buildid=$bid, StateFlags=$stf")
                 if ($idir) {
-                    Check-DstCandidate (Join-Sub $lib (Join-Sub 'steamapps\common' $idir)) "acf:$appId"
+                    $candDir = Join-Sub $lib (Join-Sub 'steamapps\common' $idir)
+                    Set-DstBuildId $candDir $bid
+                    Check-DstCandidate $candDir "acf:$appId"
                 }
             }
         }
@@ -1038,7 +1064,44 @@ foreach ($lib in $steamLibs) {
     Check-DstCandidate (Join-Sub $lib "steamapps\common\Don't Starve Together Dedicated Server") 'common-server'
 }
 
-$dstDir = if ($dstDirs.Count -gt 0) { $dstDirs[0] } else { '' }
+$dstDir = ''
+if ($dstDirs.Count -gt 0) {
+    if ($dstArg) {
+        $dstDir = $dstDirs[0]
+    } else {
+        $bestDir = $dstDirs[0]
+        $bestBid = [int64]-1
+        foreach ($cand in $dstDirs) {
+            $ck = $cand.ToLowerInvariant()
+            $cb = if ($dstBuildMap.ContainsKey($ck)) { $dstBuildMap[$ck] } else { [int64]0 }
+            if ($cb -gt $bestBid) {
+                $bestBid = $cb
+                $bestDir = $cand
+            }
+        }
+        $dstDir = $bestDir
+        if ($bestBid -gt 0) { $appManifestBuild = [string]$bestBid }
+    }
+}
+$secondaryDstInfo = New-Object System.Collections.Generic.List[string]
+if ($dstDirs.Count -gt 1) {
+    foreach ($otherDir in $dstDirs) {
+        if ($otherDir -ieq $dstDir) { continue }
+        $ok = $otherDir.ToLowerInvariant()
+        $obid = if ($dstBuildMap.ContainsKey($ok)) { [string]$dstBuildMap[$ok] } else { 'none' }
+        $over = ''
+        foreach ($vf in @((Join-Sub $otherDir 'version.txt'), (Join-Sub $otherDir 'data\version.txt'))) {
+            if (-not $over -and (Test-Path -LiteralPath $vf)) {
+                $vt = Read-TextShared $vf 256
+                if ($vt) { $over = $vt.Trim() }
+            }
+        }
+        $odbg = Read-PeInfo (Join-Sub $otherDir 'bin64\dbghelp.dll') $true
+        $orep = Test-Path -LiteralPath (Join-Sub $otherDir 'bin64\StarveJIT\StarveJITReporter.exe')
+        $odbgDesc = if (-not $odbg.Exists) { 'missing' } elseif ($odbg.HasStarveJitMarker) { "starvejit($($odbg.EmbeddedStarveJitVer),size=$($odbg.Size))" } else { "other(size=$($odbg.Size))" }
+        $secondaryDstInfo.Add("  $otherDir | buildid=$obid | version.txt=$over | dbghelp=$odbgDesc | reporter_exe=$orep")
+    }
+}
 if (-not $dstDir) {
     if ($only32Dirs.Count -gt 0) {
         Add-Issue 'ONLY_32BIT_DST' "Only 32-bit DST found ($($only32Dirs[0])), missing bin64\." "仅检测到 32 位《饥荒联机版》（$($only32Dirs[0])），缺少 bin64\，StarveJIT 仅支持 64 位版本。"
@@ -1119,7 +1182,7 @@ if ($dstDir) {
     if ($dbghelpStateTag -eq 'starvejit' -and $dbghelpPe.MinGWRuntime) {
         $runtime = $dbghelpPe.MinGWRuntime
         if (-not [IO.File]::Exists((Join-Path $bin64 $runtime)) -and
-            -not [IO.File]::Exists((Join-Path $sys32 $runtime))) {
+            -not ($sys32 -and [IO.File]::Exists((Join-Sub $sys32 $runtime)))) {
             Add-Issue 'DBGHELP_MINGW_RUNTIME' "The proxy references $runtime, absent from bin64 and System32. A missing runtime can prevent startup. Install the fixed standalone build." "当前 StarveJIT 依赖 $runtime，在 bin64 和 System32 均未找到。可能导致点击启动后没有窗口。请安装已静态链接的修复版。"
         }
     }
@@ -1192,13 +1255,60 @@ if ($dstDir) {
     }
 }
 
-# Companion mod in Steam workshop content
+# Companion mod & AV-survival payload check (bin64\dbghelp.dll + StarveJITReporter.exe)
+$workshopPayloadReport = New-Object System.Collections.Generic.List[string]
+$workshopPayloadDirs = New-Object System.Collections.Generic.List[string]
+$seenWsDirs = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+if ($dstDir) {
+    $wsLocalDir = Join-Sub $dstDir 'mods\workshop-3853257361'
+    if ((Test-Path -LiteralPath (Join-Sub $wsLocalDir 'modinfo.lua')) -and $seenWsDirs.Add($wsLocalDir)) {
+        $workshopPayloadDirs.Add($wsLocalDir)
+    }
+}
 foreach ($lib in $steamLibs) {
-    $miWs = Join-Sub $lib 'steamapps\workshop\content\322330\3853257361\modinfo.lua'
+    $wsSteamDir = Join-Sub $lib 'steamapps\workshop\content\322330\3853257361'
+    $miWs = Join-Sub $wsSteamDir 'modinfo.lua'
     if (Test-Path -LiteralPath $miWs) {
-        $mt = Read-TextShared $miWs 8192
-        $mm = [regex]::Match($mt, '(?m)^version\s*=\s*"([^"]+)"')
-        if ($mm.Success) { $workshopVerSteam = $mm.Groups[1].Value; break }
+        if (-not $workshopVerSteam) {
+            $mt = Read-TextShared $miWs 8192
+            $mm = [regex]::Match($mt, '(?m)^version\s*=\s*"([^"]+)"')
+            if ($mm.Success) { $workshopVerSteam = $mm.Groups[1].Value }
+        }
+        if ($seenWsDirs.Add($wsSteamDir)) { $workshopPayloadDirs.Add($wsSteamDir) }
+    }
+}
+$workshopPayloadStatus = 'not_found'
+$anyWsPayloadOk = $false
+foreach ($wsDir in $workshopPayloadDirs) {
+    $wsDllPath = Join-Sub $wsDir 'bin64\dbghelp.dll'
+    $wsRepPath = Join-Sub $wsDir 'bin64\StarveJIT\StarveJITReporter.exe'
+    $wsDllExists = Test-Path -LiteralPath $wsDllPath
+    $wsRepExists = Test-Path -LiteralPath $wsRepPath
+    $wsDllSize = 0
+    if ($wsDllExists) {
+        try {
+            $fi = Get-Item -LiteralPath $wsDllPath -ErrorAction Stop
+            $wsDllSize = [int64]$fi.Length
+        } catch {}
+    }
+    $wsRepSize = 0
+    if ($wsRepExists) {
+        try {
+            $fi = Get-Item -LiteralPath $wsRepPath -ErrorAction Stop
+            $wsRepSize = [int64]$fi.Length
+        } catch {}
+    }
+    if ($wsDllExists -and $wsDllSize -gt 0 -and $wsRepExists -and $wsRepSize -gt 0) {
+        $anyWsPayloadOk = $true
+    }
+    $workshopPayloadReport.Add("  $wsDir | dbghelp.dll=$wsDllExists ($wsDllSize B) | StarveJITReporter.exe=$wsRepExists ($wsRepSize B)")
+}
+if ($workshopPayloadDirs.Count -gt 0) {
+    if ($anyWsPayloadOk) {
+        $workshopPayloadStatus = 'ok'
+    } else {
+        $workshopPayloadStatus = 'missing_payload'
+        Add-Issue 'WORKSHOP_PAYLOAD_MISSING' 'Workshop mod 3853257361 exists, but its bundled bin64\dbghelp.dll or StarveJITReporter.exe is missing (likely quarantined by antivirus or incomplete Steam download).' '创意工坊模组 3853257361 已下载，但内置的 bin64\dbghelp.dll 或 StarveJITReporter.exe 缺失（可能被杀毒软件隔离或 Steam 下载不完整）。'
     }
 }
 
@@ -1252,6 +1362,16 @@ $sjLogInfo = if (Test-Path -LiteralPath $sjLogPath) {
 }
 if ($dbghelpStateTag -eq 'starvejit' -and (-not $sjLogText)) {
     Add-Issue 'STARVEJIT_INJECTOR_NO_LOG' "bin64\dbghelp.dll is installed, but $sjLogPath does not exist or is empty (DLL never loaded, blocked by AV, or crashed before logging)." "bin64\dbghelp.dll 已安装，但未生成 $sjLogPath 日志（可能未以 64 位启动、被杀软拦截，或在 DllMain 阶段即崩溃）。"
+}
+
+# Installer log: %TEMP%\starvejit_install.log (or SJ_DIAG_INSTALL_LOG)
+$installLogPath = if ($env:SJ_DIAG_INSTALL_LOG) { $env:SJ_DIAG_INSTALL_LOG } else { Join-Path ([IO.Path]::GetTempPath()) 'starvejit_install.log' }
+$installLogText = Get-FoldedLog $installLogPath 80 (64 * 1024)
+$installLogInfo = if (Test-Path -LiteralPath $installLogPath) {
+    $fi = Get-Item -LiteralPath $installLogPath -ErrorAction SilentlyContinue
+    "exists=True, size=$(if($fi){$fi.Length}else{0}), mtime=$(if($fi){$fi.LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm:ssZ')}else{''})"
+} else {
+    'exists=False'
 }
 
 # Klei Documents directory
@@ -1386,47 +1506,224 @@ foreach ($mid in $modOverrideIds) {
 # 5. Windows Application Event Log (1000/1001/1026) & Defender Events
 # ========================================================================
 $werSb = New-Object System.Text.StringBuilder
-$werCrashFound = $false
-$werSummary = ''
+$werStaleSb = New-Object System.Text.StringBuilder
+$werState = @{ CrashFound = $false; StaleCount = 0; Summary = '' }
 $defenderBlockFound = $false
 $since = (Get-Date).AddDays(-14)
 
-try {
-    $evts = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001, 1026; StartTime = $since } -MaxEvents 150 -ErrorAction Stop
-    $hits = 0
-    foreach ($ev in $evts) {
-        $msg = [string]$ev.Message
-        if ($msg -match '(?i)dontstarve|starvejit') {
-            $hits++
-            $werCrashFound = $true
-            [void]$werSb.AppendLine("[$($ev.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ssZ'))] EventID=$($ev.Id) Provider=$($ev.ProviderName)")
-            [void]$werSb.AppendLine($msg.Trim())
-            [void]$werSb.AppendLine('------------------------------------------------------------')
-            if (-not $werSummary -and $ev.Id -eq 1000) {
-                $mMod = [regex]::Match($msg, '(?:Faulting module name|错误模块名称|故障模块名称)\s*[:：]\s*([^\r\n,，]+)')
-                $mExc = [regex]::Match($msg, '(?:Exception code|异常代码)\s*[:：]\s*(0x[0-9a-fA-F]+)')
-                $mOff = [regex]::Match($msg, '(?:Fault offset|错误偏移量|故障偏移量)\s*[:：]\s*(0x[0-9a-fA-F]+)')
-                $werSummary = "mod=$(if($mMod.Success){$mMod.Groups[1].Value.Trim()}else{'?'}) code=$(if($mExc.Success){$mExc.Groups[1].Value}else{'?'}) off=$(if($mOff.Success){$mOff.Groups[1].Value}else{'?'})"
-            }
-            if ($hits -ge 15) { break }
+$dbghelpInstallUtc = $null
+if ($dbghelpPe -and $dbghelpPe.Exists) {
+    if ($dbghelpPe.CtimeUtcDt -and $dbghelpPe.MtimeUtcDt) {
+        $dbghelpInstallUtc = if ($dbghelpPe.CtimeUtcDt -gt $dbghelpPe.MtimeUtcDt) { $dbghelpPe.CtimeUtcDt } else { $dbghelpPe.MtimeUtcDt }
+    } elseif ($dbghelpPe.MtimeUtcDt) {
+        $dbghelpInstallUtc = $dbghelpPe.MtimeUtcDt
+    } elseif ($dbghelpPe.CtimeUtcDt) {
+        $dbghelpInstallUtc = $dbghelpPe.CtimeUtcDt
+    }
+}
+
+function Normalize-HexField([string]$raw) {
+    if (-not $raw) { return '' }
+    $v = $raw.Trim()
+    if ($v -match '^0x[0-9a-fA-F]+$') { return $v.ToLowerInvariant() }
+    if ($v -match '^[0-9a-fA-F]+$') { return '0x' + $v.ToLowerInvariant() }
+    return $v
+}
+
+function Parse-WerEvent1000($props, [string]$msg) {
+    $res = @{ AppName = ''; AppTsHex = ''; Module = ''; Code = ''; Offset = '' }
+    if ($props -and $props.Count -ge 8) {
+        try {
+            $res.AppName  = [string]$props[0]
+            $res.AppTsHex = Normalize-HexField ([string]$props[2])
+            $res.Module   = ([string]$props[3]).Trim()
+            $res.Code     = Normalize-HexField ([string]$props[6])
+            $res.Offset   = Normalize-HexField ([string]$props[7])
+        } catch {}
+    }
+    if ($msg) {
+        if (-not $res.AppName) {
+            $mApp = [regex]::Match($msg, '(?:Faulting application name|出错应用程序名称|错误应用程序名称|故障应用程序名称)\s*[:：]\s*([^\r\n,，]+)')
+            if ($mApp.Success) { $res.AppName = $mApp.Groups[1].Value.Trim() }
+        }
+        if (-not $res.AppTsHex) {
+            $mTs = [regex]::Match($msg, '(?:Faulting application time stamp|出错应用程序时间戳|错误应用程序时间戳|故障应用程序时间戳)\s*[:：]\s*(0x)?([0-9a-fA-F]{6,8})')
+            if ($mTs.Success) { $res.AppTsHex = '0x' + $mTs.Groups[2].Value.ToLowerInvariant() }
+        }
+        if (-not $res.Module) {
+            $mMod = [regex]::Match($msg, '(?:Faulting module name|出错模块名称|错误模块名称|故障模块名称)\s*[:：]\s*([^\r\n,，]+)')
+            if ($mMod.Success) { $res.Module = $mMod.Groups[1].Value.Trim() }
+        }
+        if (-not $res.Code) {
+            $mExc = [regex]::Match($msg, '(?:Exception code|异常代码)\s*[:：]\s*(0x[0-9a-fA-F]+)')
+            if ($mExc.Success) { $res.Code = $mExc.Groups[1].Value.ToLowerInvariant() }
+        }
+        if (-not $res.Offset) {
+            $mOff = [regex]::Match($msg, '(?:Fault offset|错误偏移量?|故障偏移量?|出错偏移量?)\s*[:：]\s*(0x[0-9a-fA-F]+)')
+            if ($mOff.Success) { $res.Offset = $mOff.Groups[1].Value.ToLowerInvariant() }
         }
     }
-} catch {
-    # Fallback to wevtutil.exe (Win7 / PS2 compatibility)
-    try {
-        $wOut = & wevtutil.exe qe Application '/q:*[System[(EventID=1000 or EventID=1001) and TimeCreated[timediff(@SystemTime) <= 1209600000]]]' /c:25 /rd:true /f:xml /e:Events 2>$null
-        if ($wOut) {
-            # XML keeps event boundaries independent of the Windows display language.
-            $events = [xml]($wOut -join "`n")
-            foreach ($item in $events.Events.Event) {
-                $body = $item.EventData.InnerText
-                if ($body -match '(?i)dontstarve|starvejit') {
-                    $werCrashFound = $true
-                    [void]$werSb.AppendLine($body.Substring(0, [Math]::Min($body.Length, 1800)))
-                }
+    return $res
+}
+
+function Parse-WerEvent1001($props, [string]$msg) {
+    $res = @{ AppName = ''; AppTsHex = '' }
+    if ($msg) {
+        $mP1 = [regex]::Match($msg, '(?m)^\s*P1\s*[:：]\s*(\S+)')
+        if ($mP1.Success) { $res.AppName = $mP1.Groups[1].Value.Trim() }
+        $mP3 = [regex]::Match($msg, '(?m)^\s*P3\s*[:：]\s*(0x)?([0-9a-fA-F]{6,8})\s*$')
+        if ($mP3.Success) { $res.AppTsHex = '0x' + $mP3.Groups[2].Value.ToLowerInvariant() }
+    }
+    if ($props -and $props.Count -ge 8) {
+        try {
+            if (-not $res.AppName -and $props[5]) { $res.AppName = ([string]$props[5]).Trim() }
+            if (-not $res.AppTsHex -and $props[7] -match '^(0x)?[0-9a-fA-F]{6,8}$') {
+                $res.AppTsHex = Normalize-HexField ([string]$props[7])
+            }
+        } catch {}
+    }
+    return $res
+}
+
+function Test-WerStale([int]$evId, $evTimeUtc, $parsed) {
+    if (($evId -eq 1000 -or $evId -eq 1001) -and $parsed -and $parsed.AppTsHex -match '^0x([0-9a-fA-F]{1,8})$') {
+        $evTs = [uint32]0
+        if ([uint32]::TryParse($Matches[1], [Globalization.NumberStyles]::HexNumber, [Globalization.CultureInfo]::InvariantCulture, [ref]$evTs)) {
+            $refPe = $clientPe
+            if ($parsed.AppName -match '(?i)dedicated_server' -and $serverPe -and $serverPe.ValidPe) { $refPe = $serverPe }
+            if ($refPe -and $refPe.ValidPe -and $refPe.TimeDateStamp -ne 0 -and $evTs -ne $refPe.TimeDateStamp) {
+                return ('old_build_ts=' + $parsed.AppTsHex)
             }
         }
+    }
+    if ($dbghelpInstallUtc -and $evTimeUtc) {
+        try {
+            if ($evTimeUtc -lt $dbghelpInstallUtc.AddMinutes(-5)) {
+                return 'pre_starvejit'
+            }
+        } catch {}
+    }
+    return ''
+}
+
+function Record-WerEvent([int]$evId, $evTimeUtc, [string]$provider, [string]$bodyText, $props) {
+    $parsed = if ($evId -eq 1000) { Parse-WerEvent1000 $props $bodyText } elseif ($evId -eq 1001) { Parse-WerEvent1001 $props $bodyText } else { $null }
+    $staleWhy = Test-WerStale $evId $evTimeUtc $parsed
+    $tsStr = if ($evTimeUtc) { $evTimeUtc.ToString('yyyy-MM-dd HH:mm:ssZ') } else { 'unknown-time' }
+    $hdr = "[$tsStr] EventID=$evId Provider=$provider" + $(if ($staleWhy) { " [STALE:$staleWhy]" } else { '' })
+    if ($staleWhy) {
+        $werState.StaleCount++
+        [void]$werStaleSb.AppendLine($hdr)
+        [void]$werStaleSb.AppendLine($bodyText.Trim())
+        [void]$werStaleSb.AppendLine('------------------------------------------------------------')
+    } else {
+        $werState.CrashFound = $true
+        [void]$werSb.AppendLine($hdr)
+        [void]$werSb.AppendLine($bodyText.Trim())
+        [void]$werSb.AppendLine('------------------------------------------------------------')
+        if (-not $werState.Summary -and $evId -eq 1000 -and $parsed) {
+            $m = if ($parsed.Module) { $parsed.Module } else { '?' }
+            $c = if ($parsed.Code) { $parsed.Code } else { '?' }
+            $o = if ($parsed.Offset) { $parsed.Offset } else { '?' }
+            $werState.Summary = "mod=$m code=$c off=$o"
+        }
+    }
+}
+
+$werHandled = $false
+if ($env:SJ_DIAG_WER_XML -and (Test-Path -LiteralPath $env:SJ_DIAG_WER_XML)) {
+    try {
+        $rawXml = Read-TextShared $env:SJ_DIAG_WER_XML (512 * 1024)
+        if ($rawXml) {
+            $events = [xml]$rawXml
+            $hits = 0
+            foreach ($item in $events.Events.Event) {
+                $evId = 0
+                try { $evId = [int]$item.System.EventID } catch {}
+                $prov = ''
+                try { $prov = [string]$item.System.Provider.Name } catch {}
+                $evTime = $null
+                try {
+                    $st = [string]$item.System.TimeCreated.SystemTime
+                    if ($st) { $evTime = [DateTime]::Parse($st, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal) }
+                } catch {}
+                $propList = New-Object System.Collections.Generic.List[string]
+                if ($item.EventData -and $item.EventData.Data) {
+                    foreach ($d in @($item.EventData.Data)) {
+                        if ($d -is [string]) { $propList.Add($d) }
+                        elseif ($null -ne $d.InnerText) { $propList.Add([string]$d.InnerText) }
+                        else { $propList.Add('') }
+                    }
+                }
+                $body = if ($item.RenderingInfo -and $item.RenderingInfo.Message) { [string]$item.RenderingInfo.Message } else { $propList -join "`n" }
+                if ($body -match '(?i)dontstarve|starvejit') {
+                    $hits++
+                    Record-WerEvent $evId $evTime $prov $body.Substring(0, [Math]::Min($body.Length, 1800)) $propList
+                    if ($hits -ge 15) { break }
+                }
+            }
+            $werHandled = $true
+        }
     } catch {}
+}
+
+if (-not $werHandled) {
+    try {
+        $evts = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001, 1026; StartTime = $since } -MaxEvents 150 -ErrorAction Stop
+        $hits = 0
+        foreach ($ev in $evts) {
+            $msg = [string]$ev.Message
+            $propVals = New-Object System.Collections.Generic.List[string]
+            if ($ev.Properties) {
+                foreach ($pr in $ev.Properties) {
+                    $propVals.Add($(if ($null -ne $pr -and $null -ne $pr.Value) { [string]$pr.Value } else { '' }))
+                }
+            }
+            $matchText = if ($msg) { $msg } else { $propVals -join ' ' }
+            if ($matchText -match '(?i)dontstarve|starvejit') {
+                $hits++
+                $evUtc = if ($ev.TimeCreated) { $ev.TimeCreated.ToUniversalTime() } else { $null }
+                Record-WerEvent ([int]$ev.Id) $evUtc ([string]$ev.ProviderName) $matchText $propVals
+                if ($hits -ge 15) { break }
+            }
+        }
+    } catch {
+        # Fallback to wevtutil.exe (Win7 / PS2 compatibility)
+        try {
+            $wOut = & wevtutil.exe qe Application '/q:*[System[(EventID=1000 or EventID=1001) and TimeCreated[timediff(@SystemTime) <= 1209600000]]]' /c:25 /rd:true /f:xml /e:Events 2>$null
+            if ($wOut) {
+                # XML keeps event boundaries independent of the Windows display language.
+                $events = [xml]($wOut -join "`n")
+                $hits = 0
+                foreach ($item in $events.Events.Event) {
+                    $evId = 0
+                    try { $evId = [int]$item.System.EventID } catch {}
+                    $prov = ''
+                    try { $prov = [string]$item.System.Provider.Name } catch {}
+                    $evTime = $null
+                    try {
+                        $st = [string]$item.System.TimeCreated.SystemTime
+                        if ($st) { $evTime = [DateTime]::Parse($st, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal) }
+                    } catch {}
+                    $propList = New-Object System.Collections.Generic.List[string]
+                    if ($item.EventData -and $item.EventData.Data) {
+                        foreach ($d in @($item.EventData.Data)) {
+                            if ($d -is [string]) { $propList.Add($d) }
+                            elseif ($null -ne $d.InnerText) { $propList.Add([string]$d.InnerText) }
+                            else { $propList.Add('') }
+                        }
+                    }
+                    $body = $propList -join "`n"
+                    if (-not $body -and $item.EventData) { $body = [string]$item.EventData.InnerText }
+                    if ($body -match '(?i)dontstarve|starvejit') {
+                        $hits++
+                        Record-WerEvent $evId $evTime $prov $body.Substring(0, [Math]::Min($body.Length, 1800)) $propList
+                        if ($hits -ge 15) { break }
+                    }
+                }
+            }
+        } catch {}
+    }
 }
 
 # Read-only Windows Defender detections / Operational log
@@ -1455,6 +1752,10 @@ try {
     }
 } catch {}
 
+$werCrashFound = [bool]$werState.CrashFound
+$werStaleCount = [int]$werState.StaleCount
+$werSummary = [string]$werState.Summary
+
 if ($werCrashFound) {
     Add-Issue 'WER_CRASH_FOUND' ("Found Windows Application Error (Event 1000/1001) for DST" + $(if ($werSummary) { ": $werSummary" } else { '' })) ("在 Windows 事件查看器中发现饥荒崩溃记录" + $(if ($werSummary) { "（$werSummary）" } else { '' }) + "。")
 }
@@ -1463,6 +1764,10 @@ if ($defenderBlockFound) {
 }
 
 $werText = $werSb.ToString()
+if ($werStaleSb.Length -gt 0) {
+    if ($werText) { $werText += "`r`n" }
+    $werText += "[STALE / PRE-STARVEJIT OR OLD-BUILD WER EVENTS ($werStaleCount)]`r`n" + $werStaleSb.ToString()
+}
 if ($werText.Length -gt 65536) { $werText = $werText.Substring(0, 65536) }
 
 # ========================================================================
@@ -1495,7 +1800,11 @@ foreach ($g in $gpus) { [void]$rep.AppendLine("  GPU: $($g.Name) | Driver=$($g.D
 [void]$rep.AppendLine("  DST: version.txt=$dstVersionTxt | appmanifest_322330 buildid=$appManifestBuild | client_log Version=$logDstVer | client_log SteamAppBuildID=$logSteamBuild")
 [void]$rep.AppendLine("  StarveJIT dbghelp.dll: state=$dbghelpStateTag | embedded_ver=$(if($dbghelpPe){$dbghelpPe.EmbeddedStarveJitVer}else{''}) | targets=$(if($dbghelpPe){$dbghelpPe.EmbeddedDstTargets}else{''}) | FileVer=$(if($dbghelpPe){$dbghelpPe.FileVersion}else{''}) | sha256=$(if($dbghelpPe){$dbghelpPe.Sha256}else{''})")
 [void]$rep.AppendLine("  StarveJIT Reporter: reporter.version=$reporterVer | exe_ver=$reporterExeVer | exe_sha256=$reporterExeSha")
-[void]$rep.AppendLine("  StarveJIT Companion Mod (3853257361): dst_mods=$workshopVerInstalled | steam_workshop=$workshopVerSteam | client_log_active=$logSjEngine (companion=$logSjCompanion)")
+[void]$rep.AppendLine("  StarveJIT Companion Mod (3853257361): dst_mods=$workshopVerInstalled | steam_workshop=$workshopVerSteam | payload=$workshopPayloadStatus | client_log_active=$logSjEngine (companion=$logSjCompanion)")
+if ($workshopPayloadReport.Count -gt 0) {
+    [void]$rep.AppendLine('[WORKSHOP 3853257361 PAYLOAD CHECK]')
+    foreach ($wpLine in $workshopPayloadReport) { [void]$rep.AppendLine($wpLine) }
+}
 [void]$rep.AppendLine('')
 [void]$rep.AppendLine('[SYSTEM32 KEY DLL VERSIONS]')
 foreach ($sLine in $sysDllReport) { [void]$rep.AppendLine($sLine) }
@@ -1505,6 +1814,10 @@ foreach ($tLine in $trace) { [void]$rep.AppendLine($tLine) }
 if ($appManifestInfo.Count -gt 0) {
     [void]$rep.AppendLine('[STEAM APPMANIFESTS]')
     foreach ($aLine in $appManifestInfo) { [void]$rep.AppendLine($aLine) }
+}
+if ($secondaryDstInfo.Count -gt 0) {
+    [void]$rep.AppendLine('[SECONDARY DST INSTALLS]')
+    foreach ($sdLine in $secondaryDstInfo) { [void]$rep.AppendLine($sdLine) }
 }
 [void]$rep.AppendLine('')
 [void]$rep.AppendLine("[SELECTED DST DIR]: $(if ($dstDir) { $dstDir } else { '(not found)' })")
@@ -1548,6 +1861,7 @@ else { foreach ($lo in $launchOptsList) { [void]$rep.AppendLine("  $lo") } }
 [void]$rep.AppendLine("  cached envelopes: $($cachedEnvelopes.Count)")
 foreach ($ce in $cachedEnvelopes) { [void]$rep.AppendLine($ce) }
 [void]$rep.AppendLine("  starvejit_dst.log ($sjLogPath): $sjLogInfo")
+[void]$rep.AppendLine("  starvejit_install.log ($installLogPath): $installLogInfo")
 [void]$rep.AppendLine("  client_log.txt ($clientLogPath): $clientLogMeta")
 try {
     Get-ChildItem env: | Where-Object { $_.Name -match '^(STARVEJIT_|SENTRY_ENVIRONMENT|TEMP|TMP|LOCALAPPDATA|PROCESSOR_ARCH)' } | Sort-Object Name | ForEach-Object {
@@ -1608,7 +1922,11 @@ Add-JsonStr $tags 'dst.found' $(if ($dstDir) { 'yes' } else { 'no' })
 Add-JsonStr $tags 'dst.build' $(if ($logDstVer) { $logDstVer } elseif ($dstVersionTxt) { $dstVersionTxt } else { 'unknown' })
 Add-JsonStr $tags 'dst.build_match' $buildMatchTag
 Add-JsonStr $tags 'dbghelp.state' $dbghelpStateTag
-Add-JsonStr $tags 'wer.crash' $(if ($werCrashFound) { 'yes' } else { 'no' })
+Add-JsonStr $tags 'wer.crash' $($werCrashFound = [bool]$werState.CrashFound
+$werStaleCount = [int]$werState.StaleCount
+$werSummary = [string]$werState.Summary
+
+if ($werCrashFound) { 'yes' } else { 'no' })
 Add-JsonStr $tags 'primary_issue' $primaryIssue
 Add-JsonStr $tags 'os.build' $osBuildFull
 if ($dbghelpPe -and $dbghelpPe.EmbeddedStarveJitVer) { Add-JsonStr $tags 'starvejit.dll_version' $dbghelpPe.EmbeddedStarveJitVer }
@@ -1680,6 +1998,9 @@ Add-JsonNum  $ctxDiag 'loaded_mod_count' $logMods.Count
 Add-JsonStr  $ctxDiag 'av_detected' ($avLabels -join ', ')
 Add-JsonStr  $ctxDiag 'third_party_proxies' ($thirdPartyProxies -join ', ')
 Add-JsonStr  $ctxDiag 'wer_summary' $werSummary
+Add-JsonNum  $ctxDiag 'wer_stale_count' $werStaleCount
+Add-JsonStr  $ctxDiag 'workshop_payload_status' $workshopPayloadStatus
+Add-JsonNum  $ctxDiag 'dst_install_count' $dstDirs.Count
 
 $contexts = New-JsonObj
 Add-JsonRaw $contexts 'os' (To-JsonObj $ctxOs)
@@ -1738,8 +2059,9 @@ Add-JsonStr $envHdr 'dsn' $dsn
 Write-EnvLine (To-JsonObj $envHdr)
 Add-EnvItem 'event' '' $eventJson
 Add-EnvItem 'attachment' 'diagnosis-report.txt' $diagReportText
-if ($sjLogText)     { Add-EnvItem 'attachment' 'starvejit_dst.log' $sjLogText }
-if ($clientLogText) { Add-EnvItem 'attachment' 'client_log.txt' $clientLogText }
+if ($sjLogText)      { Add-EnvItem 'attachment' 'starvejit_dst.log' $sjLogText }
+if ($installLogText) { Add-EnvItem 'attachment' 'starvejit_install.log' $installLogText }
+if ($clientLogText)  { Add-EnvItem 'attachment' 'client_log.txt' $clientLogText }
 if ($werText)       { Add-EnvItem 'attachment' 'wer-events.txt' $werText }
 $envelopeBytes = $ms.ToArray()
 $ms.Dispose()
