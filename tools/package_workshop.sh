@@ -78,6 +78,7 @@ stage_reporter "$OUT_DIR/bin64" "$version" win64
 stage_reporter "$OUT_DIR/linux64" "$version" linux
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install.bat" "$OUT_DIR/install_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall.bat" "$OUT_DIR/uninstall_windows.bat"
+cp -f "$ROOT_DIR/dst/starvejit-dst-win64-diagnose.bat" "$OUT_DIR/diagnose_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install" "$OUT_DIR/install_proton.sh"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall" "$OUT_DIR/uninstall_proton.sh"
 chmod +x "$OUT_DIR/install_proton.sh" "$OUT_DIR/uninstall_proton.sh"
@@ -92,6 +93,7 @@ chmod +x "$OUT_DIR/linux64/starvejit-dst-launch"
 (
     cd "$OUT_DIR"
     sha256sum \
+        diagnose_windows.bat \
         bin64/dbghelp.dll \
         linux64/libstarvejit.so \
         linux64/libstarvejit_dst.so > SHA256SUMS.txt

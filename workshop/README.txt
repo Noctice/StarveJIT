@@ -13,6 +13,7 @@ https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
 1. Windows 客户端 / 自建房 / 专用服：
    - 安装：双击运行 install_windows.bat
    - 卸载：双击运行 uninstall_windows.bat
+   - 安装或启动失败时，可双击 diagnose_windows.bat。它会自动向 Sentry 上传系统信息和日志，可能包含个人信息。上传成功后，请分享诊断编号。仅在本地保存报告请运行 diagnose_windows.bat --no-upload。
    - （手动方式：将 bin64\dbghelp.dll 和 bin64\StarveJIT 目录复制到游戏根目录的 bin64\ 文件夹）
 
 2. Linux / Steam Deck (Proton) 客户端：
@@ -32,6 +33,7 @@ This mod bundles StarveJIT native binaries for Don't Starve Together
 1. Windows Client / Self-Hosted / Dedicated Server:
    - Install:   Double-click install_windows.bat
    - Uninstall: Double-click uninstall_windows.bat
+   - If installation or startup fails, double-click diagnose_windows.bat. It uploads system details and logs to Sentry automatically. These may contain personal data. Share the Report ID after a successful upload. To save a local report only, run diagnose_windows.bat --no-upload.
    - (Manual: copy bin64\dbghelp.dll and the bin64\StarveJIT folder into <DST>\bin64\)
 
 2. Linux / Steam Deck (Proton):

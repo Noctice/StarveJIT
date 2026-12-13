@@ -80,6 +80,9 @@ source "$SCRIPT_DIR/stage_reporter.sh"
 stage_reporter "$W_DIR" "${VERSION#v}" win64
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install.bat" "$W_DIR/install_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall.bat" "$W_DIR/uninstall_windows.bat"
+# Keep the direct download and bundled copy identical.
+cp -f "$ROOT_DIR/dst/starvejit-dst-win64-diagnose.bat" "$OUT_DIR/diagnose_windows.bat"
+cp -f "$OUT_DIR/diagnose_windows.bat" "$W_DIR/diagnose_windows.bat"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install" "$W_DIR/install_proton.sh"
 cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall" "$W_DIR/uninstall_proton.sh"
 chmod +x "$W_DIR/install_proton.sh" "$W_DIR/uninstall_proton.sh"
@@ -93,6 +96,7 @@ StarveJIT ${VERSION} — Windows & Proton Installation Guide / 安装说明
 1. Windows 客户端 / 自建房 / 专用服：
    - 安装：双击运行 install_windows.bat（支持自动识别自定义 Steam 库，未找到时可弹窗选择或拖入游戏目录）
    - 卸载：双击运行 uninstall_windows.bat
+   - 安装或启动失败时，可双击 diagnose_windows.bat。它会自动向 Sentry 上传系统信息和日志，可能包含个人信息。上传成功后，请分享诊断编号。仅在本地保存报告请运行 diagnose_windows.bat --no-upload。
    - 手动方式：将本目录中的 dbghelp.dll 和整个 StarveJIT/ 目录复制到游戏根目录的 bin64\\ 文件夹
 
 2. Linux / Steam Deck (Proton) 客户端：
@@ -107,6 +111,7 @@ This archive targets Don't Starve Together (Build 765779, 64-bit):
 1. Windows Client / Self-Hosted / Dedicated Server:
    - Install:   Double-click install_windows.bat (auto-detects custom Steam libraries or prompts for the DST folder)
    - Uninstall: Double-click uninstall_windows.bat
+   - If installation or startup fails, double-click diagnose_windows.bat. It uploads system details and logs to Sentry automatically. These may contain personal data. Share the Report ID after a successful upload. To save a local report only, run diagnose_windows.bat --no-upload.
    - Manual:    Copy dbghelp.dll and the StarveJIT/ folder from this folder into <DST>\\bin64\\
 
 2. Linux / Steam Deck (Proton):
@@ -213,6 +218,7 @@ PY
 (
     cd "$OUT_DIR"
     sha256sum \
+        diagnose_windows.bat \
         "${W_NAME}.zip" \
         "${L_NAME}.tar.gz" \
         "${T_NAME}.tar.gz" \
