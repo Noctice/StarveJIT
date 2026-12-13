@@ -17,13 +17,13 @@ For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQ
 | `dst/sj_dst_bindings.c`, `sj_dst_guid.h` | Shared DST C bindings & fast GUID lookup helper. | Clean shared helpers. |
 | `dst/reporter/`, `dst/sj_reporter_*.h`, `dst/sj_*_crash.h` | Out-of-process C++17 Sentry crash reporter (`starvejit-reporter` / `StarveJITReporter.exe`), signal/VEH recorders, and shared telemetry (`sj_telemetry.h`). | 3.1k LOC across 10 modular files. |
 | `dst/starvejit-dst-win64-{install,uninstall,diagnose}.bat` | Native Windows installers and 2.2k LOC polyglot `.bat` + PowerShell diagnostic tool (`diagnose_windows.bat`). | Strict encoding rules (see §2.7). |
-| `tools/` | `verify_win64_rvas.py`, `check_repo_invariants.py`, `stage_reporter.sh`, `package_release.sh`, `package_workshop.sh`, `build_pgo.sh`, `install.{sh,ps1}`, `sjprof.py`, `sjcode.py`. | Release, RVA & profiler tooling. |
+| `tools/` | `verify_win64_rvas.py`, `check_repo_invariants.py`, `publish_workshop.py`, `stage_reporter.sh`, `package_release.sh`, `package_workshop.sh`, `build_pgo.sh`, `install.{sh,ps1}`, `sjprof.py`, `sjcode.py`. | Release, Workshop, RVA & profiler tooling. |
 | `workshop/` | Client-only Steam Workshop companion mod (`modinfo.lua` is the single source of truth for version). | Never edits Klei Lua scripts. |
 | `tests/` | `conformance/`, `c_api/`, `dst/`, `reporter/`, `upstream/luajit/`, `dst_gameplay/` (live DST suite). | See §3 Test Matrix. |
 
 ---
 
-## 2. Eight Non-Negotiable Footguns (Read Before Editing!)
+## 2. Nine Non-Negotiable Footguns (Read Before Editing!)
 
 1. **NEVER run `make dst` and `make dst-win64` in parallel.**
    Top-level `Makefile` builds both Linux (`vm`) and MinGW Win64 (`vm-win64`) in-place inside `vm/src/` using a `.target` sentinel (`linux` vs `win64`). Parallel runs race on `make -C vm/src clean` and mix ELF64/PE64 objects. Always run target builds sequentially.
@@ -53,6 +53,12 @@ For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQ
    - `tools/install.ps1` and `tests/dst/test_win64_setup.ps1`: **UTF-8 with BOM** (`\xef\xbb\xbf`) required for Windows PowerShell 5.1.
 8. **Native Windows 11 VM (`winvm`) vs Wine:**
    Wine is acceptable only for fast standalone `bin/starvejit.exe` Lua conformance checks (`make test-win64`). Wine skips `TestDiagnose`, lacks real WER / Windows Event Log / PowerShell 5.1, and diverges from native Win64 SEH and minidump behavior. Always verify Win64 SEH, client `NetPace`, reporter, installers, and live DST on a real Windows x64 environment (e.g., native Win11 Pro VM `winvm`, cleaning temp dirs after runs).
+9. **Steam Workshop Publishing — `version:<ver>` Tag Sync & `steamcmd` Session-Kick Trap:**
+   - **NEVER** publish Workshop `3853257361` via raw `steamcmd +login ... +workshop_build_item <vdf>`:
+     1. `steamcmd` VDF uploads **cannot set Workshop tags**, leaving a stale `version:<old>` tag that mismatches `workshop/modinfo.lua` and traps DST subscribers in an **infinite "Mod Out of Date" update loop**.
+     2. `steamcmd +login` starts a competing Steam login session that **kicks the running Steam desktop client offline and breaks Steam Cloud Sync**.
+   - **ALWAYS** publish through **`python3 tools/publish_workshop.py`** (`--dry-run` first; `--tags-only` to repair tags). It uses the Steamworks flat C API (`ISteamUGC_v016` + `ISteamUtils_v010`, `SteamAppId=322330`) via the already-running Steam desktop client, sets exact tags `["client_only_mod", "tweak", "utility", "version:<ver>"]`, and verifies `version:<ver>` live against `GetPublishedFileDetails`.
+   - **NEVER** leave a duplicate `<DST>/mods/StarveJIT` dev copy alongside the subscribed `workshop-3853257361` folder in local DST installations.
 
 ---
 
@@ -69,7 +75,7 @@ For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQ
 | **Crash Reporter (`dst/reporter/*`, `sj_*_crash.h`, `diagnose.bat`)** | `make reporter-linux` / `make reporter-win64` | `make test-reporter` (CMake `-DSJ_REPORTER_TESTS=ON` + `python3 tests/reporter/test_reporter.py`, Linux + native Windows; loopback `127.0.0.1` only!) |
 | **Linux / Proton / Win64 Installers (`tools/install.*`, `dst/*.bat`)** | `make dst-win64` | `python3 tests/dst/test_linux_setup.py` · Windows PS 5.1: `tests/dst/test_win64_setup.ps1 -Package <dir>` |
 | **Live DST Server + Client E2E & Stress** | `make dst` then `make dst-win64` (sequential!) | `STARVEJIT_REPORTS=0 python3 tests/dst_gameplay/run_gameplay_suite.py` (see [tests/dst_gameplay/README.md](tests/dst_gameplay/README.md)) |
-| **Release & Workshop Packaging** | `tools/build_pgo.sh` + `make dst-win64` | `make package-release` · `make package-workshop` (validates Win64 imports & `SHA256SUMS.txt`) |
+| **Release & Workshop Packaging / Publish** | `tools/build_pgo.sh` + `make dst-win64` | `make package-release` · `make package-workshop` · `python3 tools/publish_workshop.py --dry-run` (then `tools/publish_workshop.py` via running Steam desktop client — NEVER raw `steamcmd`) |
 
 ---
 

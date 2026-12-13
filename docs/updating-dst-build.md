@@ -103,4 +103,23 @@ Run builds **sequentially** (never run `make dst` and `make dst-win64` concurren
    - Run `tests/dst_gameplay/run_gameplay_suite.py` and `tests/dst_gameplay/check_character_swap.py`.
    - On live Win64 Client + Server, spawn a `>16`-entity `treasurechest`/`backpack` burst after join completion to verify `NetPace` atomic `CONSTRUCT..SERIALIZE` produces zero `container_classified.lua:10: assertion failed!` or `LUA ERROR`.
 4. **Release builds & packaging:**
-   - Run `tools/build_pgo.sh` (Linux PGO+LTO) and `make dst-win64`, then `make package-release` and `make package-workshop` (verifies zero MinGW runtime DLL imports and generates `SHA256SUMS.txt`).
+   - Run `tools/build_pgo.sh` (Linux PGO+LTO) and `make dst-win64`, then `make package-release` and `tools/package_workshop.sh --out dist/workshop/v<ver>/StarveJIT` (validates Win64 imports and generates `SHA256SUMS.txt`).
+
+---
+
+## Step 7: Publish to Steam Workshop & Verify Live `version:<ver>` Tag
+
+**Never** upload via raw `steamcmd +login ... +workshop_build_item <vdf>`: VDF uploads cannot set Workshop tags (leaving a stale `version:<old>` tag that causes DST's infinite "Mod Out of Date" loop) and `steamcmd +login` kicks the running Steam desktop client offline (breaking Steam Cloud Sync).
+
+With the Steam desktop client running and logged into the Workshop owner account:
+
+1. **Dry-run preflight** (verifies staged bundle, `libsteam_api.so` symbols, and current live tags with zero mutations):
+   ```bash
+   python3 tools/publish_workshop.py --dry-run
+   ```
+2. **Publish update** (atomically updates content, title, `workshop/description_zh.txt`, `workshop/icon.png`, and exact tags `["client_only_mod", "tweak", "utility", "version:<ver>"]` via `ISteamUGC_v016`, then automatically queries `https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/` and asserts `version:<ver>` is live):
+   ```bash
+   python3 tools/publish_workshop.py --changenote "StarveJIT v<ver>"
+   ```
+   *(If only repairing stale Workshop tags without re-uploading content, pass `--tags-only`.)*
+3. **Local sanity:** Ensure no duplicate `<DST>/mods/StarveJIT` dev copy exists alongside `workshop-3853257361`.
