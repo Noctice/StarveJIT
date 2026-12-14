@@ -4,6 +4,8 @@
 
 For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQUIREMENTS.md).
 
+> **Core Compatibility Goal:** **Our goal is compatibility with the PUC-Rio Lua 5.1 engine shipped inside DST — NOT compatibility with upstream LuaJIT 2.1.** LuaJIT 2.1 is only our implementation base. Whenever upstream LuaJIT 2.1 diverges from DST's shipped Lua 5.1 behavior — even on subtle parser, runtime, or debug details probed by DST mods or obfuscators — **DST's Lua 5.1 behavior wins**. Never dismiss a divergence as "upstream LuaJIT 2.1 behavior" or "won't fix because LuaJIT does this".
+
 ## 1. Repository & Architecture Map
 
 | Path | Role | Size / Notes |
@@ -45,9 +47,10 @@ For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQ
    - **Opt 64A Direct-Bridge Guard (`dst/sj_dst_opt_win64_server.c`, `sj_dst_opt_linux.c`):** Leaf C++ Direct-Bridge calls MUST reject/deopt any path that can re-enter Lua (sleep/wake callbacks, NaN/Inf physics inputs).
    - **RM3 NetVar Re-arm:** When short-circuiting clean `cEntity` serialization, preserve the stock `0x1c1 = 0x02` (Win64) / `0x1a9 = 0x02` (Linux) re-arm so future NetVar changes still replicate.
    - **RVA Verification:** Run `tools/verify_win64_rvas.py` after any change to `dst/sj_dst_win64_rvas.h` or `dst/sj_dst_opt_win64_server.c`. Note that `dst/sj_dst_inject_win64.c` (111 Lua hooks) and `dst/sj_dst_opt_win64.c` (client-only hooks) hold separate Build 765779 RVAs not yet covered by `verify_win64_rvas.py` — audit their prologues carefully.
-6. **Lua 5.1 & Encrypted-Mod Parity (`vm/src/`):**
+6. **DST Lua 5.1 & Encrypted-Mod Parity (`vm/src/`):**
+   - **DST's shipped PUC-Rio Lua 5.1 is the behavioral oracle** (never upstream LuaJIT 2.1). Any divergence from DST's Lua 5.1 — including subtle parser, runtime, or debug behavior probed by mods or obfuscators — is a bug to fix, never "expected LuaJIT behavior".
    - `_VERSION == "Lua 5.1"`, zero `jit`/`jit.*`/`ffi` leakage into `_G` or `package.loaded`/`package.preload` (only `starvejit`).
-   - Preserve `LUAI_MAXCALLS = 20000` (`luaconf.h`), 262,144 constants & 160 upvalues, `L->sj_tc` tail-call stack (`offsetof(lua_State, sj_tc_top) < 128` asserted in `lj_asm_x86.h`), unknown `\c` string escapes (`lj_lex.c`), obfuscated `\x1bLuaQ` loading & `string.dump()` (`sj_luac51.c`), and stock `pairs()`/`next()` order (adaptive `STARVEJIT_TNEW_PRESIZE` stays OFF in DST injectors).
+   - Preserve `LUAI_MAXCALLS = 20000` (`luaconf.h`), `pcall`/`xpcall` `LUAI_MAXCCALLS` stack-overflow parity, 262,144 constants & 160 upvalues, `BC_CALLT` Lua-vs-C tail-call depth parity & `L->sj_tc` tail-call stack (`offsetof(lua_State, sj_tc_top) < 128` asserted in `lj_asm_x86.h`), `debug.sethook` / `load()` reader call counts (e.g. `STARVEJIT-3J` empty-reader lookahead), unknown `\c` string escapes (`lj_lex.c`), obfuscated `\x1bLuaQ` loading & `string.dump()` (`sj_luac51.c`), and stock `pairs()`/`next()` order (adaptive `STARVEJIT_TNEW_PRESIZE` stays OFF in DST injectors).
 7. **Windows Script Encoding Rules:**
    - `dst/starvejit-dst-win64-{install,uninstall,diagnose}.bat`: **strict CRLF** (`\r\n`, zero bare LF/CR), **no UTF-8 BOM**, and **strictly ASCII-only** `cmd.exe` launcher (`install.bat` & `uninstall.bat` are 100% ASCII; `diagnose.bat` is ASCII before `#__STARVEJIT_PS__`, valid UTF-8 PowerShell after).
    - `tools/install.ps1` and `tests/dst/test_win64_setup.ps1`: **UTF-8 with BOM** (`\xef\xbb\xbf`) required for Windows PowerShell 5.1.
