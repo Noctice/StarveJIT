@@ -180,7 +180,7 @@ def test_vm_table_paths():
                              ("test_debug_framepc", "DEBUG_FRAMEPC_OK")):
             src = os.path.join(ROOT, "tests", "c_api", name + ".c")
             exe = os.path.join(td, name)
-            run(["gcc", "-O2", "-DSTARVEJIT=1", "-DLUAJIT_DISABLE_FFI",
+            run(["gcc", "-O2", "-DSTARVEJIT=1",
                  "-I" + os.path.join(ROOT, "vm", "src"), "-I" + os.path.join(ROOT, "dst"),
                  src, lib, "-lm", "-ldl", "-o", exe])
             assert marker in run([exe], env=dict(os.environ, STARVEJIT_NO_SHAPE="1"))
@@ -193,7 +193,7 @@ def test_mjit_budget():
     lib = os.path.join(ROOT, "lib", "libstarvejit.a")
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "test_mjit_budget")
-        run(["gcc", "-O2", "-DSTARVEJIT=1", "-DLUAJIT_DISABLE_FFI",
+        run(["gcc", "-O2", "-DSTARVEJIT=1",
              f"-I{inc}", src, lib, "-lm", "-ldl", "-o", exe])
         env = dict(os.environ, STARVEJIT_MJIT="1", STARVEJIT_MJIT_HOTFUNC="4",
                    STARVEJIT_JIT_FRAME_BUDGET_US="100", STARVEJIT_MJIT_MAX_MB="2")
@@ -574,6 +574,40 @@ def test_reporter_launcher():
         with open(os.path.join(td, old), "rb") as f:
             assert f.read() == b"stale"
     print("  [PASS] Linux reporter launcher with closed stdin and stale PID file")
+
+
+def test_dst_plugins_c():
+    src = os.path.join(ROOT, "tests", "c_api", "test_dst_plugins.c")
+    plugin_src = os.path.join(ROOT, "dst", "sj_dst_plugins.c")
+    vm_inc = os.path.join(ROOT, "vm", "src")
+    dst_inc = os.path.join(ROOT, "dst")
+    lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
+    lib_dir = os.path.join(ROOT, "lib")
+    with tempfile.TemporaryDirectory() as td:
+        bin_st = os.path.join(td, "test_dst_plugins_static")
+        run(["gcc", "-O2", "-Wall", "-Wextra", "-DSTARVEJIT=1",
+             f"-I{vm_inc}", f"-I{dst_inc}", src, plugin_src, lib_a,
+             "-lm", "-ldl", "-o", bin_st])
+        for label, extra_env in (("mjit1", {"STARVEJIT_MJIT": "1"}),
+                                 ("mjit0", {"STARVEJIT_MJIT": "0"}),
+                                 ("joff",  {"STARVEJIT_MJIT": "0", "STARVEJIT_TEST_JOFF": "1"})):
+            fixture_dir = os.path.join(td, f"fix_st_{label}")
+            os.makedirs(fixture_dir, exist_ok=True)
+            env = dict(os.environ, **extra_env)
+            out = run([bin_st, fixture_dir], env=env, timeout=60)
+            assert "DST_PLUGINS_OK" in out, f"Unexpected static output ({label}): {out!r}"
+        so_path = os.path.join(lib_dir, "libstarvejit.so")
+        if os.path.exists(so_path):
+            bin_dyn = os.path.join(td, "test_dst_plugins_dyn")
+            run(["gcc", "-O2", "-Wall", "-Wextra", "-DSTARVEJIT=1",
+                 f"-I{vm_inc}", f"-I{dst_inc}", src, plugin_src,
+                 f"-L{lib_dir}", "-lstarvejit", f"-Wl,-rpath,{lib_dir}",
+                 "-lm", "-ldl", "-o", bin_dyn])
+            fixture_dir = os.path.join(td, "fix_dyn")
+            os.makedirs(fixture_dir, exist_ok=True)
+            out_dyn = run([bin_dyn, fixture_dir], timeout=60)
+            assert "DST_PLUGINS_OK" in out_dyn, f"Unexpected dyn output: {out_dyn!r}"
+    print("  [PASS] DST Lua Plugin Host (Layer 1 isolated FFI + Layer 2 plugin.json/io2/ctx, static + dyn, MJIT=1/0)")
 
 
 def test_dst_bindings():
@@ -986,6 +1020,7 @@ def main():
         test_dst_bindings()
     else:
         print("  [SKIP] PR-7 DST bindings (libstarvejit_dst_bindings.a not built)")
+    test_dst_plugins_c()
     test_real_dst_scripts()
     print("=== ALL CONFORMANCE TESTS PASSED! ===")
 

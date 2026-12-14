@@ -62,18 +62,22 @@ jobs:
           cp -f lib/win64/StarveJIT/* build/ci-win64/pkg/StarveJIT/
 
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -fno-strict-aliasing \
-            -DSTARVEJIT=1 -DLUAJIT_DISABLE_FFI -Ivm/src \
+            -DSTARVEJIT=1 -Ivm/src \
             tests/c_api/test_win64_seh_av.c lib/libstarvejit_win64.a \
             -static -static-libgcc -lm -o build/ci-win64/test_win64_seh_av.exe
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -fno-strict-aliasing \
-            -DSTARVEJIT=1 -DLUAJIT_DISABLE_FFI -Ivm/src -Idst \
+            -DSTARVEJIT=1 -Ivm/src -Idst \
             tests/c_api/test_dst_opt_win64_client.c lib/libstarvejit_win64.a \
             -static -static-libgcc -lm -o build/ci-win64/test_dst_opt_win64_client.exe
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -fno-strict-aliasing \
-            -DSTARVEJIT=1 -DLUAJIT_DISABLE_FFI -DSTARVEJIT_WIN64_SRV_UNIT_TEST=1 \
+            -DSTARVEJIT=1 -DSTARVEJIT_WIN64_SRV_UNIT_TEST=1 \
             -Ivm/src -Idst dst/sj_dst_opt_win64_server.c tests/c_api/test_dst_opt_win64_server.c \
             lib/libstarvejit_win64.a -static -static-libgcc -lm \
             -o build/ci-win64/test_dst_opt_win64_server.exe
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror \
+            -DSTARVEJIT=1 -Ivm/src -Idst dst/sj_dst_plugins.c tests/c_api/test_dst_plugins.c \
+            lib/libstarvejit_win64.a -static -static-libgcc -lm \
+            -o build/ci-win64/test_dst_plugins.exe
 
       - name: Upload Win64 test bundle
         uses: actions/upload-artifact@v4
@@ -110,6 +114,10 @@ jobs:
       - name: Run Win64 Unified Server/Client Opt 64A & Direct-Bridge unit tests
         shell: cmd
         run: build\ci-win64\test_dst_opt_win64_server.exe
+
+      - name: Run Win64 DST Lua Plugin Host (Layer 1+2) unit tests
+        shell: cmd
+        run: build\ci-win64\test_dst_plugins.exe
 
   reporter:
     name: Crash reporter (${{ matrix.os }})

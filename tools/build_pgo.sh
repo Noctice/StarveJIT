@@ -130,7 +130,7 @@ fi
 VM_DIR="$SRC_WORK/vm/src"
 DST_DIR="$SRC_WORK/dst"
 PROF_DIR="$WORK_DIR/prof"
-VM_XCFLAGS="-DLUAJIT_DISABLE_FFI -DSTARVEJIT=1"
+VM_XCFLAGS="-DSTARVEJIT=1"
 AR_BIN="$(command -v gcc-ar || command -v ar)"
 
 build_all() {

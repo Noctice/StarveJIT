@@ -15,6 +15,7 @@ Boolean toggles generally treat `"0"` (or case-insensitive `0`/`false`/`off`/`no
 | `STARVEJIT_REPORTS` | `1` (ON) | Injectors & Reporter | Controls automatic Sentry crash reporting (`0`/`false`/`off`/`no` disables; `1`/`true`/`on`/`yes` forces on). Overrides per-user `reporting.disabled` marker. **Always set `STARVEJIT_REPORTS=0` during local dev/live testing.** |
 | `STARVEJIT_DST_ENGINE_OPT` | `1` (ON) | Injectors & Engine Opts | Master switch for all native C++ DST engine hooks (`0` disables all C++ engine opts while keeping the StarveJIT Lua VM active). |
 | `STARVEJIT_DST_DIRECT_BRIDGE` | `1` (ON) | Injectors & Engine Opts | Set to `0` to disable Direct-to-Native C++ JIT leaf intrinsics (271 Linux / 251 Win64). |
+| `STARVEJIT_DST_PLUGINS` | Client: `1`, Server: `0` | Injectors | Controls the `DontStarveLuaJIT2`-compatible Lua plugin host (`plugin.json` / `plugin_main.lua` with isolated `ffi`/`jit`/`io2` surface). Set to `0` to disable on Client; set to `1` to opt in on Dedicated Server. |
 | `STARVEJIT_DST_OWN_ALLOC` | `1` (ON) | Injectors | Use StarveJIT's allocator instead of DST's allocator (`0` reverts to Klei's allocator). |
 | `STARVEJIT_DST_AUTO_GC` | `0` (OFF) | Injectors | By default DST drives GC explicitly via Klei's `lua_gc(L, 8, flag)` extension; set `1` to keep automatic GC enabled. |
 | `STARVEJIT_DST_DEBUG` | `0` (OFF) | Injectors | Set to `1` for verbose panic/pcall and hook diagnostics in the StarveJIT log. |

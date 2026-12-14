@@ -1247,6 +1247,434 @@ do
     debug.setupvalue(target_fn, 1, 777)
     assert(run2(200) == 155400, "debug.setupvalue on rec_fnew closure returned stale value")
   end
+
+  -- 12. STARVEJIT-3Z: Zero-overhead jump-island relaxation (> +-32767 jumps)
+  do
+    local has_goto = (loadstring("::a:: goto b ::b::") ~= nil)
+    local function rep_add(n)
+      return string.rep("x=x+1;", n)
+    end
+    local function check_all_modes(src, verifier, label)
+      local fn, err = loadstring(src, "=" .. label)
+      assert(fn, label .. " compile failed: " .. tostring(err))
+      verifier(fn, label .. " [src]")
+      local dumped = assert(string.dump(fn), label .. " string.dump failed")
+      local fn_rt = assert(loadstring(dumped, "=" .. label .. "_rt"))
+      verifier(fn_rt, label .. " [dump]")
+      local dumped_s = assert(string.dump(fn, true), label .. " string.dump(strip) failed")
+      local fn_rts = assert(loadstring(dumped_s, "=" .. label .. "_rts"))
+      verifier(fn_rts, label .. " [strip]")
+    end
+
+    -- 12a. Exact jump-distance boundaries: 32766, 32767, 32768, 32769, 50000, 100000
+    for _, n in ipairs({32766, 32767, 32768, 32769, 50000, 100000}) do
+      local src = "local c = ...; local x = 0; if c then " .. rep_add(n) .. " end; return x"
+      local fn = assert(loadstring(src, "=bound_" .. n))
+      assert(fn(false) == 0, "3Z bound false failed at " .. n)
+      assert(fn(true) == n, "3Z bound true failed at " .. n)
+      if n == 32768 or n == 50000 then
+        local fn2 = assert(loadstring(assert(string.dump(fn))))
+        assert(fn2(false) == 0 and fn2(true) == n, "3Z bound dump failed at " .. n)
+      end
+    end
+
+    -- 12b. Multi-branch if / elseif / else chain (wide jmp_append)
+    do
+      local src = table.concat({
+        "local c = ...; local x = 0",
+        "if c == 1 then x = 100",
+        "elseif c == 2 then " .. rep_add(35000),
+        "elseif c == 3 then " .. rep_add(35000) .. " x = x + 7",
+        "else x = -1 end",
+        "return x",
+      }, "\n")
+      check_all_modes(src, function(fn, tag)
+        assert(fn(1) == 100 and fn(2) == 35000 and fn(3) == 35007 and fn(9) == -1, tag)
+      end, "3z_if_elseif")
+    end
+
+    -- 12c. Wide while & repeat..until (preceding loop before BC_LOOP + hotcount + upvals)
+    do
+      local src = table.concat({
+        "local n, heavy = ...",
+        "local pre = 0; while pre < 5 do pre = pre + 1 end",
+        "local x, it = 0, 0",
+        "while it < n do",
+        "  it = it + 1",
+        "  if heavy then " .. rep_add(35000) .. " end",
+        "  x = x + 1",
+        "end",
+        "return pre, it, x",
+      }, "\n")
+      check_all_modes(src, function(fn, tag)
+        local p, it, x = fn(0, false); assert(p == 5 and it == 0 and x == 0, tag)
+        p, it, x = fn(2, true); assert(p == 5 and it == 2 and x == 70002, tag)
+        p, it, x = fn(80, false); assert(p == 5 and it == 80 and x == 80, tag)
+      end, "3z_wide_while")
+
+      local src_rep = table.concat({
+        "local n, heavy = ...",
+        "local pre = 0; while pre < 3 do pre = pre + 1 end",
+        "local x, it = 0, 0; local fns = {}",
+        "repeat",
+        "  it = it + 1; local cap = it * 10",
+        "  fns[it] = function() return cap end",
+        "  if heavy then " .. rep_add(35000) .. " end",
+        "  x = x + 1",
+        "until it >= n",
+        "local s = 0; for i = 1, #fns do s = s + fns[i]() end",
+        "return pre, it, x, s",
+      }, "\n")
+      check_all_modes(src_rep, function(fn, tag)
+        local p, it, x, s = fn(3, true); assert(p == 3 and it == 3 and x == 105003 and s == 60, tag)
+        p, it, x, s = fn(70, false); assert(p == 3 and it == 70 and x == 70 and s == 24850, tag)
+      end, "3z_wide_repeat")
+    end
+
+    -- 12d. Wide forward & backward goto (LuaJIT/StarveJIT)
+    if has_goto then
+      local src_goto = table.concat({
+        "local mode = ...; local x, it = 0, 0",
+        "if mode == 'fwd' then goto done end",
+        "::again::",
+        "it = it + 1",
+        "if mode == 'heavy' then " .. rep_add(35000) .. " end",
+        "x = x + 1",
+        "if it < 3 then goto again end",
+        "::done::",
+        "return it, x",
+      }, "\n")
+      local fn = assert(loadstring(src_goto, "=3z_wide_goto"))
+      local it, x = fn("fwd"); assert(it == 0 and x == 0)
+      it, x = fn("heavy"); assert(it == 3 and x == 105003)
+      it, x = fn("fast"); assert(it == 3 and x == 3)
+    end
+
+    -- 12e. Wide numeric `for` (pos/neg step, 0-trip, break, upval, inner JIT loop, hotcount, nested)
+    do
+      local src = table.concat({
+        "local start, stop, step, heavy, brk = ...",
+        "local x, sum_i, inner_sum = 0, 0, 0; local fns = {}",
+        "for i = start, stop, step do",
+        "  sum_i = sum_i + i",
+        "  fns[#fns + 1] = function() return i end",
+        "  if brk and i == brk then break end",
+        "  if heavy then " .. rep_add(35000) .. " end",
+        "  local sub = 0; for j = 1, 100 do sub = sub + j end",
+        "  inner_sum = inner_sum + sub",
+        "end",
+        "local cs = 0; for k = 1, #fns do cs = cs + fns[k]() end",
+        "return x, sum_i, cs, inner_sum",
+      }, "\n")
+      check_all_modes(src, function(fn, tag)
+        local x, si, cs, is = fn(10, 1, 1, false, nil)
+        assert(x == 0 and si == 0 and cs == 0 and is == 0, tag .. " 0-trip")
+        x, si, cs, is = fn(1, 3, 1, true, nil)
+        assert(x == 105000 and si == 6 and cs == 6 and is == 15150, tag .. " pos")
+        x, si, cs, is = fn(5, 1, -2, true, nil)
+        assert(x == 105000 and si == 9 and cs == 9 and is == 15150, tag .. " neg")
+        x, si, cs, is = fn(1, 5, 1, false, 3)
+        assert(x == 0 and si == 6 and cs == 6 and is == 10100, tag .. " break")
+        x, si, cs, is = fn(1, 70, 1, false, nil)
+        assert(x == 0 and si == 2485 and cs == 2485 and is == 353500, tag .. " hot")
+      end, "3z_wide_for_num")
+
+      local src_nest = table.concat({
+        "local heavy = ...; local x, cnt = 0, 0",
+        "for i = 1, 2 do",
+        "  if heavy then " .. rep_add(18000) .. " end",
+        "  for j = 1, 2 do",
+        "    if heavy then " .. rep_add(35000) .. " end",
+        "    cnt = cnt + i * 10 + j",
+        "  end",
+        "  if heavy then " .. rep_add(18000) .. " end",
+        "end",
+        "return x, cnt",
+      }, "\n")
+      check_all_modes(src_nest, function(fn, tag)
+        local x, c = fn(false); assert(x == 0 and c == 66, tag)
+        x, c = fn(true); assert(x == 212000 and c == 66, tag)
+      end, "3z_nested_for")
+    end
+
+    -- 12f. Wide generic `for`: pairs (ISNEXT/ITERN), custom iterator (JMP/ITERC), despecialized ISNEXT
+    do
+      local src_pairs = table.concat({
+        "local t, heavy, bk = ...; local x, s, n = 0, 0, 0",
+        "for k, v in pairs(t) do",
+        "  n = n + 1; s = s + v",
+        "  if bk and k == bk then break end",
+        "  if heavy then " .. rep_add(35000) .. " end",
+        "end",
+        "return x, s, n",
+      }, "\n")
+      local t_small = { a = 10, b = 20, c = 30 }
+      local t_hot = {}; for i = 1, 70 do t_hot[i] = i end
+      check_all_modes(src_pairs, function(fn, tag)
+        local x, s, n = fn({}, false, nil); assert(x == 0 and s == 0 and n == 0, tag)
+        x, s, n = fn(t_small, true, nil); assert(x == 105000 and s == 60 and n == 3, tag)
+        x, s, n = fn(t_small, false, "b"); assert(x == 0 and n >= 1 and n <= 3, tag)
+        x, s, n = fn(t_hot, false, nil); assert(x == 0 and s == 2485 and n == 70, tag)
+      end, "3z_wide_pairs")
+
+      local src_iterc = table.concat({
+        "local lim, heavy, bk = ...",
+        "local function myit(st, prev) local nx = prev + 1; if nx > st then return nil end; return nx, nx * 2 end",
+        "local x, s, n = 0, 0, 0",
+        "for k, v in myit, lim, 0 do",
+        "  n = n + 1; s = s + v",
+        "  if bk and k == bk then break end",
+        "  if heavy then " .. rep_add(35000) .. " end",
+        "end",
+        "return x, s, n",
+      }, "\n")
+      check_all_modes(src_iterc, function(fn, tag)
+        local x, s, n = fn(0, false, nil); assert(x == 0 and s == 0 and n == 0, tag)
+        x, s, n = fn(3, true, nil); assert(x == 105000 and s == 12 and n == 3, tag)
+        x, s, n = fn(10, false, 4); assert(x == 0 and s == 20 and n == 4, tag)
+        x, s, n = fn(70, false, nil); assert(x == 0 and s == 4970 and n == 70, tag)
+      end, "3z_wide_iterc")
+
+      local src_despec = table.concat({
+        "local lim, heavy = ...",
+        "local function pairs(n) local i = 0; return function() i = i + 1; if i <= n then return i, i * 3 end end end",
+        "local x, s = 0, 0",
+        "for k, v in pairs(lim) do s = s + v; if heavy then " .. rep_add(35000) .. " end end",
+        "return x, s",
+      }, "\n")
+      check_all_modes(src_despec, function(fn, tag)
+        local x, s = fn(0, false); assert(x == 0 and s == 0, tag)
+        x, s = fn(3, true); assert(x == 105000 and s == 18, tag)
+        x, s = fn(70, false); assert(x == 0 and s == 7455, tag)
+      end, "3z_wide_despec")
+    end
+
+    -- 12g. BC_UCLO: fs_fixup_ret early return > 35000 insns before first closure
+    do
+      local src = table.concat({
+        "local early, heavy = ...; local x = 42",
+        "if early then return x, 'early' end",
+        "if heavy then " .. rep_add(36000) .. " end",
+        "local function getter() return x end",
+        "x = x + 1",
+        "return getter(), 'late'",
+      }, "\n")
+      check_all_modes(src, function(fn, tag)
+        local v, w = fn(true, false); assert(v == 42 and w == "early", tag)
+        v, w = fn(false, false); assert(v == 43 and w == "late", tag)
+        v, w = fn(false, true); assert(v == 36043 and w == "late", tag)
+      end, "3z_fixup_ret_uclo")
+    end
+
+    -- 12h. Live registers across islands + wide and/or short-circuit
+    do
+      local src = table.concat({
+        "local c1, c2, c3, heavy = ...",
+        "local a1,a2,a3,a4,a5,a6,a7,a8,a9,a10 = 1,2,3,4,5,6,7,8,9,10",
+        "local b1,b2,b3,b4,b5,b6,b7,b8,b9,b10 = 11,12,13,14,15,16,17,18,19,20",
+        "local x = 0",
+        "if c1 and c2 and c3 then if heavy then " .. rep_add(36000) .. " end; x = x + 100 end",
+        "local acc = 0",
+        "for i = 1, 100 do acc = acc + a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+b1+b2+b3+b4+b5+b6+b7+b8+b9+b10 end",
+        "return x, acc",
+      }, "\n")
+      check_all_modes(src, function(fn, tag)
+        local x, acc = fn(false, true, true, false); assert(x == 0 and acc == 21000, tag)
+        x, acc = fn(true, true, true, true); assert(x == 36100 and acc == 21000, tag)
+      end, "3z_live_regs")
+    end
+
+    -- 12i. Borderline multi-pass convergence (32762-insn if & 32760-insn for pushed past 32767)
+    do
+      local src = table.concat({
+        "local m, a, b = ...; local x = 0",
+        "if m == 1 then",
+        "  if a then " .. rep_add(32762) .. " end",
+        "  if b then x = x + 10 else x = x + 20 end",
+        "  " .. rep_add(5000),
+        "elseif m == 2 then",
+        "  for i = 1, 2 do if a then " .. rep_add(32760) .. " end; x = x + i end",
+        "  " .. rep_add(5000),
+        "elseif m == 3 then x = 999 end",
+        "return x",
+      }, "\n")
+      check_all_modes(src, function(fn, tag)
+        assert(fn(1, false, true) == 5010, tag)
+        assert(fn(1, true, false) == 37782, tag)
+        assert(fn(2, false, false) == 5003, tag)
+        assert(fn(2, true, false) == 2 * 32760 + 3 + 5000, tag)
+        assert(fn(3, false, false) == 999, tag)
+      end, "3z_borderline_conv")
+    end
+
+    -- 12j. debug.getinfo line numbers & debug.getlocal visibility across islands
+    do
+      local lines = {
+        "local flag = ...",
+        "local x = 0",
+        "local pre_var = 'hello'",
+        "local l_before = debug.getinfo(1, 'l').currentline",
+        "local l_inside, n_in, v_in",
+        "if flag then",
+      }
+      local chunk100 = string.rep("x=x+1;", 100)
+      for i = 1, 360 do lines[#lines + 1] = chunk100 end
+      lines[#lines + 1] = "  local inner_var = 'world'"
+      lines[#lines + 1] = "  l_inside = debug.getinfo(1, 'l').currentline"
+      lines[#lines + 1] = "  for idx = 1, 20 do local nm, vl = debug.getlocal(1, idx); if not nm then break end; if nm == 'inner_var' then n_in, v_in = nm, vl end end"
+      lines[#lines + 1] = "end"
+      lines[#lines + 1] = "local l_after = debug.getinfo(1, 'l').currentline"
+      lines[#lines + 1] = "local n_pre, v_pre"
+      lines[#lines + 1] = "for idx = 1, 20 do local nm, vl = debug.getlocal(1, idx); if not nm then break end; if nm == 'pre_var' then n_pre, v_pre = nm, vl end end"
+      lines[#lines + 1] = "return x, l_before, l_inside, l_after, n_in, v_in, n_pre, v_pre"
+      local fn = assert(loadstring(table.concat(lines, "\n"), "=3z_debug"))
+      local x, lb, li, la, nin, vin, npre, vpre = fn(true)
+      assert(x == 36000 and lb == 4 and li == 368 and la == 371)
+      assert(nin == "inner_var" and vin == "world" and npre == "pre_var" and vpre == "hello")
+      local x2, lb2, li2, la2, _, _, npre2, vpre2 = fn(false)
+      assert(x2 == 0 and lb2 == 4 and li2 == nil and la2 == 371 and npre2 == "pre_var" and vpre2 == "hello")
+      local fn_rt = assert(loadstring(assert(string.dump(fn))))
+      local xr, lbr, lir, lar = fn_rt(true)
+      assert(xr == 36000 and lbr == 4 and lir == 368 and lar == 371)
+    end
+
+    -- 12k. Raw Lua 5.1 .luac with un-relaxed >32767 jumps & FORPREP/FORLOOP (exercises sj_luac51.c Pass 3!)
+    do
+      local hdr = string.dump(function() end):sub(1, 12)
+      if hdr:sub(1, 5) == "\27LuaQ" and hdr:byte(7) == 1 and hdr:byte(8) == 4 and hdr:byte(10) == 4 and hdr:byte(11) == 8 then
+        local sz_t = hdr:byte(9)
+        local function u32le(v)
+          local b0 = v % 256; v = math.floor(v / 256)
+          local b1 = v % 256; v = math.floor(v / 256)
+          local b2 = v % 256; v = math.floor(v / 256)
+          local b3 = v % 256
+          return string.char(b0, b1, b2, b3)
+        end
+        local function iABC(op, a, b, c) return u32le(op + a * 64 + c * 16384 + b * 8388608) end
+        local function iABx(op, a, bx) return u32le(op + a * 64 + bx * 16384) end
+        local function iAsBx(op, a, sbx) return u32le(op + a * 64 + (sbx + 131071) * 16384) end
+        -- Function(flag): R0=flag, R1=acc(0), R2=1, R3=3, R4=1; if flag: for 1..3 do 35000 adds end; return R1
+        -- K0=0.0, K1=1.0, K2=3.0
+        local N = 35000
+        local add_ins = iABC(12, 1, 1, 256 + 1) -- OP_ADD R1 = R1 + K1
+        local code = {
+          iABx(1, 1, 0),             -- 0: LOADK R1, K0 (0)
+          iABC(26, 0, 0, 0),         -- 1: TEST R0, 0 (if falsy skip next? no: if R0==0 jump)
+          iAsBx(22, 0, N + 5),       -- 2: JMP +(N+5) -> pc N+8 (RETURN)
+          iABx(1, 2, 1),             -- 3: LOADK R2, K1 (1)
+          iABx(1, 3, 2),             -- 4: LOADK R3, K2 (3)
+          iABx(1, 4, 1),             -- 5: LOADK R4, K1 (1)
+          iAsBx(32, 2, N),           -- 6: FORPREP R2, +N -> pc N+7 (FORLOOP)
+          string.rep(add_ins, N),    -- 7..N+6: N x ADD R1, R1, K1
+          iAsBx(31, 2, -(N + 1)),    -- N+7: FORLOOP R2, -(N+1) -> pc 7
+          iABC(30, 1, 2, 0),         -- N+8: RETURN R1, 1
+        }
+        local ncode = N + 9
+        local z_szt = string.rep("\0", sz_t)
+        local k0 = "\3\0\0\0\0\0\0\0\0"     -- 0.0
+        local k1 = "\3\0\0\0\0\0\0\240\63"  -- 1.0
+        local k2 = "\3\0\0\0\0\0\0\8\64"    -- 3.0
+        local blob = table.concat({
+          hdr,
+          z_szt,                     -- source = NULL
+          u32le(0), u32le(0),        -- linedefined, lastlinedefined
+          "\0\1\0\8",                -- nups=0, numparams=1, is_vararg=0, maxstacksize=8
+          u32le(ncode),
+          table.concat(code),
+          u32le(3), k0, k1, k2,      -- 3 constants
+          u32le(0),                  -- 0 child protos
+          u32le(0), u32le(0), u32le(0), -- no debug info
+        })
+        local fn_raw = assert(loadstring(blob, "=3z_raw_luac51"))
+        assert(fn_raw(false) == 0, "3Z raw luac51 false failed")
+        assert(fn_raw(true) == 3 * N, "3Z raw luac51 true failed: got " .. tostring(fn_raw(true)))
+      end
+    end
+
+    -- 12l. Syntax error unwind leak safety after wide jump
+    do
+      local bad_src = "local x = 0; if true then " .. rep_add(36000) .. " end; local = ???"
+      for i = 1, 20 do
+        local fn, err = loadstring(bad_src, "=3z_bad_wide")
+        assert(fn == nil and type(err) == "string")
+      end
+    end
+
+    -- 12m. Regression (#278 Finding #1): borderline custom-iterator `for` whose
+    -- head_pc (BC_JMP -> ITERC) lands right before Step B anchor pos=24000
+    -- must never detach from body_start or emit positive-bc_j ITERL on string.dump.
+    do
+      for _, pad in ipairs({23985, 23989, 23993}) do
+        local src = table.concat({
+          "local outer, lim, heavy = ...",
+          "local function myiter(st, p) local nx = p + 1; if nx > st then return nil end; return nx, nx * 2 end",
+          "local x, s = 0, 0",
+          "if outer then",
+          "  if heavy then " .. rep_add(pad) .. " end",
+          "  for k, v in myiter, lim, 0 do",
+          "    s = s + v",
+          "    if heavy then " .. rep_add(32762) .. " end",
+          "  end",
+          "end",
+          "return x, s",
+        }, "\n")
+        check_all_modes(src, function(fn, tag)
+          local x, s = fn(false, 80, false)
+          assert(x == 0 and s == 0, tag .. " outer=false")
+          x, s = fn(true, 2, true)
+          assert(x == pad + 2 * 32762 and s == 6, tag .. " heavy")
+          x, s = fn(true, 80, false)
+          assert(x == 0 and s == 6480, tag .. " hot1")
+          if starvejit and starvejit.flush then starvejit.flush() end
+          x, s = fn(true, 80, false)
+          assert(x == 0 and s == 6480, tag .. " hot2_postflush")
+        end, "3z_border_iterc_" .. pad)
+      end
+    end
+
+    -- 12n. Regression (#278 Finding #2a): borderline `while` with multi-insn cond
+    -- where BC_LOOP fits (<=32767) while backward end_jmp overflows (<-32768).
+    do
+      local src = table.concat({
+        "local lim, heavy = ...",
+        "local x, it, a, b = 0, 0, 1, 2",
+        "while (it + a - a + b - b) < lim and (it >= 0) and (lim > 0) do",
+        "  it = it + 1",
+        "  if heavy then " .. rep_add(32762) .. " end",
+        "  x = x + 1",
+        "end",
+        "return it, x",
+      }, "\n")
+      check_all_modes(src, function(fn, tag)
+        local it, x = fn(0, false); assert(it == 0 and x == 0, tag .. " 0-trip")
+        it, x = fn(2, true); assert(it == 2 and x == 2 * 32762 + 2, tag .. " heavy")
+        it, x = fn(80, false); assert(it == 80 and x == 80, tag .. " hot")
+      end, "3z_border_while_2a")
+    end
+
+    -- 12o. Regression (#278 Finding #2b): short hot `while`/`repeat` whose
+    -- after_loop lands right on Step B anchor pos=24000 inside an outer wide `if`.
+    do
+      for _, pad in ipairs({23985, 23990, 23995}) do
+        local src = table.concat({
+          "local outer, heavy, n = ...",
+          "local x, s = 0, 0",
+          "if outer then",
+          "  if heavy then " .. rep_add(pad) .. " end",
+          "  local i = 0; while i < n do i = i + 1; s = s + i end",
+          "  local j = 0; repeat j = j + 1; s = s + j until j >= n",
+          "  if heavy then " .. rep_add(22000) .. " end",
+          "end",
+          "return x, s",
+        }, "\n")
+        check_all_modes(src, function(fn, tag)
+          local x, s = fn(false, false, 80); assert(x == 0 and s == 0, tag .. " skip")
+          x, s = fn(true, false, 80); assert(x == 0 and s == 6480, tag .. " hot")
+          x, s = fn(true, true, 5); assert(x == pad + 22000 and s == 30, tag .. " heavy")
+        end, "3z_anchor_while_2b_" .. pad)
+      end
+    end
+  end
 end
 
 print("CONFORMANCE_EDGE_CASES_OK")

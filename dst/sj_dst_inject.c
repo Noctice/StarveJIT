@@ -43,6 +43,7 @@
 #include "lualib.h"
 #include "luajit.h"
 #include "sj_dst_bindings.h"
+#include "sj_dst_plugins.h"
 #include "sj_dst_opt_linux.h"
 #include "sj_reporter_linux.h"
 
@@ -314,6 +315,9 @@ static void sj_dst_openlibs(lua_State *L)
   lua_pushcfunction(L, dst_open_os);
   lua_pushliteral(L, LUA_OSLIBNAME);
   lua_call(L, 1, 0);
+
+  /* Dedicated Server defaults to plugins OFF unless STARVEJIT_DST_PLUGINS=1. */
+  sj_dst_plugins_init(L, 0, NULL);
 
   {
     const char *jit_env = getenv("STARVEJIT_DST_JIT");

@@ -48,6 +48,7 @@
 #include "lualib.h"
 #include "luajit.h"
 #include "sj_dst_bindings.h"
+#include "sj_dst_plugins.h"
 #include "sj_dst_opt_win64.h"
 #include "sj_dst_opt_win64_server.h"
 #include "dbghelp_proxy.h"
@@ -206,6 +207,11 @@ static void sj_log(const char *fmt, ...)
       fclose(fp);
     }
   }
+}
+
+static void sj_plugin_log_cb(const char *msg)
+{
+  sj_log("%s", msg);
 }
 
 static int sj_env_is_true(const char *name)
@@ -523,6 +529,8 @@ static void sj_dst_openlibs(lua_State *L)
   lua_pushcfunction(L, dst_open_os);
   lua_pushliteral(L, LUA_OSLIBNAME);
   lua_call(L, 1, 0);
+
+  sj_dst_plugins_init(L, g_profile ? g_profile->is_client : 0, sj_plugin_log_cb);
 
   if (jit_env && strcmp(jit_env, "0") == 0) {
     luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF);

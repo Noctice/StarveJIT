@@ -3387,13 +3387,13 @@ def run_verification_for_rev(
             lin_calls,
             [("linux_srv", bin_lin, False)],
         )
-        # Bonus: check VM CCI_NOFPRCLOBBER symbols present in dbghelp.dll & libstarvejit_dst.so
-        vm_nofpr_syms = [
-            "lj_str_cmp", "sj_tab_mark_oop_inst_jit",
-            "lj_carith_divi64", "lj_carith_divu64", "lj_carith_modi64",
-            "lj_carith_modu64", "lj_carith_powi64", "lj_carith_powu64",
-            "lj_vm_errno",
-        ]
+        # Bonus: check all VM CCI_NOFPRCLOBBER symbols declared in vm/src/lj_ircall.h
+        ircall_h = read_repo_file(repo, "vm/src/lj_ircall.h", git_rev)
+        vm_nofpr_syms = re.findall(
+            r"^\s*_\([^,]+,\s*([A-Za-z0-9_]+),[^\n]*\bCCI_NOFPRCLOBBER\b",
+            ircall_h,
+            re.M,
+        )
         b_vm_dll = run_check_b(
             dll_img,
             {s: [f"VM:{s}"] for s in vm_nofpr_syms if s in dll_img.sym_to_rva},

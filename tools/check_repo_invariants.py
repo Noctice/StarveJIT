@@ -109,6 +109,7 @@ def check_versions(errors):
         ("vm/src/jit/vmdef.lua", r'version == "StarveJIT ([^"]+)"', False),
         ("dst/sj_reporter_linux.h", r'(?m)^#define\s+SJ_ENGINE_VERSION\s+"([^"]+)"', True),
         ("dst/sj_reporter_win64.h", r'(?m)^#define\s+SJ_ENGINE_VERSION\s+"([^"]+)"', True),
+        ("dst/sj_dst_plugins.c", r'(?m)^#define\s+SJ_ENGINE_VERSION\s+"([^"]+)"', True),
         ("dst/starvejit-dst-win64-diagnose.bat", r"sentry_client=starvejit-diagnose/(\d+\.\d+\.\d+)", True),
         ("dst/starvejit-dst-win64-diagnose.bat", r'"release":"starvejit@(\d+\.\d+\.\d+)"', True),
         ("dst/starvejit-dst-win64-diagnose.bat", r"(?m)^\$SJ_RELEASE\s*=\s*'(\d+\.\d+\.\d+)'", True),

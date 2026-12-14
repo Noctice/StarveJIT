@@ -206,7 +206,7 @@ def test_win64_gather():
                              ("test_r13_core_fast_c", "R13_CORE_FAST_C_OK")):
             exe = os.path.join(td, name + ".exe")
             run([WIN64_CC, "-O2", "-fno-strict-aliasing", "-DSTARVEJIT=1",
-                 "-DLUAJIT_DISABLE_FFI", "-I" + os.path.join(ROOT, "vm", "src"),
+                 "-I" + os.path.join(ROOT, "vm", "src"),
                  "-I" + os.path.join(ROOT, "dst"),
                  os.path.join(ROOT, "tests", "c_api", name + ".c"),
                  os.path.join(ROOT, "lib", "libstarvejit_win64.a"),

@@ -12,7 +12,7 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-Current release: **v1.1.8** · Supported build: **DST Build 765779 (64-bit)** — Windows (Client & Self-Hosted), Linux / Steam Deck (Proton), and Linux Dedicated Servers.
+Current release: **v1.2.0** · Supported build: **DST Build 765779 (64-bit)** — Windows (Client & Self-Hosted), Linux / Steam Deck (Proton), and Linux Dedicated Servers.
 
 ## Performance Comparison
 
@@ -36,7 +36,8 @@ Tested builds (all default settings): Vanilla DST (Build 765779), HyperCore Serv
 
 ## Compatibility
 
-- **Encrypted & large mods**: Supports encrypted and obfuscated mods out of the box, as well as large content mods.
+- **Encrypted & large mods**: Supports encrypted, obfuscated, and giant content mods (such as *Tropical Experience*) out of the box.
+- **DontStarveLuaJIT2 plugin compatibility**: Client-side drop-in support for popular DLJ2 plugins (such as *Fast Loading*, *Chinese IME Compat*, *DST Animation Interpolation*, and *FmodLimit*; off by default on dedicated servers, configurable via `STARVEJIT_DST_PLUGINS=0|1`).
 - **Saves & worldgen**: Same world generation and save format as Vanilla; safe to install or remove at any time.
 - **Client & self-hosted**: Client-only companion mod — teammates do not need to subscribe. A single install covers both the Client and Self-Hosted worlds (Master + Caves).
 - **Non-destructive & update-safe**: Does not modify game executables; automatically falls back to Vanilla after DST updates until a matching build is released.

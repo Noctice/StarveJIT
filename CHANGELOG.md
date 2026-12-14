@@ -2,6 +2,20 @@
 
 All notable changes to **StarveJIT** will be documented in this file.
 
+## [1.2.0] - 2026-12-15
+
+`DontStarveLuaJIT2` 3.6.x plugin ecosystem compatibility (Layer 1 + Layer 2), DST Lua 5.1 long-jump parity for giant mods (`STARVEJIT-3Z`), and Verifier #3 strict hardening for **Don't Starve Together Build `765779` (64-bit)**.
+
+- **Upgrade note**: Recommended for all users — unlocks drop-in compatibility with popular `DontStarveLuaJIT2` plugins and fixes giant content mods such as *Tropical Experience* (`workshop-1505270912`). Quit DST and run the updated `install_windows.bat` (or `bash install_proton.sh` / `bash install_linux.sh --server`) to overwrite in place; no need to uninstall first.
+- **`DontStarveLuaJIT2` 3.6.x Plugin Compatibility — Layer 1 + Layer 2 (`dst/sj_dst_plugins.{c,h}`, `dst/sj_dst_inject*.c`, `vm/src/`)**:
+  - **Isolated Private-Registry Runtime Surface (Layer 1):** Exposes `ffi`, `bit`, `jit`, `table.new`, `table.clear`, and `string.buffer` strictly inside the private plugin registry with **zero `_G` / `package.loaded` / `package.preload` leakage** into ordinary DST or mod Lua scripts (preserving strict Lua 5.1 stealth parity).
+  - **Plugin Host (Layer 2):** Loads Workshop `plugin.json` / `plugin_main.lua` plugins with `ctx`, `io2`, and `DS_LUAJIT_get_workshop_dir` support; enabled by default on Client and disabled by default on Dedicated Servers (configurable via `STARVEJIT_DST_PLUGINS=0|1`).
+  - **Runtime Safety & Compatibility:** Added `WorldGen` thread guard (0-dispatch on worldgen states) and Tier-1 MJIT `LJ_TCDATA` equality & GC root safety — unlocking ~98% of the `DontStarveLuaJIT2` plugin ecosystem including *快速加载* (`3833494568`), *中文输入法兼容* (`3809326873`), *DST动画补帧* (`3844633071`), and *FmodLimit* (`3850992122`), while gracefully skipping incompatible plugins (*无卡顿加载* `3809121160`).
+- **DST Lua 5.1 Long-Jump Parity (`STARVEJIT-3Z`, `vm/src/lj_parse.c`, `vm/src/sj_luac51.c`)**:
+  - Implemented exact overflow-triggered Jump-Island relaxation in both the source parser (`lj_parse.c`) and the `\x1bLuaQ` bytecode transpiler (`sj_luac51.c`) with **zero overhead on normal functions**, resolving `control structure too long` / jump-offset overflow failures in giant mods such as *Tropical Experience* (`workshop-1505270912`).
+- **Verifier #3 Strict Hardening (`vm/src/lj_ircall.h`, `tools/verify_bin_cfg.py`)**:
+  - Cleared `CCI_NOFPRCLOBBER` on `lj_vm_errno` under `#ifdef STARVEJIT` (Win64 calls external `msvcrt.dll!_errno`, which is not guaranteed XMM-pure) and upgraded `tools/verify_bin_cfg.py` to parse `CCI_NOFPRCLOBBER` entries directly from `vm/src/lj_ircall.h` (`--require-dst --strict` 100% clean across all 5 binaries).
+
 ## [1.1.8] - 2026-12-14
 
 PUC-Rio Lua 5.1 `load(reader)` parity & unwind-safe streaming `.luac` loader fix, plus dedicated-server crash-reporter deduplication for **Don't Starve Together Build `765779` (64-bit)**.

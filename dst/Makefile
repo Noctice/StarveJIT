@@ -15,8 +15,9 @@ WIN64_LIB_A := $(LIB_DIR)/libstarvejit_win64.a
 WIN64_DIR := win64_out
 WIN64_DLL := $(WIN64_DIR)/dbghelp.dll
 
-LINUX_OBJS := sj_dst_bindings.o sj_dst_opt_linux.o sj_dst_inject.o
-WIN64_C_OBJS := $(WIN64_DIR)/sj_dst_bindings_win64.o $(WIN64_DIR)/sj_dst_inject_win64.o \
+LINUX_OBJS := sj_dst_bindings.o sj_dst_plugins.o sj_dst_opt_linux.o sj_dst_inject.o
+WIN64_C_OBJS := $(WIN64_DIR)/sj_dst_bindings_win64.o $(WIN64_DIR)/sj_dst_plugins_win64.o \
+	$(WIN64_DIR)/sj_dst_inject_win64.o \
 	$(WIN64_DIR)/sj_dst_opt_win64.o $(WIN64_DIR)/sj_dst_opt_win64_server.o
 DEPS := $(LINUX_OBJS:.o=.d) $(WIN64_C_OBJS:.o=.d)
 
@@ -27,16 +28,19 @@ all: libstarvejit_dst_bindings.a libstarvejit_dst.so reporter-linux
 sj_dst_bindings.o: sj_dst_bindings.c sj_dst_bindings.h
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
+sj_dst_plugins.o: sj_dst_plugins.c sj_dst_plugins.h $(ROOT)/workshop/modinfo.lua
+	$(CC) $(CFLAGS) $(DEPFLAGS) $(VERSION_FLAGS) -c -o $@ $<
+
 sj_dst_opt_linux.o: sj_dst_opt_linux.c sj_dst_opt_linux.h sj_dst_guid.h
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
-sj_dst_inject.o: sj_dst_inject.c sj_dst_bindings.h sj_dst_opt_linux.h sj_reporter_linux.h sj_linux_crash.h sj_telemetry_vm.h sj_telemetry.h $(ROOT)/workshop/modinfo.lua
+sj_dst_inject.o: sj_dst_inject.c sj_dst_bindings.h sj_dst_plugins.h sj_dst_opt_linux.h sj_reporter_linux.h sj_linux_crash.h sj_telemetry_vm.h sj_telemetry.h $(ROOT)/workshop/modinfo.lua
 	$(CC) $(CFLAGS) $(DEPFLAGS) $(VERSION_FLAGS) -c -o $@ $<
 
 libstarvejit_dst_bindings.a: sj_dst_bindings.o
 	ar rcs $@ $^
 
-libstarvejit_dst.so: sj_dst_inject.o sj_dst_bindings.o sj_dst_opt_linux.o
+libstarvejit_dst.so: sj_dst_inject.o sj_dst_bindings.o sj_dst_plugins.o sj_dst_opt_linux.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 win64: $(WIN64_DLL) reporter-win64
@@ -47,7 +51,10 @@ $(WIN64_DIR):
 $(WIN64_DIR)/sj_dst_bindings_win64.o: sj_dst_bindings.c sj_dst_bindings.h | $(WIN64_DIR)
 	$(WIN64_CC) $(WIN64_CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
-$(WIN64_DIR)/sj_dst_inject_win64.o: sj_dst_inject_win64.c sj_dst_bindings.h sj_dst_opt_win64.h sj_dst_opt_win64_server.h dbghelp_proxy.h sj_reporter_win64.h sj_win_crash.h sj_telemetry_vm.h sj_telemetry.h $(ROOT)/workshop/modinfo.lua | $(WIN64_DIR)
+$(WIN64_DIR)/sj_dst_plugins_win64.o: sj_dst_plugins.c sj_dst_plugins.h $(ROOT)/workshop/modinfo.lua | $(WIN64_DIR)
+	$(WIN64_CC) $(WIN64_CFLAGS) $(DEPFLAGS) $(VERSION_FLAGS) -c -o $@ $<
+
+$(WIN64_DIR)/sj_dst_inject_win64.o: sj_dst_inject_win64.c sj_dst_bindings.h sj_dst_plugins.h sj_dst_opt_win64.h sj_dst_opt_win64_server.h dbghelp_proxy.h sj_reporter_win64.h sj_win_crash.h sj_telemetry_vm.h sj_telemetry.h $(ROOT)/workshop/modinfo.lua | $(WIN64_DIR)
 	$(WIN64_CC) $(WIN64_CFLAGS) $(DEPFLAGS) $(VERSION_FLAGS) -c -o $@ $<
 
 $(WIN64_DIR)/sj_dst_opt_win64.o: sj_dst_opt_win64.c sj_dst_opt_win64.h sj_dst_opt_win64_server.h | $(WIN64_DIR)
@@ -59,12 +66,13 @@ $(WIN64_DIR)/sj_dst_opt_win64_server.o: sj_dst_opt_win64_server.c sj_dst_opt_win
 $(WIN64_DIR)/dbghelp_proxy_win64.o: dbghelp_proxy.S | $(WIN64_DIR)
 	$(WIN64_CC) -c -o $@ $<
 
-$(WIN64_DLL): Makefile $(WIN64_DIR)/sj_dst_inject_win64.o $(WIN64_DIR)/sj_dst_opt_win64.o $(WIN64_DIR)/sj_dst_opt_win64_server.o $(WIN64_DIR)/sj_dst_bindings_win64.o $(WIN64_DIR)/dbghelp_proxy_win64.o dbghelp.def $(WIN64_LIB_A)
+$(WIN64_DLL): Makefile $(WIN64_DIR)/sj_dst_inject_win64.o $(WIN64_DIR)/sj_dst_opt_win64.o $(WIN64_DIR)/sj_dst_opt_win64_server.o $(WIN64_DIR)/sj_dst_bindings_win64.o $(WIN64_DIR)/sj_dst_plugins_win64.o $(WIN64_DIR)/dbghelp_proxy_win64.o dbghelp.def $(WIN64_LIB_A)
 	$(WIN64_CC) -shared -o $@ \
 		$(WIN64_DIR)/sj_dst_inject_win64.o \
 		$(WIN64_DIR)/sj_dst_opt_win64.o \
 		$(WIN64_DIR)/sj_dst_opt_win64_server.o \
 		$(WIN64_DIR)/sj_dst_bindings_win64.o \
+		$(WIN64_DIR)/sj_dst_plugins_win64.o \
 		$(WIN64_DIR)/dbghelp_proxy_win64.o \
 		dbghelp.def \
 		$(WIN64_LIB_A) \

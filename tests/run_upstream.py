@@ -3,7 +3,7 @@
 
 Runs the vendored official LuaJIT/LuaJIT-test-cleanup suite
 (tests/upstream/luajit/) against ./bin/starvejit with:
-  - -ffi (StarveJIT intentionally disables FFI: -DLUAJIT_DISABLE_FFI)
+  - -ffi (StarveJIT isolates FFI to explicit DST plugins only; never exposed to _G / package.preload / standalone Lua)
   - A minimal runner-only Lua shim aliasing `jit = starvejit` (plus
     jit.opt / jit.util / jit.profile) for tests that inspect `jit.*`,
     without modifying any vendored upstream test file.
@@ -53,7 +53,7 @@ MISC_SKIPS = {
     "misc/lightud.lua":
         "Requires optional native C test module `ctest.so` (not built in standalone suite).",
     "misc/tonumber_scan.lua":
-        "Requires FFI (`require('ffi')` and 64-bit ULL literals); StarveJIT builds with -DLUAJIT_DISABLE_FFI.",
+        "Requires global FFI (`require('ffi')` and 64-bit ULL literals); StarveJIT isolates FFI and LL/ULL/i literals to DST plugin imports only.",
     "misc/hook_record.lua":
         "StarveJIT intentionally suppresses JIT recording (DISPMODE_JIT) while any debug.sethook mask is active for 100% Lua 5.1 hook fidelity.",
 }

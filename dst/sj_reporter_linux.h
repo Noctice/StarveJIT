@@ -29,7 +29,7 @@
 #include "sj_telemetry.h"
 
 #ifndef SJ_ENGINE_VERSION
-#define SJ_ENGINE_VERSION "1.1.8"
+#define SJ_ENGINE_VERSION "1.2.0"
 #endif
 
 #include "sj_dst_opt_linux.h"

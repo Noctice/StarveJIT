@@ -15,11 +15,11 @@ STARVEJIT_WIN64_EXE := $(BIN_DIR)/starvejit.exe
 STARVEJIT_WIN64_A := $(LIB_DIR)/libstarvejit_win64.a
 STARVEJIT_WIN64_DLL := $(LIB_DIR)/win64/dbghelp.dll
 
-VM_XCFLAGS ?= -DLUAJIT_DISABLE_FFI -DSTARVEJIT=1
+VM_XCFLAGS ?= -DSTARVEJIT=1
 VERIFIER_DIR := $(ROOT)/build/verifier
 VERIFIER_BIN := $(VERIFIER_DIR)/starvejit
 VERIFIER_A := $(VERIFIER_DIR)/libstarvejit.a
-VERIFIER_XCFLAGS ?= -DLUAJIT_USE_SYSMALLOC -DLUAJIT_DISABLE_FFI -DSTARVEJIT=1 -DLUA_USE_ASSERT -DSJ_VERIFIER=1 -g
+VERIFIER_XCFLAGS ?= -DLUAJIT_USE_SYSMALLOC -DSTARVEJIT=1 -DLUA_USE_ASSERT -DSJ_VERIFIER=1 -g
 FUZZ_COUNT ?= 500
 FUZZ_SEED ?= 1
 WIN64_CROSS ?= x86_64-w64-mingw32-
@@ -166,14 +166,14 @@ test-dst-opt: vm
 	@bash -euo pipefail -c ' \
 		td=$$(mktemp -d "$${TMPDIR:-/tmp}/sj_dst_opt_test_XXXXXX"); \
 		trap "rm -rf \"$$td\"" EXIT; \
-		gcc -O2 -fno-strict-aliasing -DSTARVEJIT=1 -DSTARVEJIT_OPT_UNIT_TEST=1 -DLUAJIT_DISABLE_FFI \
+		gcc -O2 -fno-strict-aliasing -DSTARVEJIT=1 -DSTARVEJIT_OPT_UNIT_TEST=1 \
 			-I"$(VM_DIR)" -I"$(DST_DIR)" -c "$(DST_DIR)/sj_dst_opt_linux.c" -o "$$td/opt_linux.o"; \
 		gcc -O2 -I"$(VM_DIR)" -I"$(DST_DIR)" "$(ROOT)/tests/c_api/test_dst_opt_win64_r12.c" -lm -o "$$td/test_win64_r12"; \
 		STARVEJIT_REPORTS=0 "$$td/test_win64_r12"; \
 		cnt=1; \
 		for src in "$(ROOT)"/tests/c_api/test_dst_opt_linux_r*.c; do \
 			base=$$(basename "$$src" .c); \
-			gcc -O2 -fno-strict-aliasing -DSTARVEJIT=1 -DSTARVEJIT_OPT_UNIT_TEST=1 -DLUAJIT_DISABLE_FFI \
+			gcc -O2 -fno-strict-aliasing -DSTARVEJIT=1 -DSTARVEJIT_OPT_UNIT_TEST=1 \
 				-I"$(VM_DIR)" -I"$(DST_DIR)" "$$src" "$$td/opt_linux.o" "$(STARVEJIT_A)" -lm -ldl -o "$$td/$$base"; \
 			STARVEJIT_REPORTS=0 "$$td/$$base" >/dev/null; \
 			cnt=$$((cnt+1)); \

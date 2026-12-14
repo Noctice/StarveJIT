@@ -1,6 +1,6 @@
 # StarveJIT Agent & Contributor Guide
 
-**StarveJIT** (`v1.1.8`, targeting **Don't Starve Together Build `765779` 64-bit**) is a LuaJIT 2.1–based Lua 5.1 runtime, native DST C++ engine optimizer, and out-of-process crash reporter for Linux x86-64 Dedicated Servers and Windows x86-64 / Proton Clients & Servers.
+**StarveJIT** (`v1.2.0`, targeting **Don't Starve Together Build `765779` 64-bit**) is a LuaJIT 2.1–based Lua 5.1 runtime, native DST C++ engine optimizer, and out-of-process crash reporter for Linux x86-64 Dedicated Servers and Windows x86-64 / Proton Clients & Servers.
 
 For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQUIREMENTS.md).
 
@@ -16,7 +16,7 @@ For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQ
 | `dst/sj_dst_inject_win64.c` | Win64 `dbghelp.dll` lazy-forwarding proxy (`dbghelp_proxy.S`, `dbghelp.def`) + PE header check + 111 Lua C-API detours for **both** Client and Server EXEs. | 964 LOC |
 | `dst/sj_dst_opt_win64_server.c` | **Unified Dual-Profile Win64 Engine** (runs on **BOTH** `dontstarve_steam_x64.exe` Client/Self-Hosted/DSA **and** `dontstarve_dedicated_server_nullrenderer_x64.exe` — despite the `*_server.c` filename!). Uses `dst/sj_dst_win64_rvas.h` (1.2k LOC). | **13.2k LOC** (251 Direct-Bridge leaves, Opt 64A guarded). |
 | `dst/sj_dst_opt_win64.c` | Win64 **Client-exclusive** hooks only: Opt 3 (`NetPace` + `PhysDefer`), Opt 7 (BloomCull), Opt 8 (GLES2 UniformCache + BoneTrim). Inline client RVAs live here. | 3.2k LOC |
-| `dst/sj_dst_bindings.c`, `sj_dst_guid.h` | Shared DST C bindings & fast GUID lookup helper. | Clean shared helpers. |
+| `dst/sj_dst_bindings.c`, `sj_dst_guid.h`, `sj_dst_plugins.c` | Shared DST C bindings, fast GUID lookup helper, and DontStarveLuaJIT2 3.6.x isolated Lua plugin host (`plugin.json`/`plugin_main.lua`, client ON / server OFF via `STARVEJIT_DST_PLUGINS`). | Clean shared helpers & plugin host. |
 | `dst/reporter/`, `dst/sj_reporter_*.h`, `dst/sj_*_crash.h` | Out-of-process C++17 Sentry crash reporter (`starvejit-reporter` / `StarveJITReporter.exe`), signal/VEH recorders, and shared telemetry (`sj_telemetry.h`). | 3.1k LOC across 10 modular files. |
 | `dst/starvejit-dst-win64-{install,uninstall,diagnose}.bat` | Native Windows installers and 2.2k LOC polyglot `.bat` + PowerShell diagnostic tool (`diagnose_windows.bat`). | Strict encoding rules (see §2.7). |
 | `tools/` | `verify_win64_rvas.py`, `verify_bin_cfg.py`, `check_repo_invariants.py`, `publish_workshop.py`, `stage_reporter.sh`, `package_release.sh`, `package_workshop.sh`, `build_pgo.sh`, `install.{sh,ps1}`, `sjprof.py`, `sjcode.py`. | Release, Workshop, RVA, binary CFG & profiler tooling. |

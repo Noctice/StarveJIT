@@ -137,6 +137,14 @@ do
   assert(not ok_j and not tostring(err_j):lower():find("luajit", 1, true))
   local ok_f, err_f = pcall(require, "ffi")
   assert(not ok_f and not tostring(err_f):lower():find("luajit", 1, true))
+  -- Isolated FFI lexer gate: 64-bit LL/ULL and imaginary literals must remain
+  -- Lua 5.1 syntax errors outside plugin imports even when LJ_HASFFI=1.
+  local fn_ll, err_ll = loadstring("return 1LL")
+  assert(fn_ll == nil and type(err_ll) == "string", "1LL literal leaked outside plugin import")
+  local fn_ull, err_ull = loadstring("return 1ULL")
+  assert(fn_ull == nil and type(err_ull) == "string", "1ULL literal leaked outside plugin import")
+  local fn_img, err_img = loadstring("return 1i")
+  assert(fn_img == nil and type(err_img) == "string", "1i literal leaked outside plugin import")
 end
 
 -- =========================================================================

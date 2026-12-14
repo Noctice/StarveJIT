@@ -1,7 +1,7 @@
 [h1]StarveJIT[/h1]
 
-A high-performance engine replacement for [i]Don't Starve Together[/i] — dramatically higher frame rates, lower frame spikes, and broad mod compatibility.
-Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.1.8[/b]
+A high-performance engine replacement for [i]Don't Starve Together[/i] — dramatically higher frame rates, lower frame spikes, broad encrypted/giant mod compatibility, and drop-in LuaJIT plugin support.
+Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.0[/b]
 
 [h2]Performance Comparison[/h2]
 Sustained stress test: 1,504 persistent active entities on screen (781 invincible multi-faction fighting mobs, 50 continuously firing Houndius Shootius turrets, 38 powered Winona's Catapults, 375 active critters, and 50 Scaled Furnaces plus bushes/flowers — zero extinguishing, zero freezing, zero deaths). 10s warmup followed by 20s pure steady-state recording using the same probe script (median of 3 runs):
@@ -69,7 +69,8 @@ Tested builds (all default settings): Vanilla DST (Build 765779), HyperCore Serv
 
 [h2]Compatibility[/h2]
 [list]
-[*]Supports encrypted and obfuscated mods out of the box, as well as large content mods.
+[*]Supports encrypted, obfuscated, and giant content mods (such as [i]Tropical Experience[/i]) out of the box.
+[*]Drop-in client compatibility with popular DontStarveLuaJIT2 plugins — including Fast Loading, Chinese IME Compat, DST Animation Interpolation, and FmodLimit (off by default on dedicated servers; configurable via [b]STARVEJIT_DST_PLUGINS=0|1[/b]).
 [*]Same world generation and save format as Vanilla; safe to install or remove at any time.
 [*]Client-only companion mod — teammates do not need to subscribe. A single install covers both the Client and Self-Hosted worlds (Master + Caves).
 [*]Does not modify game executables; automatically falls back to Vanilla after game updates until a matching build is released.
@@ -89,6 +90,11 @@ Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, m
 Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md]docs/windows-crash-reporting.md[/url]
 
 [h2]Recent Updates[/h2]
+[b]v1.2.0[/b] — 2026-12-15
+[list]
+[*]Added drop-in compatibility for popular DontStarveLuaJIT2 plugins on the client (including Fast Loading, Chinese IME Compat, DST Animation Interpolation, and FmodLimit) while keeping regular mod environments cleanly isolated and safely skipping incompatible plugins or worldgen threads (toggle via [b]STARVEJIT_DST_PLUGINS=0|1[/b]).
+[*]Fixed script-size load limits on giant content mods such as [i]Tropical Experience[/i] with zero overhead on normal mods.
+[/list]
 [b]v1.1.8[/b] — 2026-12-14
 [list]
 [*]Fixed hangs and high memory usage when loading encrypted mods such as Xuaner, as well as intermittent load failures in heavily modded setups (such as Info Card), further tightening parity with Vanilla DST's Lua 5.1 engine.
@@ -101,14 +107,7 @@ Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/d
 [/list]
 [b]v1.1.6[/b] — 2026-12-14
 [list]
-[*]Fixed sporadic Windows crashes around follower visuals and entity state changes, improving heavy-mod multiplayer stability.
-[*]Fixed compatibility with deeply nested encrypted mods (such as Info Card) and preserved full Lua error tracebacks on deep recursion.
-[*]Improved Windows crash report accuracy by attaching custom save-directory logs and ignoring unloaded third-party plugins.
-[/list]
-[b]v1.1.5[/b] — 2026-12-14
-[list]
-[*]Fixed random Windows crashes and intermittent startup errors in encrypted mods.
-[*]Fixed rare missed physics, pathfinding, and sleep callbacks, and improved crash report diagnostics.
+[*]Fixed sporadic Windows crashes around follower visuals and entity state changes, fixed deeply nested encrypted mods (such as Info Card), and improved Windows crash report accuracy.
 [/list]
 For earlier releases and full technical details, see [url=https://github.com/f1sherb0y/StarveJIT/blob/main/CHANGELOG.md]CHANGELOG.md[/url].
 
