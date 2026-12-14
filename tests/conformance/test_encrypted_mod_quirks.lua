@@ -1899,4 +1899,336 @@ local function test_tailcall_depth_parity_s0101()
 end
 test_tailcall_depth_parity_s0101()
 
+-- =========================================================================
+-- 12. STARVEJIT-3J: load(reader) PUC-Rio Lua 5.1 reader & "c" hook parity
+--     (workshop-3014076942 obfuscator B==5 empty-reader probe + stateful
+--     empty-then-chunk readers + on-demand \x1bLuaQ bytecode streaming)
+-- =========================================================================
+local function test_load_reader_lua51_parity_3j()
+  local function probe(chunks, expect_rcalls, expect_hcalls, expect_ok, expect_val)
+    local rcalls, hcalls = 0, 0
+    local function reader()
+      rcalls = rcalls + 1
+      return chunks[rcalls]
+    end
+    local function hook()
+      hcalls = hcalls + 1
+    end
+    debug.sethook(hook, "c")
+    local fn, err = load(reader)
+    debug.sethook()
+    assert(rcalls == expect_rcalls,
+           string.format("load reader rcalls mismatch: got %d expected %d (err=%s)",
+                         rcalls, expect_rcalls, tostring(err)))
+    if expect_hcalls ~= nil then
+      assert(hcalls == expect_hcalls,
+             string.format("load reader hcalls mismatch: got %d expected %d",
+                           hcalls, expect_hcalls))
+    end
+    if expect_ok then
+      assert(type(fn) == "function", "expected compiled chunk, got err=" .. tostring(err))
+      local v = fn()
+      assert(v == expect_val,
+             string.format("load reader result mismatch: got %s expected %s",
+                           tostring(v), tostring(expect_val)))
+    else
+      assert(fn == nil, "expected load failure, got function")
+      if expect_val then
+        assert(tostring(err):find(expect_val, 1, true),
+               "unexpected load error: " .. tostring(err))
+      end
+    end
+  end
+
+  -- Empty / immediate-EOF readers: PUC-Rio Lua 5.1 calls reader TWICE
+  -- (luaZ_lookahead -> EOZ, then luaX_setinput -> next -> luaZ_fill -> EOZ).
+  -- Call hook count inside debug.sethook(hook, "c"): load + 2*reader + sethook = 4.
+  probe({ nil }, 2, 4, true, nil)
+  probe({ "" }, 2, 4, true, nil)
+  probe({ "   \n  ", nil }, 2, 4, true, nil)
+  probe({ "return 1", nil }, 2, 4, true, 1)
+  probe({ "ret", "urn ", "42", nil }, 4, 6, true, 42)
+  probe({ "-- comment only", nil }, 2, 4, true, nil)
+  probe({ "return 1", "", "return 2" }, 2, 4, true, 1)
+
+  -- Stateful empty-then-nonempty readers: call #1 returns nil/"" (lookahead EOZ),
+  -- call #2 returns real text chunk (parsed in text mode!), call #3 returns nil.
+  probe({ "", "return 9", nil }, 3, 5, true, 9)
+  probe({ nil, "return 1", nil }, 3, 5, true, 1)
+  -- Double empty/nil stops at 2 calls without invoking call #3.
+  probe({ "", "", "return 2" }, 2, 4, true, nil)
+  probe({ nil, nil, "return 3" }, 2, 4, true, nil)
+
+  -- Non-string / number / throwing readers
+  probe({ 123, nil }, 2, 4, false, "unexpected symbol")
+  probe({ {}, nil }, 1, nil, false, "reader function must return a string")
+  do
+    local rcalls = 0
+    local function bad_reader()
+      rcalls = rcalls + 1
+      error("boom_3j")
+    end
+    local fn, err = load(bad_reader)
+    assert(fn == nil and rcalls == 1 and tostring(err):find("boom_3j", 1, true),
+           "throwing reader mismatch: rcalls=" .. rcalls .. " err=" .. tostring(err))
+  end
+
+  -- Bytecode (\x1bLuaQ) streaming: on-demand reader matches PUC-Rio luaU_undump
+  -- (never calls reader past end of dump; infinite bytecode reader completes in 1 call).
+  local bc = string.dump(function() return 7 end)
+  probe({ bc, nil }, 1, 3, true, 7)
+  probe({ bc:sub(1, 1), bc:sub(2), nil }, 2, 4, true, 7)
+  -- Split-header cases where bcread_want(ls, 3) buffers into ls->sb before sj_luac51_read:
+  probe({ bc:sub(1, 2), bc:sub(3), nil }, 2, 4, true, 7)
+  probe({ bc:sub(1, 3), bc:sub(4), nil }, 2, 4, true, 7)
+  probe({ bc:sub(1, 1), bc:sub(2, 2), bc:sub(3, 3), bc:sub(4, 4), bc:sub(5), nil }, 5, 7, true, 7)
+  do
+    local n_inf = 0
+    local fn_inf, err_inf = load(function()
+      n_inf = n_inf + 1
+      assert(n_inf <= 2, "infinite bytecode reader was not stopped on demand")
+      return bc
+    end)
+    assert(type(fn_inf) == "function" and n_inf == 1 and fn_inf() == 7,
+           "infinite bytecode reader failed: n=" .. n_inf .. " err=" .. tostring(err_inf))
+  end
+  -- Stateful nil-then-bytecode: call #1 EOZ commits to text parser (never enters undump).
+  probe({ nil, bc, nil }, 2, 4, false, nil)
+
+  -- Mid-bytecode-stream throwing & non-string readers (unwind-safe cleanup of
+  -- ls->sb, L51Proto tree incl. nested children, and TrCtx chain on lj_err_throw).
+  do
+    local parts = { "local function f0() local t = {}" }
+    for i = 1, 80 do
+      parts[#parts + 1] = ("t[%d] = %q"):format(i, ("k_%03d_"):format(i) .. string.rep("a", 16))
+    end
+    parts[#parts + 1] = "return function(x) return function(y) return t[1], x + y end end end return f0()"
+    local nested_bc = string.dump(assert(loadstring(table.concat(parts, "\n"))))
+    assert(nested_bc:sub(1, 5) == "\27LuaQ", "expected Lua 5.1 bytecode dump")
+
+    -- Test cuts across header, root constants, nested child protos, and trailing debug info.
+    local cuts = { 2, 6, 16, math.floor(#nested_bc / 3), math.floor(#nested_bc * 2 / 3), #nested_bc - 10 }
+    for _, cut in ipairs(cuts) do
+      -- Mid-stream error() throw
+      local step = 0
+      local fn, err = load(function()
+        step = step + 1
+        if step == 1 then return nested_bc:sub(1, cut) end
+        error("mid_bc_boom_" .. cut)
+      end)
+      assert(fn == nil and step == 2 and tostring(err):find("mid_bc_boom_" .. cut, 1, true),
+             "mid-stream throw failed at cut=" .. cut .. ": " .. tostring(err))
+
+      -- Split header ("\27L") + mid-stream error() throw
+      if cut > 2 then
+        local s2 = 0
+        local fn2, err2 = load(function()
+          s2 = s2 + 1
+          if s2 == 1 then return nested_bc:sub(1, 2) end
+          if s2 == 2 then return nested_bc:sub(3, cut) end
+          error("split_bc_boom_" .. cut)
+        end)
+        assert(fn2 == nil and s2 == 3 and tostring(err2):find("split_bc_boom_" .. cut, 1, true),
+               "split mid-stream throw failed at cut=" .. cut .. ": " .. tostring(err2))
+      end
+
+      -- Mid-stream non-string return
+      local s3 = 0
+      local fn3, err3 = load(function()
+        s3 = s3 + 1
+        if s3 == 1 then return nested_bc:sub(1, cut) end
+        return {}
+      end)
+      assert(fn3 == nil and s3 == 2 and tostring(err3):find("reader function must return a string", 1, true),
+             "mid-stream non-string failed at cut=" .. cut .. ": " .. tostring(err3))
+    end
+
+    -- Repeated mid-stream throws must not leak C heap or Lua GC memory.
+    local prefix = nested_bc:sub(1, #nested_bc - 10)
+    local function read_rss_kb()
+      local f = io.open("/proc/self/status", "r")
+      if not f then return nil end
+      local txt = f:read("*a")
+      f:close()
+      return tonumber(txt:match("VmRSS:%s*(%d+)"))
+    end
+    for _ = 1, 20 do
+      local st = 0
+      local fn, err = load(function()
+        st = st + 1
+        if st == 1 then return prefix end
+        error("leak_warmup")
+      end)
+      assert(fn == nil and tostring(err):find("leak_warmup", 1, true))
+    end
+    collectgarbage("collect"); collectgarbage("collect")
+    local rss0 = read_rss_kb()
+    for _ = 1, 400 do
+      local st = 0
+      local fn, err = load(function()
+        st = st + 1
+        if st == 1 then return prefix end
+        error("leak_probe_3j")
+      end)
+      assert(fn == nil and tostring(err):find("leak_probe_3j", 1, true))
+    end
+    collectgarbage("collect"); collectgarbage("collect")
+    local rss1 = read_rss_kb()
+    if rss0 and rss1 then
+      assert(rss1 - rss0 < 4096,
+             string.format("STARVEJIT-3J mid-stream throw RSS leak: %d KB -> %d KB (+%d KB)",
+                           rss0, rss1, rss1 - rss0))
+    end
+  end
+
+  -- Exact workshop-3014076942 obfuscator B==5 probe inside an outer load(reader):
+  -- Every outer chunk installs debug.sethook(y, "c") around load(empty) + debug.gethook()
+  -- and advances chunk index ONLY when B == 5 (load + reader#1 + reader#2 + gethook + sethook).
+  do
+    local payload = { "local a = 10\n", "local b = 32\n", "return a + b\n" }
+    local idx = 1
+    local guard = 0
+    local function outer_reader()
+      guard = guard + 1
+      assert(guard <= 20, "STARVEJIT-3J regression: outer_reader stuck (B ~= 5)")
+      local B = 0
+      local function y() B = B + 1 end
+      debug.sethook(y, "c")
+      load(function() return nil end)
+      local cur_h = debug.gethook()
+      debug.sethook()
+      assert(cur_h == y, "debug.gethook mismatch")
+      local chunk = payload[idx]
+      if B == 5 then
+        idx = idx + 1
+      end
+      return chunk
+    end
+    local fn, err = load(outer_reader, "=(obf_3j)")
+    assert(type(fn) == "function", "obf_3j load failed: " .. tostring(err))
+    assert(fn() == 42 and idx == 5 and guard == 4,
+           string.format("obf_3j mismatch: idx=%d guard=%d", idx, guard))
+  end
+end
+test_load_reader_lua51_parity_3j()
+
+-- =========================================================================
+-- 13. Call-hook hotcall suppression (workshop-3783735406 Chilla-VM cx:d):
+--     lj_dispatch_call() must return BC_IFUNCF/BC_IFUNCV (non-hotcounting)
+--     whenever (g->hookmask & HOOK_EVENTMASK) != 0 so repeated calls under
+--     debug.sethook(fn, "c") never decrement hotcount, compile BC_JFUNCF,
+--     or swallow call-hook events mid-probe.
+-- =========================================================================
+local function test_call_hook_hotcall_suppression_cxd()
+  local sj = rawget(_G, "starvejit")
+  local had_opt = sj and type(sj.opt) == "table" and type(sj.opt.start) == "function"
+  local had_attach = sj and type(sj.attach) == "function"
+
+  local function run_probes(tag)
+    local tbl = {}
+    for i = 1, 64 do tbl[i] = i * 3 end
+
+    local function leaf_fixed(x)
+      return tbl[x - 10950]
+    end
+    local function leaf_vararg(x, ...)
+      return tbl[x - 10950] + select("#", ...)
+    end
+    local function rec_probe(n)
+      local v = leaf_fixed(10951 + (n % 32))
+      if n <= 1 then return v end
+      return v + rec_probe(n - 1)
+    end
+
+    -- Warm up JIT traces BEFORE installing hooks (matches real DST / mod load)
+    local warm = 0
+    for i = 1, 300 do
+      warm = warm + leaf_fixed(10951 + (i % 32))
+    end
+    assert(warm > 0)
+
+    local compiled_under_hook = 0
+    local hook_active = false
+    local function on_trace(what)
+      if hook_active and (what == "start" or what == "stop") then
+        compiled_under_hook = compiled_under_hook + 1
+      end
+    end
+    if had_attach then sj.attach(on_trace, "trace") end
+
+    -- 1) High-count direct fixed-arg calls under "c" hook (well past hotloop)
+    local c1 = 0
+    hook_active = true
+    debug.sethook(function() c1 = c1 + 1 end, "c")
+    for i = 1, 400 do
+      leaf_fixed(10951 + (i % 32))
+    end
+    debug.sethook()
+    hook_active = false
+    -- PUC-Rio Lua 5.1: 400 calls to leaf_fixed + 1 call to debug.sethook() = 401
+    assert(c1 == 401,
+           string.format("[%s] fixed-arg call hook swallowed calls: got %d expected 401", tag, c1))
+
+    -- 2) High-count vararg calls (BC_FUNCV) under "c" hook
+    local c2 = 0
+    hook_active = true
+    debug.sethook(function() c2 = c2 + 1 end, "c")
+    for i = 1, 200 do
+      leaf_vararg(10951 + (i % 32), 1, 2)
+    end
+    debug.sethook()
+    hook_active = false
+    -- PUC-Rio Lua 5.1: 200 * (leaf_vararg + select) + debug.sethook() = 401
+    assert(c2 == 401,
+           string.format("[%s] vararg call hook swallowed calls: got %d expected 401", tag, c2))
+
+    -- 3) 7 consecutive Chilla-VM cx:d-style recursive call-hook probes
+    --    interleaved with hot loops that re-populate traces & hotcounts.
+    local depths = { 1, 2, 3, 5, 8, 12, 16 }
+    local got = {}
+    for p = 1, #depths do
+      -- Re-warm traces between probes so each debug.sethook("c") flushes live traces
+      local s = 0
+      for i = 1, 200 do s = s + leaf_fixed(10951 + (i % 32)) end
+      assert(s > 0)
+
+      local cnt = 0
+      hook_active = true
+      debug.sethook(function() cnt = cnt + 1 end, "c")
+      rec_probe(depths[p])
+      debug.sethook()
+      hook_active = false
+      -- PUC-Rio Lua 5.1: depths[p] * (rec_probe + leaf_fixed) + debug.sethook()
+      local expected = depths[p] * 2 + 1
+      got[p] = cnt
+      assert(cnt == expected,
+             string.format("[%s] cx:d probe #%d (depth=%d) mismatch: got %d expected %d",
+                           tag, p, depths[p], cnt, expected))
+    end
+
+    if had_attach then sj.attach(on_trace) end
+    assert(compiled_under_hook == 0,
+           string.format("[%s] JIT compiled %d trace events while debug.sethook('c') was active",
+                         tag, compiled_under_hook))
+
+    -- 4) Verify JIT resumes cleanly after debug.sethook() clears the hook
+    local after = 0
+    for i = 1, 300 do
+      after = after + leaf_fixed(10951 + (i % 32))
+    end
+    assert(after == warm)
+  end
+
+  run_probes("default")
+  if had_opt then
+    sj.opt.start("hotloop=4")
+    sj.flush()
+    local ok, err = pcall(run_probes, "hotloop=4")
+    sj.opt.start("hotloop=56")
+    sj.flush()
+    assert(ok, err)
+  end
+end
+test_call_hook_hotcall_suppression_cxd()
+
 print("CONFORMANCE_ENCRYPTED_MOD_QUIRKS_OK")

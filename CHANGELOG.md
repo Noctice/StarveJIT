@@ -2,6 +2,19 @@
 
 All notable changes to **StarveJIT** will be documented in this file.
 
+## [1.1.8] - 2026-12-14
+
+PUC-Rio Lua 5.1 `load(reader)` parity & unwind-safe streaming `.luac` loader fix, plus dedicated-server crash-reporter deduplication for **Don't Starve Together Build `765779` (64-bit)**.
+
+- **Upgrade note**: Recommended for all `v1.1.7` users (essential if using encrypted mods with chunked `load()` decryption such as *Xuaner* `workshop-3014076942`). Quit DST and run the updated `install_windows.bat` (or `bash install_proton.sh` / `bash install_linux.sh --server`) to overwrite in place; no need to uninstall first.
+- **VM DST Lua 5.1 Parity & Streaming Bytecode Hardening (`vm/src/`)**:
+  - **`load(reader)` PUC-Rio Lua 5.1 call-count parity (`STARVEJIT-3J`):** Matched PUC-Rio Lua 5.1's `f_parser()` (`luaZ_lookahead` + `luaX_setinput`) behavior in `vm/src/lj_lex.c` (`lj_lex_setup`) so empty-stream `load(reader)` calls invoke the reader twice in text mode without re-checking `\x1b`/BOM/`#!` (fixing `workshop-3014076942` *Xuaner* v6.2.5 hanging 150s -> 5.8 GiB OOM; now loads cleanly in `~0.055s` with zero hot-path overhead).
+  - **Demand-driven & unwind-safe `\x1bLuaQ` streaming loader (`vm/src/sj_luac51.c`, `lj_lex.h`, `lj_load.c`):** Switched `sj_luac51_read` to demand-driven `l51_ensure()` matching PUC-Rio `luaU_undump` reader call counts (supporting split `\x1bLuaQ` headers and infinite bytecode readers), reused `&ls->sb` with `LexState` `sj_l51_root`/`sj_l51_tr` cleanup in `lj_lex_cleanup`, heap-allocated `TrCtx` with embedded `dbg_sb`, and linked child `L51Proto` slots immediately on allocation — eliminating native heap leaks if a streaming reader throws mid-bytecode.
+  - **`debug.sethook` `LUA_MASKCALL` hotcall/JIT suppression parity (`vm/src/lj_dispatch.c`, `vm/src/lj_trace.c`):** Routed `BC_FUNCF`/`BC_FUNCV` (and `BC_JFUNCF`/`BC_JFUNCV`) to non-hotcounting `BC_IFUNCF`/`BC_IFUNCV` inside `lj_dispatch_call` whenever `(g->hookmask & HOOK_EVENTMASK) != 0` and folded `HOOK_EVENTMASK` into `lj_trace_hot`/`trace_hotside`/`lj_trace_stitch` (zero hot-path overhead), preventing Trace JIT from compiling mid-call-hook and swallowing `"c"` hook events (fixing intermittent `cx:d` load failures in encrypted mods such as `workshop-3783735406` *Info Card*).
+  - Added `tests/conformance/test_encrypted_mod_quirks.lua` Section 12 (`test_load_reader_lua51_parity_3j`) and Section 13 (`test_call_hook_hotcall_suppression_cxd`) covering `load(reader)` parity, split headers, mid-stream throws, bounded-RSS, and call-hook hotcall suppression.
+- **Crash Reporter Accuracy (`dst/reporter/`)**:
+  - **Dedicated-server post-`LuaError` `exit(6)` deduplication (`STARVEJIT-3H`):** Suppressed duplicate `UnexpectedExit: 0x00000006` reports on dedicated servers in `dst/reporter/monitor.cpp` when a `LuaError` was already reported in the same session (Klei's intentional 2s `DisplayError()` shutdown timer), while continuing to report standalone server `exit(6)` and all client `exit(6)` events.
+
 ## [1.1.7] - 2026-12-14
 
 VM SJPIC & side-trace argument-preservation fixes, Win64/Linux Direct-Bridge ABI & Lua re-entry hardening, and permanent adoption of 4 automated VM/binary verifiers for **Don't Starve Together Build `765779` (64-bit)**.

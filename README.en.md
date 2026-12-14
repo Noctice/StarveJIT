@@ -12,7 +12,7 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-Current release: **v1.1.7** · Supported build: **DST Build 765779 (64-bit)** — Windows (Client & Self-Hosted), Linux / Steam Deck (Proton), and Linux Dedicated Servers.
+Current release: **v1.1.8** · Supported build: **DST Build 765779 (64-bit)** — Windows (Client & Self-Hosted), Linux / Steam Deck (Proton), and Linux Dedicated Servers.
 
 ## Performance Comparison
 

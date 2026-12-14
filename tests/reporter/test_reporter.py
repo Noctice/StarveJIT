@@ -722,6 +722,30 @@ LUA ERROR stack traceback:
         if WINDOWS:
             self.assertEqual(e["tags"]["session"], "menu")
 
+    def test_server_exit_six_after_lua_error(self):
+        # STARVEJIT-3H: Klei dedicated server intentionally calls exit(6) 2s after
+        # DisplayError() logs a Lua error. Once LuaError was already flushed/sent,
+        # exit(6) on server must NOT emit a duplicate UnexpectedExit.
+        self.env["SJ_TEST_EXIT_CODE"] = "6"
+        try:
+            # 1. Server LuaError flushed before exit(6) -> ONLY LuaError, no UnexpectedExit.
+            events = self.run_case("exit_one", body=LUA, later="", role="server")
+            self.assertEqual([e["tags"]["fault"] for e, _ in events], ["LuaError"])
+
+            # 2. Server exit(6) WITHOUT any prior LuaError -> STILL emits UnexpectedExit: 0x6.
+            e_srv, _ = self.single("UnexpectedExit", "exit_one", body="", role="server")
+            self.assertEqual(e_srv["contexts"]["dst"]["exit_code"], "0x00000006")
+            self.assertIn("exit-00000006", e_srv["fingerprint"][1])
+
+            # 3. Client exit(6) even after LuaError -> STILL emits both LuaError and UnexpectedExit.
+            if WINDOWS:
+                events_cli = self.run_case("exit_one", body=LUA, later="", role="client")
+                self.assertEqual([e["tags"]["fault"] for e, _ in events_cli], ["LuaError", "UnexpectedExit"])
+                self.assertEqual(events_cli[1][0]["contexts"]["dst"]["exit_code"], "0x00000006")
+                self.assertIn("exit-00000006", events_cli[1][0]["fingerprint"][1])
+        finally:
+            self.env.pop("SJ_TEST_EXIT_CODE", None)
+
 
     def test_hang(self):
         e,files=self.single("GameHang","hang")

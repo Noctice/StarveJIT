@@ -256,6 +256,12 @@ static int monitor(Process &process, const fs::path &telemetry)
             if (!exited && now-terminal_since < grace) continue;
             s.finish_trace();
             uint32_t code = process.exit_code();
+#ifdef SJ_TEST_FIXTURES
+            if (exited && code == 1u) {
+                if (const char *forced = getenv("SJ_TEST_EXIT_CODE"))
+                    code = static_cast<uint32_t>(strtoul(forced, nullptr, 0));
+            }
+#endif
             if (code) s.exit_code = hexadecimal(code,8);
             process.diagnose(s, false, exited);
             auto &site = s.native;
@@ -270,7 +276,9 @@ static int monitor(Process &process, const fs::path &telemetry)
                 string msg = !site.reason.empty() ? site.reason : code ? s.exit_code : "DST crash dump";
                 emit("NativeCrash",msg,native_key(site,s.telemetry,s.role,code,msg));
             } else if (!s.pending.empty() && s.sent_lua_keys.size()<6) flush_lua();
-            else if (!s.shutting_down && !(s.teardown_done && code == 1u) && code && code!=0xc000013au) {
+            else if (!s.shutting_down && !(s.teardown_done && code == 1u) &&
+                     !(!process.client && code == 6u && !s.sent_lua_keys.empty()) &&
+                     code && code!=0xc000013au) {
                 bool active = s.ready ||
                     (s.log.empty() && s.telemetry.valid &&
                      (s.telemetry.tick_count > 10 || s.telemetry.traces_compiled > 100));
