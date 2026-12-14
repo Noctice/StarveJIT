@@ -111,15 +111,5 @@ https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
 [*]修复 Win64 下 [code]table.remove[/code] 在跨 2GB 地址空间时的寄存器破坏风险，以及 [code]SJShape[/code] 表结构下 [code]OnPhysicsWake[/code] / [code]Pathfinder:IsClear[/code] / [code]EntitySleep[/code] 等引擎快路径漏触发回调的问题（零性能损失）。
 [*]改进崩溃上报的 JIT 追踪聚类与大代码区（>8 MiB）小型转储回退，提升线上问题定位准确度。
 [/list]
-[b]v1.1.4[/b]　2026-12-14
-[list]
-[*]修复客户端短时间加载大量箱子/背包等容器时偶发 [code]container_classified.lua:10[/code] 断言报错的问题（保留延迟物理注册以维持流畅度）。
-[*]修复 Win64 下 [code]Follower:SetOffset[/code] 调用与物理直连快路径引发的崩溃，并加固 Win64 SEH 异常展开与 Lua 5.1 字符串转义/尾调用兼容（修复 [code]Status Announcements[/code] 等模组加载）。
-[*]改进崩溃上报与 [code]diagnose_windows.bat[/code] 诊断（减少重载卡顿误报、合并重复报错、支持多 Steam 库与安装日志排查），并完善 Windows / Linux / Proton 安装与回滚脚本。
-[/list]
-[b]v1.1.3[/b]　2026-12-13
-[list]
-[*]修复部分 Windows 电脑安装后游戏无法启动、没有窗口的问题，以及客户端查询实体时可能出现的崩溃。
-[*]修复中文路径和自定义 Steam 库下的安装问题。旧版用户退出游戏后，重新运行新版 [code]install_windows.bat[/code] 即可覆盖更新，无需先卸载。
-[*]新增 [code]diagnose_windows.bat[/code]（自动上传诊断报告至 Sentry，仅本地保存请运行 [code]diagnose_windows.bat --no-upload[/code]）。
-[/list]
+[b]v1.1.4 及更早版本[/b]
+更早版本更新日志（v1.1.4 容器物理帧配额与转义兼容、v1.1.3 安装与诊断工具等）见 [url=https://github.com/f1sherb0y/StarveJIT/blob/main/CHANGELOG.md]CHANGELOG.md[/url]。
