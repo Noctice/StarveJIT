@@ -436,10 +436,19 @@ void Diagnostics::parse(const string &line)
             return;
         }
         bool crsm_line = !stamped ||
-            (!body.empty() && (body[0] == ' ' || body[0] == '\t' || body[0] == '#' || body[0] == '@')) ||
-            (stamp == crsm_stamp && (body.find("[string \"") == 0 ||
-                                     body.find("----------") == 0 ||
-                                     tbody.find("[涉及模组") == 0));
+            (!body.empty() && (body[0] == ' ' || body[0] == '\t' || body[0] == '#' || body[0] == '@'));
+        if (!crsm_line && stamp == crsm_stamp) {
+            Frame crsm_f;
+            string crsm_msg;
+            crsm_line = body.find("[string \"") == 0 ||
+                body.find("scripts/") == 0 ||
+                tbody.find("LUA ERROR stack traceback:") == 0 ||
+                body.find("ERROR\t") == 0 ||
+                body.find("TRACEBACK\t") == 0 ||
+                body.find("----------") == 0 ||
+                tbody.find("[涉及模组") == 0 ||
+                parse_lua_error_header(body, crsm_f, crsm_msg);
+        }
         if (crsm_line) {
             prev_was_lifecycle = true;
             return;
@@ -626,9 +635,53 @@ void Diagnostics::parse(const string &line)
             lua_closed = false;
             teardown_done = false;
         }
+        if (tbody == "~ShardLuaProxy()" || tbody == "~NetworkLuaProxy()" ||
+            tbody == "~SimLuaProxy()" || tbody.find("[Shard] Stopping shard mode") == 0) {
+            prev_was_lifecycle = true;
+        }
         if (tbody.find("lua_close took ") == 0) {
             lua_closed = true;
             prev_was_lifecycle = true;
+            // Full-process teardown (~cDontStarveGame) logs ~ShardLuaProxy(),
+            // ~NetworkLuaProxy(), or "[Shard] Stopping shard mode" right before
+            // lua_close, unlike mid-session Reset() which only logs ~SimLuaProxy().
+            const string recent = log.render(4096);
+            size_t end = recent.size();
+            while (end > 0 && recent[end - 1] == '\n') --end;
+            bool skipped_current = false;
+            for (int scanned = 0; end > 0 && scanned < 40;) {
+                size_t nl = recent.rfind('\n', end - 1);
+                size_t start = (nl == string::npos) ? 0 : nl + 1;
+                string_view l(recent.data() + start, end - start);
+                end = (nl == string::npos) ? 0 : nl;
+                if (l.size() >= 11 && l[0] == '[') {
+                    auto close = l.find("]:");
+                    if (close != string_view::npos && close <= 11) {
+                        l.remove_prefix(close + 2);
+                        if (!l.empty() && l.front() == ' ') l.remove_prefix(1);
+                    }
+                }
+                while (!l.empty() && (l.front() == ' ' || l.front() == '\t')) l.remove_prefix(1);
+                while (!l.empty() && (l.back() == ' ' || l.back() == '\t' || l.back() == '\r')) l.remove_suffix(1);
+                if (!skipped_current) {
+                    skipped_current = true;
+                    if (l.rfind("lua_close took ", 0) == 0) continue;
+                }
+                ++scanned;
+                if (l.rfind("Reset() returning", 0) == 0 ||
+                    l.rfind("Load FE", 0) == 0 ||
+                    l.rfind("Starting Up", 0) == 0 ||
+                    l.rfind("lua_close took ", 0) == 0)
+                    break;
+                if (l == "~ShardLuaProxy()" ||
+                    l == "~NetworkLuaProxy()" ||
+                    l.rfind("[Shard] Stopping shard mode", 0) == 0 ||
+                    l.rfind("~ShardLuaProxy()  [x", 0) == 0 ||
+                    l.rfind("~NetworkLuaProxy()  [x", 0) == 0) {
+                    teardown_done = true;
+                    break;
+                }
+            }
         }
         if (lua_closed && tbody.find("[Steam] Auth ticket cancelled") == 0) {
             teardown_done = true;

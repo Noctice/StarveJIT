@@ -5069,7 +5069,8 @@ static void sj_srv_phys_update_active_hook(void *comp, uint8_t notify_lua)
           lua_State *L = sim ? *(lua_State *const *)(sim + 0xb0) : NULL;
           if (L) {
             uint32_t guid = *(const uint32_t *)(ent + 0x08);
-            sj_srv_pw_ro_try_init(L, guid);
+            if (!luaSJ_in_jit(L))
+              sj_srv_pw_ro_try_init(L, guid);
             if (sj_srv_phys_can_skip_wake_readonly(p))
               notify_lua = 0u;
           }
@@ -5136,17 +5137,54 @@ static inline int sj_srv_phys_vel_safe(const uint8_t *phys)
   return sj_srv_phys_vel_is_leaf_safe(waker != NULL, waker ? (waker[0x50] != 0) : 0);
 }
 
+SJ_SRV_API int sj_srv_dir_setpos_is_leaf_safe_v2(int ent_registered, int em_sleep_on,
+                                                 int has_parent, int has_platform_children,
+                                                 float dx, float dy, float dz,
+                                                 int has_phys, int phys_in_bullet,
+                                                 int phys_want_active, int phys_body_flag0)
+{
+  if (has_platform_children)
+    return 0; /* UpdateEntityPosition -> platform children OffsetPosition -> OnPhysicsSleep */
+  return sj_srv_dir_setpos_is_leaf_safe(ent_registered, em_sleep_on, has_parent,
+                                        dx, dy, dz, has_phys, phys_in_bullet,
+                                        phys_want_active, phys_body_flag0);
+}
+
+static inline int sj_srv_ent_subtree_has_plat_children(const uint8_t *ent)
+{
+  void *const *cbeg = *(void *const *const *)(ent + 0x88);
+  void *const *cend = *(void *const *const *)(ent + 0x90);
+  while (cbeg < cend) {
+    const uint8_t *ch = (const uint8_t *)(*cbeg++);
+    if (!ch) continue;
+    /* UpdateEntityPosition helper (srv 0x117690 / cli 0x124730) recurses into
+       mChildren (+0x88/+0x90) and loops each child's mPlatformChildren (+0xb0/+0xb8). */
+    if (*(void *const *)(ch + 0xb0) != *(void *const *)(ch + 0xb8) ||
+        *(void *const *)(ch + 0x88) != *(void *const *)(ch + 0x90))
+      return 1;
+  }
+  return 0;
+}
+
 static inline int sj_srv_setpos_safe(const uint8_t *tr, const uint8_t *phys,
                                      float nx, float ny, float nz)
 {
   const uint8_t *ent = tr ? *(const uint8_t *const *)(tr + 0x18) : NULL;
   const uint8_t *sim, *em;
-  int ent_reg = 0, em_sleep = 0, has_parent = 0;
+  int ent_reg = 0, em_sleep = 0, has_parent = 0, has_plat_children = 0;
   float dx = 0.0f, dy = 0.0f, dz = 0.0f;
   int has_phys = 0, in_bullet = 0, want_active = 1, body_flag0 = 0;
 
   if (!ent) return 0;
+  /* STARVEJIT-31: UpdateEntityPosition (srv 0x117810 / cli 0x1248b0) -> helper
+     (srv 0x117690 / cli 0x124730) loops platform children [ent+0xb0..ent+0xb8]
+     even when delta_sq <= 1.0f -> cPhysicsComponent::OffsetPosition ->
+     UpdateActiveState -> lua_pcall("OnPhysicsSleep"). */
+  if (*(void *const *)(ent + 0xb0) != *(void *const *)(ent + 0xb8))
+    return 0;
   ent_reg = (ent[0x1c9] != 0);
+  if (ent_reg && sj_srv_ent_subtree_has_plat_children(ent))
+    has_plat_children = 1;
   sim = *(const uint8_t *const *)(ent + 0xf0);
   em  = sim ? *(const uint8_t *const *)(sim + 0x78) : NULL;
   em_sleep = em ? (em[0x268] != 0) : 1;
@@ -5168,8 +5206,9 @@ static inline int sj_srv_setpos_safe(const uint8_t *tr, const uint8_t *phys,
                     !has_parent;
     }
   }
-  return sj_srv_dir_setpos_is_leaf_safe(ent_reg, em_sleep, has_parent, dx, dy, dz,
-                                        has_phys, in_bullet, want_active, body_flag0);
+  return sj_srv_dir_setpos_is_leaf_safe_v2(ent_reg, em_sleep, has_parent,
+                                           has_plat_children, dx, dy, dz,
+                                           has_phys, in_bullet, want_active, body_flag0);
 }
 
 /* --- Opt 16 shared scalar NetVar apply kernels --- */
@@ -6453,10 +6492,18 @@ static int32_t sj_srv_dir_fol_set_offset(void *proxy, double x, double y, double
 
 static int32_t sj_srv_dir_fol_stop(void *proxy)
 {
-  typedef void (*fn_t)(void *);
+  /* STARVEJIT-N: Klei Follower:StopFollowing (srv 0x060d90 / cli 0x06bb80)
+     invokes cFollowerComponent::FollowSymbol (srv 0x0aa4b0 / cli 0x0b5b20)
+     with all 7 arguments: (comp, 0u, &empty_hs, Vector3::ZERO, 0u, 0u, 0u).
+     empty_hs uses static "" so comp+0x28 never holds a dangling pointer. */
+  typedef void (*fn_t)(void *, uint32_t, const SjMsvcHashedString *,
+                       const float[3], uint8_t, uint8_t, uint16_t);
+  static const SjMsvcHashedString empty_hs = { 0u, 0u, "" };
+  static const float zero_vec3[3] = { 0.0f, 0.0f, 0.0f };
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_fol_stop))(comp);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_fol_stop))(
+      comp, 0u, &empty_hs, zero_vec3, 0u, 0u, 0u);
   return 0;
 }
 
@@ -6995,6 +7042,94 @@ SJ_SRV_API int sj_srv_setparent_decide_v2(const void *ent, const void *cur_paren
   return -1;
 }
 
+#define SJ_SRV_COMP_TYPEID_PHYSICS_WAKER 0x248c82c7u
+
+/* Verified on Build 765779 Win64 Server (0x101990 / 0x0baf20) & Client
+   (0x10e780 / 0x0c57f0): cEntity::GetComponent<cPhysicsWaker>() binary-searches
+   mComponents [ent+0x100..ent+0x108) sorted by vtable[+0x30] (slot 6) GetTypeId()
+   against cPhysicsWaker::StaticTypeId() == 0x248c82c7u. */
+static inline int sj_srv_ent_has_phys_waker(const uint8_t *ent)
+{
+  typedef uint32_t (*get_tid_fn)(void *);
+  void *const *beg = *(void *const *const *)(ent + 0x100);
+  void *const *end = *(void *const *const *)(ent + 0x108);
+  size_t lo = 0, hi;
+  if (!beg || !end || end <= beg)
+    return 0;
+  hi = (size_t)(end - beg);
+  while (lo < hi) {
+    size_t mid = lo + ((hi - lo) >> 1);
+    void *c = beg[mid];
+    uint32_t tid;
+    if (!c) return 1;
+    tid = ((get_tid_fn)(*(void *const *const *)c)[6])(c);
+    if (tid < SJ_SRV_COMP_TYPEID_PHYSICS_WAKER)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (lo < (size_t)(end - beg)) {
+    void *c = beg[lo];
+    if (!c) return 1;
+    if (((get_tid_fn)(*(void *const *const *)c)[6])(c) == SJ_SRV_COMP_TYPEID_PHYSICS_WAKER)
+      return 1;
+  }
+  return 0;
+}
+
+SJ_SRV_API int sj_srv_ent_retire_is_nonreentrant_v2(const void *netcomp,
+                                                    const void *ch_beg,
+                                                    const void *ch_end,
+                                                    const void *fl_beg,
+                                                    const void *fl_end,
+                                                    int has_phys_waker)
+{
+  if (has_phys_waker) return 0;
+  return sj_srv_ent_retire_is_nonreentrant(netcomp, ch_beg, ch_end, fl_beg, fl_end);
+}
+
+/* Opt 10 v7 (STARVEJIT-31): Complete zero-Lua-reentry decision kernel for
+   Direct-Bridge Entity:SetParent (cEntity::SetParent srv 0x103c60 / cli 0x110a60).
+   Fixes all 4 Lua re-entry misses:
+   1. ent+0xc8 != NULL (mPlatform): SetParent calls SetPlatform(NULL) -> CheckEntitySleep -> Lua.
+   2. ent+0xb0 != ent+0xb8 (mPlatformChildren): OnParentChanged -> UpdateEntityPosition -> OnPhysicsSleep.
+   3. ent[0x20c] is mRetired (NOT in_pending_add): bail when retired != 0.
+   4. ent[0x1c9] != 0 (in_spatial_hash): OnParentChanged -> UpdateEntityPosition & TrySleepEntity
+      can fire OnEntityWake/OnEntitySleep when em[0x268] != 0, including when can_sleep==0 &&
+      is_sleeping==0 if ent->spawn_tick (+0x12c) == sim->current_tick (+0x80) (cEntity::SetSleeping
+      srv 0x100a80 / cli 0x10dcf0). */
+SJ_SRV_API int sj_srv_setparent_decide_v3(const void *ent,
+                                          const void *cur_parent,
+                                          const void *new_parent,
+                                          uint8_t is_retired,
+                                          int has_platform,
+                                          int has_platform_children,
+                                          uint8_t in_spatial_hash,
+                                          int em_sleep_on,
+                                          uint8_t can_sleep,
+                                          uint8_t is_sleeping,
+                                          int has_children,
+                                          int same_spawn_tick)
+{
+  if (!ent || cur_parent == new_parent)
+    return 0; /* Exact no-op (zero Lua possible). */
+  if (ent == new_parent)
+    return -1; /* Cycle -> bail cleanly to stock. */
+  if (is_retired != 0u)
+    return -1; /* mRetired != 0 still runs SetPlatform / OnParentChanged -> bail. */
+  if (has_platform || has_platform_children)
+    return -1; /* SetPlatform(NULL) / UpdateEntityPosition platform children -> Lua. */
+  if (in_spatial_hash == 0u)
+    return 1; /* Not in SpatialHash (incl. all pre-flush entities): TrySleepEntity & UpdateEntityPosition return immediately. */
+  if (has_children)
+    return -1; /* Subtree recursion in UpdateEntityPosition / TrySleepEntity -> bail. */
+  if (!em_sleep_on)
+    return 1; /* em->sleep_enabled == 0 & no children/platform children -> zero Lua. */
+  if (can_sleep == 0u && is_sleeping == 0u && !same_spawn_tick)
+    return 1; /* SleepPred -> SetSleeping(0) early-returns (is_sleeping==0 && spawn_tick!=current_tick). */
+  return -1;
+}
+
 SJ_SRV_API int sj_srv_createent_precheck(int has_ents_tab, int ents_has_mt,
                                          uint32_t next_guid, int can_setint,
                                          int has_mt_ref, int has_str_entity)
@@ -7045,12 +7180,14 @@ static int32_t sj_srv_dir_ent_retire_r27(void *proxy)
   st = sim ? *(const uint8_t *const *)(sim + 0xb8) : NULL;
   if (!st || *(const int32_t *)(st + 0x20) == 2)
     return 0; /* Exact match 0x118c38: state==2 skips cEntity::Retire */
-  /* Strict soundness guard: cEntity::Retire (0x101b10) can re-enter Lua via
-     netcomp (+0x1d0), children (+0x88/+0x90), or followers (+0xd8/+0xe0). */
+  /* Strict soundness guard: cEntity::Retire (srv 0x101b10 / cli 0x10e900) can
+     re-enter Lua via netcomp (+0x1d0), children (+0x88/+0x90), followers
+     (+0xd8/+0xe0), or cPhysicsWaker::Disable -> DecWakeCount -> OnPhysicsSleep. */
   if (!sj_srv_ent_retire_is_nonreentrant(
           *(void *const *)(ent + 0x1d0),
           *(void *const *)(ent + 0x88), *(void *const *)(ent + 0x90),
-          *(void *const *)(ent + 0xd8), *(void *const *)(ent + 0xe0)))
+          *(void *const *)(ent + 0xd8), *(void *const *)(ent + 0xe0)) ||
+      sj_srv_ent_has_phys_waker(ent))
     return -1;
   ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_ent_retire))(ent);
   return 0;
@@ -7061,17 +7198,25 @@ static int32_t sj_srv_dir_ent_set_parent_r28(void *self_proxy, void *parent_prox
   typedef void (*fn_t)(void *ent, void *parent, uint8_t keep_world);
   uint8_t *ent = sj_srv_ent_resolve(self_proxy);
   uint8_t *parent_ent = NULL;
-  int has_children, dec;
+  const uint8_t *sim, *em;
+  int has_platform, has_plat_children, has_children, em_sleep_on, same_spawn_tick, dec;
   if (!ent) return 0;
   if (parent_proxy != NULL) {
     parent_ent = sj_srv_ent_resolve(parent_proxy);
     if (!parent_ent)
       return 0; /* Invalid parent -> no-op */
   }
-  has_children = (*(void *const *)(ent + 0x88) != *(void *const *)(ent + 0x90)) ? 1 : 0;
-  dec = sj_srv_setparent_decide_v2(ent, *(void *const *)(ent + 0xa0),
-                                   parent_ent, ent[0x20c], ent[0x1c9],
-                                   ent[0x1c6], ent[0x1c4], has_children);
+  sim = *(const uint8_t *const *)(ent + 0xf0);
+  em  = sim ? *(const uint8_t *const *)(sim + 0x78) : NULL;
+  has_platform      = (*(void *const *)(ent + 0xc8) != NULL) ? 1 : 0;
+  has_plat_children = (*(void *const *)(ent + 0xb0) != *(void *const *)(ent + 0xb8)) ? 1 : 0;
+  has_children      = (*(void *const *)(ent + 0x88) != *(void *const *)(ent + 0x90)) ? 1 : 0;
+  em_sleep_on       = em ? (em[0x268] != 0u) : 1;
+  same_spawn_tick   = (!sim || *(const uint32_t *)(ent + 0x12c) == *(const uint32_t *)(sim + 0x80)) ? 1 : 0;
+  dec = sj_srv_setparent_decide_v3(ent, *(void *const *)(ent + 0xa0), parent_ent,
+                                   ent[0x20c], has_platform, has_plat_children,
+                                   ent[0x1c9], em_sleep_on, ent[0x1c6], ent[0x1c4],
+                                   has_children, same_spawn_tick);
   if (dec <= 0)
     return dec; /* 0 = no-op, -1 = clean pre-mutation bailout */
   ((fn_t)(g_srv_base + g_srv_rvas->proxies.ent_set_parent_cpp))(ent, parent_ent, 0u);
@@ -7432,6 +7577,12 @@ static int sj_srv_verify_direct_bridge(void)
     0x83, 0x79, 0x4c, 0x00, 0x0f, 0x84, 0x88, 0x00,
     0x00, 0x00, 0xf3, 0x0f, 0x10, 0x0a
   };
+  /* Exact 16B prologue of cFollowerComponent::FollowSymbol (srv 0x0aa4b0 / cli 0x0b5b20):
+     mov [rsp+8],rbx; mov [rsp+0x10],rbp; mov [rsp+0x18],rsi; push rdi (7-arg ABI). */
+  static const uint8_t sig_fol_stop[16] = {
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c,
+    0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57
+  };
 
   if (!sj_srv_verify_bytes(g_srv_rvas->direct.fn_tr_update, sig_tr_upd, 8, "DB::cTransform::Update") ||
       !sj_srv_verify_bytes(g_srv_rvas->direct.fn_phys_get_vel, sig_p_vel, 8, "DB::cPhys::GetVel") ||
@@ -7474,7 +7625,8 @@ static int sj_srv_verify_direct_bridge(void)
       !sj_srv_verify_bytes(g_srv_rvas->direct.fn_ent_can_pred_mvmt, sig_e_cpred, 8, "DB::cEnt::CanPredMvmt") ||
       !sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_get_tcoords, sig_m_tco, 8, "DB::cMap::GetTCoords") ||
       !sj_srv_verify_bytes(g_srv_rvas->direct.fn_map_get_txy, sig_m_txy7, 8, "DB::cMap::GetTXY") ||
-      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_fol_set_offset, sig_fol_off, sizeof(sig_fol_off), "DB::cFollower::SetOffset")) {
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_fol_set_offset, sig_fol_off, sizeof(sig_fol_off), "DB::cFollower::SetOffset") ||
+      !sj_srv_verify_bytes(g_srv_rvas->direct.fn_fol_stop, sig_fol_stop, sizeof(sig_fol_stop), "DB::cFollower::FollowSymbol")) {
     return 0;
   }
   if (sj_srv_verify_bytes(g_srv_rvas->direct.fn_ent_on_spawned, sig_e_onsp, 8, "Spawn::cEnt::OnSpawned") &&
@@ -13308,6 +13460,50 @@ SJ_SRV_API int sj_srv_ut_fe_parse_tag_tv(const TValue *tv, uint32_t *out, int ma
 SJ_SRV_API int sj_srv_ut_pf_parse_flags_tab(const GCtab *t, uint8_t flags[6])
 {
   return sj_srv_pf_parse_flags_tab(t, flags);
+}
+
+SJ_SRV_API void sj_srv_ut_set_fol_stop_mock(void *fn_fol_stop)
+{
+  g_srv_ut_mock_rvas.direct.fn_fol_stop = (uintptr_t)fn_fol_stop;
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_fol_stop(void *proxy)
+{
+  return sj_srv_dir_fol_stop(proxy);
+}
+
+SJ_SRV_API void sj_srv_ut_set_ent_mocks(void *fn_tr_set_pos,
+                                        void *fn_ent_retire,
+                                        void *fn_ent_set_parent)
+{
+  g_srv_ut_mock_rvas.direct.fn_tr_set_pos       = (uintptr_t)fn_tr_set_pos;
+  g_srv_ut_mock_rvas.direct.fn_ent_retire       = (uintptr_t)fn_ent_retire;
+  g_srv_ut_mock_rvas.proxies.ent_set_parent_cpp = (uintptr_t)fn_ent_set_parent;
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_tr_set_pos(void *proxy, double x, double y, double z)
+{
+  return sj_srv_dir_tr_set_pos(proxy, x, y, z);
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_ent_retire(void *proxy)
+{
+  return sj_srv_dir_ent_retire_r27(proxy);
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_ent_set_parent(void *self_proxy, void *parent_proxy)
+{
+  return sj_srv_dir_ent_set_parent_r28(self_proxy, parent_proxy);
+}
+
+SJ_SRV_API int sj_srv_ut_ent_has_phys_waker(const uint8_t *ent)
+{
+  return sj_srv_ent_has_phys_waker(ent);
+}
+
+SJ_SRV_API int sj_srv_ut_pw_ro_is_inited(const lua_State *L)
+{
+  return (g_srv_pw_ro_L == L && g_srv_pw_ro_ents != NULL) ? 1 : 0;
 }
 #endif /* STARVEJIT_WIN64_SRV_UNIT_TEST */
 

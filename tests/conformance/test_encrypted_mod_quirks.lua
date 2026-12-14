@@ -1789,4 +1789,114 @@ local function test_lua51_call_frame_depth_parity()
 end
 test_lua51_call_frame_depth_parity()
 
+-- =========================================================================
+-- 11. STARVEJIT-2Q: Lua vs C Tail-Call Depth Parity (cx:s0101) & Deep O(1)
+--     Tail Recursion
+-- =========================================================================
+local function test_tailcall_depth_parity_s0101()
+  -- Exact cx:s0101 pattern from workshop-3783735406: tail-call leaf `return fn(...)`
+  -- must hit the EXACT same call-frame limit D whether `fn` is a Lua function
+  -- or a C/fast builtin (loadstring, table.concat, rawget).
+  local function tail1(n, fn, a, b)
+    if n <= 0 then
+      return fn(a, b)
+    end
+    local r = tail1(n - 1, fn, a, b)
+    return r
+  end
+
+  local function tail1_vararg(n, fn, ...)
+    if n <= 0 then
+      return fn(...)
+    end
+    local r = tail1_vararg(n - 1, fn, ...)
+    return r
+  end
+
+  local function leaf_lua(a, b)
+    return a
+  end
+
+  local function run_probe(runner, d, target, a, b)
+    return pcall(runner, d, target, a, b)
+  end
+
+  local function find_D(runner, target, a, b)
+    local lo, hi = 1, 25000
+    while lo < hi do
+      local mid = math.floor((lo + hi + 1) / 2)
+      local ok = pcall(runner, mid, target, a, b)
+      if ok then lo = mid else hi = mid - 1 end
+    end
+    return lo
+  end
+
+  -- Warm up JIT / MJIT before measuring so compiled tail-call paths are also tested.
+  for i = 1, 200 do
+    assert(tail1(2, leaf_lua, 123, 456) == 123)
+    assert(tail1_vararg(2, leaf_lua, 123, 456) == 123)
+  end
+
+  -- Fixed-arg caller (BC_CALLT)
+  local D_lua = find_D(tail1, leaf_lua, 42, nil)
+  local D_ls  = find_D(tail1, loadstring, "return 42", nil)
+  local D_tc  = find_D(tail1, table.concat, { "a", "b" }, "-")
+  local D_rg  = find_D(tail1, rawget, { k = 7 }, "k")
+
+  assert(D_lua >= 19970 and D_lua <= 20000, "unexpected tail1 D_lua=" .. tostring(D_lua))
+  assert(D_lua == D_ls, "tail1 Lua vs loadstring parity mismatch: " .. D_lua .. " vs " .. D_ls)
+  assert(D_lua == D_tc, "tail1 Lua vs table.concat parity mismatch: " .. D_lua .. " vs " .. D_tc)
+  assert(D_lua == D_rg, "tail1 Lua vs rawget parity mismatch: " .. D_lua .. " vs " .. D_rg)
+
+  local ok_d, val_d = run_probe(tail1, D_lua, leaf_lua, 99, nil)
+  assert(ok_d and val_d == 99, "tail1 at exact D_lua failed: " .. tostring(val_d))
+  local ok_d1, err_d1 = run_probe(tail1, D_lua + 1, leaf_lua, 99, nil)
+  assert(not ok_d1 and tostring(err_d1):find("stack overflow", 1, true),
+         "tail1 at D_lua+1 did not overflow: " .. tostring(err_d1))
+
+  -- Vararg caller (BC_CALLMT + FRAME_VARG collapse)
+  local Dv_lua = find_D(tail1_vararg, leaf_lua, 42, nil)
+  local Dv_ls  = find_D(tail1_vararg, loadstring, "return 42", nil)
+  local Dv_tc  = find_D(tail1_vararg, table.concat, { "a", "b" }, "-")
+  local Dv_rg  = find_D(tail1_vararg, rawget, { k = 7 }, "k")
+
+  assert(Dv_lua >= 19970 and Dv_lua <= 20000, "unexpected tail1_vararg Dv_lua=" .. tostring(Dv_lua))
+  assert(Dv_lua == Dv_ls, "tail1_vararg Lua vs loadstring mismatch: " .. Dv_lua .. " vs " .. Dv_ls)
+  assert(Dv_lua == Dv_tc, "tail1_vararg Lua vs table.concat mismatch: " .. Dv_lua .. " vs " .. Dv_tc)
+  assert(Dv_lua == Dv_rg, "tail1_vararg Lua vs rawget mismatch: " .. Dv_lua .. " vs " .. Dv_rg)
+
+  local ok_vd, val_vd = run_probe(tail1_vararg, Dv_lua, leaf_lua, 99, nil)
+  assert(ok_vd and val_vd == 99, "tail1_vararg at exact Dv_lua failed: " .. tostring(val_vd))
+  local ok_vd1, err_vd1 = run_probe(tail1_vararg, Dv_lua + 1, leaf_lua, 99, nil)
+  assert(not ok_vd1 and tostring(err_vd1):find("stack overflow", 1, true),
+         "tail1_vararg at Dv_lua+1 did not overflow: " .. tostring(err_vd1))
+
+  -- 500,000-iteration O(1) deep infinite tail recursion while stack is deep
+  -- (stacksize >= 32768 and sj_deep_active > 0 at depth D_lua - 10).
+  local function tail_loop(n, acc)
+    if n <= 0 then return acc end
+    return tail_loop(n - 1, acc + 1)
+  end
+  local ok_inf, res_inf = pcall(tail1, D_lua - 10, tail_loop, 500000, 0)
+  assert(ok_inf and res_inf == 500000,
+         "500k deep tail recursion failed: ok=" .. tostring(ok_inf) .. " res=" .. tostring(res_inf))
+
+  -- Mutual tail recursion at deep stack (D_lua - 10)
+  local ping, pong
+  function ping(n, acc)
+    if n <= 0 then return acc end
+    return pong(n - 1, acc + 1)
+  end
+  function pong(n, acc)
+    if n <= 0 then return acc end
+    return ping(n - 1, acc + 1)
+  end
+  local ok_mut, res_mut = pcall(tail1, D_lua - 10, ping, 200000, 0)
+  assert(ok_mut and res_mut == 200000,
+         "200k deep mutual tail recursion failed: ok=" .. tostring(ok_mut) .. " res=" .. tostring(res_mut))
+
+  for _ = 1, 10 do collectgarbage("collect") end
+end
+test_tailcall_depth_parity_s0101()
+
 print("CONFORMANCE_ENCRYPTED_MOD_QUIRKS_OK")

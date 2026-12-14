@@ -17,7 +17,7 @@
 #include "sj_telemetry.h"
 
 #ifndef SJ_ENGINE_VERSION
-#define SJ_ENGINE_VERSION "1.1.5"
+#define SJ_ENGINE_VERSION "1.1.6"
 #endif
 
 #include "sj_win_crash.h"
@@ -209,13 +209,87 @@ static int sj_clean_subdir_w(const wchar_t *raw, wchar_t *out, size_t out_cap)
   return 1;
 }
 
+static int sj_resolve_storage_root_w(const wchar_t *storage, wchar_t *out, size_t out_cap)
+{
+  wchar_t docs[MAX_PATH];
+  size_t dlen = 0, i = 0;
+
+  if (!out || out_cap < 4) return 0;
+  out[0] = 0;
+
+  if (!storage || !storage[0] || storage[0] == L'-') {
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, docs)))
+      return 0;
+    while (docs[dlen]) {
+      if (docs[dlen] == L'/') docs[dlen] = L'\\';
+      dlen++;
+    }
+    while (dlen > 0 && docs[dlen - 1] == L'\\') dlen--;
+    docs[dlen] = 0;
+    if (!dlen) return 0;
+    int n = swprintf(out, out_cap, L"%ls\\Klei", docs);
+    return n > 0 && (size_t)n < out_cap;
+  }
+
+  /* Klei's client unconditionally launches local dedicated servers with
+   * "-persistent_storage_root APP:Klei/". Expand the virtual "APP:" scheme
+   * via CSIDL_PERSONAL (Documents) to match Klei's ResolvePath(). */
+  if (_wcsnicmp(storage, L"APP:", 4) == 0) {
+    const wchar_t *rest = storage + 4;
+    wchar_t sub[512];
+    size_t slen = 0;
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, docs)))
+      return 0;
+    while (docs[dlen]) {
+      if (docs[dlen] == L'/') docs[dlen] = L'\\';
+      dlen++;
+    }
+    while (dlen > 0 && docs[dlen - 1] == L'\\') dlen--;
+    docs[dlen] = 0;
+    if (!dlen) return 0;
+
+    while (*rest == L'\\' || *rest == L'/') rest++;
+    while (*rest) {
+      wchar_t ch = (*rest == L'/') ? L'\\' : *rest;
+      rest++;
+      if (ch == L'"') return 0;
+      if (ch == L'\\' && slen > 0 && sub[slen - 1] == L'\\') continue;
+      if (slen + 1 >= sizeof(sub) / sizeof(sub[0])) return 0;
+      sub[slen++] = ch;
+    }
+    while (slen > 0 && sub[slen - 1] == L'\\') slen--;
+    sub[slen] = 0;
+    for (size_t k = 0; k + 1 < slen; k++) {
+      if (sub[k] == L'.' && sub[k + 1] == L'.' &&
+          (k == 0 || sub[k - 1] == L'\\') &&
+          (k + 2 == slen || sub[k + 2] == L'\\'))
+        return 0;
+    }
+    int n = slen ? swprintf(out, out_cap, L"%ls\\%ls", docs, sub)
+                 : swprintf(out, out_cap, L"%ls", docs);
+    return n > 0 && (size_t)n < out_cap;
+  }
+
+  for (const wchar_t *p = storage; *p; p++) {
+    wchar_t ch = (*p == L'/') ? L'\\' : *p;
+    if (ch == L'"') return 0;
+    if (ch == L'\\' && i > 0 && out[i - 1] == L'\\' && !(i == 1 && out[0] == L'\\'))
+      continue;
+    if (i + 1 >= out_cap) return 0;
+    out[i++] = ch;
+  }
+  while (i > 0 && out[i - 1] == L'\\') i--;
+  out[i] = 0;
+  return i > 0;
+}
+
 static void sj_report_start(int client, int jit, int own_alloc, int auto_gc,
                             uintptr_t exe_base, uintptr_t self_base,
                             uintptr_t tramp_base, size_t tramp_size,
                             const char *patches)
 {
   static volatile LONG started;
-  wchar_t exe[1024], dir[1024], root[1024], log[2048], cmd[4096];
+  wchar_t exe[1024], dir[1024], root[1024], conf_buf[256], log[2048], cmd[4096];
   wchar_t *sep, **argv;
   int argc, n;
   STARTUPINFOW startup = {0};
@@ -238,17 +312,16 @@ static void sj_report_start(int client, int jit, int own_alloc, int auto_gc,
 
   argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   if (!argv) return;
-  const wchar_t *storage = sj_report_arg(argc, argv, L"-persistent_storage_root", NULL);
-  const wchar_t *conf = sj_report_arg(argc, argv, L"-conf_dir", L"DoNotStarveTogether");
-  if (!storage) {
-    wchar_t docs[MAX_PATH];
-    if (FAILED(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, docs))) {
-      LocalFree(argv);
-      return;
-    }
-    swprintf(root, 1024, L"%ls\\Klei", docs);
-    storage = root;
+  const wchar_t *raw_storage = sj_report_arg(argc, argv, L"-persistent_storage_root", NULL);
+  const wchar_t *raw_conf = sj_report_arg(argc, argv, L"-conf_dir", NULL);
+  if (!raw_conf) raw_conf = sj_report_arg(argc, argv, L"-config_dir", NULL);
+  const wchar_t *conf = sj_clean_subdir_w(raw_conf, conf_buf, 256)
+                      ? conf_buf : L"DoNotStarveTogether";
+  if (!sj_resolve_storage_root_w(raw_storage, root, 1024)) {
+    LocalFree(argv);
+    return;
   }
+  const wchar_t *storage = root;
   if (client)
     n = swprintf(log, 2048, L"%ls\\%ls\\client_log.txt", storage, conf);
   else {

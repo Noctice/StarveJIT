@@ -3666,6 +3666,497 @@ static void test_sjshape_opt64a_and_table_helpers(void)
   sj_srv_ut_setup_phys_mocks(NULL);
 }
 
+/* Extra unit-test shims exported by sj_dst_opt_win64_server.c (STARVEJIT-N / STARVEJIT-31) */
+typedef struct SjUtMsvcHashedString {
+  uint32_t    hash;
+  uint32_t    pad04;
+  const char *debug_str;
+} SjUtMsvcHashedString;
+
+extern int sj_srv_dir_setpos_is_leaf_safe_v2(int ent_registered, int em_sleep_on,
+                                             int has_parent, int has_platform_children,
+                                             float dx, float dy, float dz,
+                                             int has_phys, int phys_in_bullet,
+                                             int phys_want_active, int phys_body_flag0);
+extern int sj_srv_ent_retire_is_nonreentrant_v2(const void *netcomp,
+                                                const void *ch_beg,
+                                                const void *ch_end,
+                                                const void *fl_beg,
+                                                const void *fl_end,
+                                                int has_phys_waker);
+extern int sj_srv_setparent_decide_v3(const void *ent,
+                                      const void *cur_parent,
+                                      const void *new_parent,
+                                      uint8_t is_retired,
+                                      int has_platform,
+                                      int has_platform_children,
+                                      uint8_t in_spatial_hash,
+                                      int em_sleep_on,
+                                      uint8_t can_sleep,
+                                      uint8_t is_sleeping,
+                                      int has_children,
+                                      int same_spawn_tick);
+extern void    sj_srv_ut_set_fol_stop_mock(void *fn_fol_stop);
+extern int32_t sj_srv_ut_dir_fol_stop(void *proxy);
+extern void    sj_srv_ut_set_ent_mocks(void *fn_tr_set_pos,
+                                       void *fn_ent_retire,
+                                       void *fn_ent_set_parent);
+extern int32_t sj_srv_ut_dir_tr_set_pos(void *proxy, double x, double y, double z);
+extern int32_t sj_srv_ut_dir_ent_retire(void *proxy);
+extern int32_t sj_srv_ut_dir_ent_set_parent(void *self_proxy, void *parent_proxy);
+extern int     sj_srv_ut_ent_has_phys_waker(const uint8_t *ent);
+extern int     sj_srv_ut_pw_ro_is_inited(const lua_State *L);
+
+/* --- Mock callbacks for STARVEJIT-N & STARVEJIT-31 --- */
+static int      g_s31_fol_stop_calls = 0;
+static void    *g_s31_fol_stop_comp  = NULL;
+static uint32_t g_s31_fol_stop_guid  = 0xffffffffu;
+static const SjUtMsvcHashedString *g_s31_fol_stop_sym = NULL;
+static uint32_t g_s31_fol_stop_sym_hash = 0xffffffffu;
+static uint32_t g_s31_fol_stop_sym_pad  = 0xffffffffu;
+static const char *g_s31_fol_stop_sym_str = NULL;
+static const float *g_s31_fol_stop_off_ptr = NULL;
+static float    g_s31_fol_stop_off[3] = { -1.0f, -1.0f, -1.0f };
+static uint8_t  g_s31_fol_stop_b1 = 0xffu;
+static uint8_t  g_s31_fol_stop_b2 = 0xffu;
+static uint16_t g_s31_fol_stop_u16 = 0xffffu;
+
+static void s31_mock_fol_stop(void *comp, uint32_t guid,
+                              const SjUtMsvcHashedString *sym,
+                              const float off[3],
+                              uint8_t b1, uint8_t b2, uint16_t u16)
+{
+  g_s31_fol_stop_calls++;
+  g_s31_fol_stop_comp = comp;
+  g_s31_fol_stop_guid = guid;
+  g_s31_fol_stop_sym  = sym;
+  if (sym) {
+    g_s31_fol_stop_sym_hash = sym->hash;
+    g_s31_fol_stop_sym_pad  = sym->pad04;
+    g_s31_fol_stop_sym_str  = sym->debug_str;
+  }
+  g_s31_fol_stop_off_ptr = off;
+  if (off) {
+    g_s31_fol_stop_off[0] = off[0];
+    g_s31_fol_stop_off[1] = off[1];
+    g_s31_fol_stop_off[2] = off[2];
+  }
+  g_s31_fol_stop_b1  = b1;
+  g_s31_fol_stop_b2  = b2;
+  g_s31_fol_stop_u16 = u16;
+}
+
+static int g_s31_tr_setpos_calls = 0;
+static int g_s31_ent_retire_calls = 0;
+static int g_s31_ent_setparent_calls = 0;
+
+static void s31_mock_tr_set_pos(void *comp, const float pos[3])
+{
+  (void)comp; (void)pos;
+  g_s31_tr_setpos_calls++;
+}
+
+static void s31_mock_ent_retire(void *ent)
+{
+  (void)ent;
+  g_s31_ent_retire_calls++;
+}
+
+static void s31_mock_ent_set_parent(void *ent, void *parent, uint8_t keep_world)
+{
+  (void)ent; (void)parent; (void)keep_world;
+  g_s31_ent_setparent_calls++;
+}
+
+typedef struct S31FakeComp {
+  void   **vtbl;
+  uint32_t type_id;
+} S31FakeComp;
+
+static uint32_t s31_fake_comp_get_tid(void *self)
+{
+  return ((const S31FakeComp *)self)->type_id;
+}
+
+static void test_starvejit_n_fol_stop_and_starvejit_31_guards(void)
+{
+  SjSrvUtPhysMockFns mf;
+  void *fake_vtbl[8];
+  S31FakeComp c_low, c_mid, c_waker, c_hi;
+  void *comp_arr[4];
+  uint8_t proxy[0x30], parent_proxy[0x30], comp[0x100], tr[0x80];
+  uint8_t ent[0x240], parent_ent[0x240], child_ent[0x240];
+  uint8_t sim[0x100], em[0x280], gs[0x40], body[0x120];
+  void *plat_kids[2];
+  void *ent_kids[2];
+  void *grand_kids[2];
+
+  printf("[37] Testing STARVEJIT-N (7-arg Follower::StopFollowing) & STARVEJIT-31 Direct-Bridge guards...\n");
+
+  memset(&mf, 0, sizeof(mf));
+  mf.phys_set_pos            = sb_mock_phys_set_pos;
+  mf.phys_clr_hist           = sb_mock_phys_clr_hist;
+  mf.phys_orig_update_active = sb_mock_orig_update_active;
+  mf.update_active_hooked    = 1;
+  sj_srv_ut_setup_phys_mocks(&mf);
+  sj_srv_ut_set_fol_stop_mock((void *)s31_mock_fol_stop);
+  sj_srv_ut_set_ent_mocks((void *)s31_mock_tr_set_pos,
+                          (void *)s31_mock_ent_retire,
+                          (void *)s31_mock_ent_set_parent);
+
+  /* --- 37A: STARVEJIT-N 7-arg Follower::StopFollowing ABI --- */
+  memset(proxy, 0, sizeof(proxy));
+  memset(comp, 0, sizeof(comp));
+  *(void **)(proxy + 0x08) = comp;
+  g_s31_fol_stop_calls = 0;
+  CHECK(sj_srv_ut_dir_fol_stop(proxy) == 0, "Follower::StopFollowing returns 0");
+  CHECK(g_s31_fol_stop_calls == 1, "Follower::StopFollowing invokes FollowSymbol once");
+  CHECK(g_s31_fol_stop_comp == (void *)comp, "arg1 comp matches");
+  CHECK(g_s31_fol_stop_guid == 0u, "arg2 guid == 0");
+  CHECK(g_s31_fol_stop_sym != NULL &&
+        g_s31_fol_stop_sym_hash == 0u &&
+        g_s31_fol_stop_sym_pad == 0u &&
+        g_s31_fol_stop_sym_str != NULL &&
+        g_s31_fol_stop_sym_str[0] == '\0',
+        "arg3 empty HashedString layout {0, 0, \"\"} verified");
+  CHECK(g_s31_fol_stop_off_ptr != NULL &&
+        g_s31_fol_stop_off[0] == 0.0f &&
+        g_s31_fol_stop_off[1] == 0.0f &&
+        g_s31_fol_stop_off[2] == 0.0f,
+        "arg4 Vector3::ZERO {0,0,0} pointer verified");
+  CHECK(g_s31_fol_stop_b1 == 0u && g_s31_fol_stop_b2 == 0u && g_s31_fol_stop_u16 == 0u,
+        "args 5..7 trailing flags (0, 0, 0) verified");
+  *(void **)(proxy + 0x08) = NULL;
+  CHECK(sj_srv_ut_dir_fol_stop(proxy) == -1 && g_s31_fol_stop_calls == 1,
+        "Follower::StopFollowing NULL comp returns -1 without calling FollowSymbol");
+
+  /* Live JIT IR_CALLXS 7-arg Follower:StopFollowing test (matches STARVEJIT-N trace path) */
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(L != NULL, "luaL_newstate for StopFollowing IR_CALLXS test");
+    if (L) {
+      SJDirectCFuncDesc d;
+      uint8_t *ud;
+      void *fake_tag = (void *)(uintptr_t)0x31317777ULL;
+      *(void **)(proxy + 0x08) = comp;
+      luaL_openlibs(L);
+      luaL_newmetatable(L, "S31Fol");
+      lua_pushvalue(L, -1);
+      lua_setfield(L, -2, "__index");
+      lua_pushlightuserdata(L, (void *)(uintptr_t)0x9301u);
+      lua_pushcclosure(L, sb_mock_jit_thunk, 1);
+      lua_setfield(L, -2, "StopFollowing");
+      lua_pop(L, 1);
+
+      memset(&d, 0, sizeof(d));
+      d.lua_cfunc        = sb_mock_jit_thunk;
+      d.match_uv0_lud    = 1;
+      d.expected_uv0_lud = (void *)(uintptr_t)0x9301u;
+      d.native_fn        = (void *)sj_srv_ut_dir_fol_stop;
+      d.nlua_args        = 1;
+      d.nnative_args     = 1;
+      d.arg_kinds[0]     = SJ_DARG_SELF_THIS;
+      d.ret_kind         = SJ_DRET_VOID;
+      d.ud_mt_name       = "S31Fol";
+      d.min_ud_len       = 0x18;
+      d.tag_ofs          = 0x08;
+      d.this_ofs         = 0x00;
+      d.expected_tag     = fake_tag;
+      CHECK(starvejit_register_direct_cfunc(L, &d) == 0, "registered StopFollowing Direct-Bridge");
+
+      ud = (uint8_t *)lua_newuserdata(L, 0x18);
+      memset(ud, 0, 0x18);
+      *(void **)(ud + 0x00) = proxy;
+      *(void **)(ud + 0x08) = fake_tag;
+      luaL_getmetatable(L, "S31Fol");
+      lua_setmetatable(L, -2);
+      lua_setglobal(L, "S31F");
+
+      g_sb_jit_interp_fallbacks = 0;
+      g_s31_fol_stop_calls = 0;
+      g_s31_fol_stop_guid = 0xffffffffu;
+      g_s31_fol_stop_b1 = 0xffu;
+      g_s31_fol_stop_b2 = 0xffu;
+      g_s31_fol_stop_u16 = 0xffffu;
+      CHECK(luaL_dostring(L,
+        "for i = 1, 1000 do\n"
+        "  S31F:StopFollowing()\n"
+        "end\n") == 0,
+        "1000-iter JIT StopFollowing loop ran cleanly");
+      CHECK(g_s31_fol_stop_calls > 600 && g_sb_jit_interp_fallbacks < 400,
+            "Tier-2 JIT compiled StopFollowing via IR_CALLXS");
+      CHECK(g_s31_fol_stop_comp == (void *)comp &&
+            g_s31_fol_stop_guid == 0u &&
+            g_s31_fol_stop_sym != NULL &&
+            g_s31_fol_stop_sym_hash == 0u &&
+            g_s31_fol_stop_sym_pad == 0u &&
+            g_s31_fol_stop_sym_str != NULL &&
+            g_s31_fol_stop_sym_str[0] == '\0' &&
+            g_s31_fol_stop_off_ptr != NULL &&
+            g_s31_fol_stop_off[0] == 0.0f &&
+            g_s31_fol_stop_off[1] == 0.0f &&
+            g_s31_fol_stop_off[2] == 0.0f &&
+            g_s31_fol_stop_b1 == 0u &&
+            g_s31_fol_stop_b2 == 0u &&
+            g_s31_fol_stop_u16 == 0u,
+            "JIT-compiled StopFollowing delivered all 7 valid FollowSymbol arguments");
+      lua_close(L);
+    }
+  }
+
+  /* --- 37B: STARVEJIT-31 Bug A — Retire cPhysicsWaker guard --- */
+  memset(fake_vtbl, 0, sizeof(fake_vtbl));
+  fake_vtbl[6] = (void *)s31_fake_comp_get_tid; /* MSVC vtable+0x30 */
+  c_low.vtbl   = fake_vtbl; c_low.type_id   = 0x10000000u;
+  c_mid.vtbl   = fake_vtbl; c_mid.type_id   = 0x248c82c6u;
+  c_waker.vtbl = fake_vtbl; c_waker.type_id = 0x248c82c7u; /* cPhysicsWaker */
+  c_hi.vtbl    = fake_vtbl; c_hi.type_id    = 0x248c82c8u;
+
+  CHECK(sj_srv_ent_retire_is_nonreentrant_v2(NULL, NULL, NULL, NULL, NULL, 0) == 1,
+        "retire_v2 clean without waker -> 1");
+  CHECK(sj_srv_ent_retire_is_nonreentrant_v2(NULL, NULL, NULL, NULL, NULL, 1) == 0,
+        "retire_v2 with cPhysicsWaker -> 0");
+
+  memset(ent, 0, sizeof(ent));
+  memset(sim, 0, sizeof(sim));
+  memset(gs, 0, sizeof(gs));
+  *(void **)(sim + 0xb8) = gs;
+  *(int32_t *)(gs + 0x20) = 1; /* running (not state==2) */
+  *(void **)(proxy + 0x00) = ent;
+  *(void **)(proxy + 0x08) = sim;
+  *(uint32_t *)(proxy + 0x10) = 42u;
+  *(uint32_t *)(proxy + 0x14) = 1u;
+  *(uint32_t *)(ent + 0x08) = 42u;
+  *(uint32_t *)(sim + 0x80) = 1u;
+
+  /* Empty component array -> no waker -> direct retire succeeds */
+  CHECK(sj_srv_ut_ent_has_phys_waker(ent) == 0, "empty mComponents -> no waker");
+  g_s31_ent_retire_calls = 0;
+  CHECK(sj_srv_ut_dir_ent_retire(proxy) == 0 && g_s31_ent_retire_calls == 1,
+        "Retire clean entity succeeds");
+
+  /* Sorted components without cPhysicsWaker -> no waker */
+  comp_arr[0] = &c_low; comp_arr[1] = &c_mid; comp_arr[2] = &c_hi;
+  *(void **)(ent + 0x100) = &comp_arr[0];
+  *(void **)(ent + 0x108) = &comp_arr[3];
+  CHECK(sj_srv_ut_ent_has_phys_waker(ent) == 0, "sorted mComponents without 0x248c82c7 -> 0");
+  CHECK(sj_srv_ut_dir_ent_retire(proxy) == 0 && g_s31_ent_retire_calls == 2,
+        "Retire entity without cPhysicsWaker succeeds");
+
+  /* cPhysicsWaker present (at start, middle, end) -> MUST bail out (-1)! */
+  comp_arr[0] = &c_waker;
+  *(void **)(ent + 0x100) = &comp_arr[0];
+  *(void **)(ent + 0x108) = &comp_arr[1];
+  CHECK(sj_srv_ut_ent_has_phys_waker(ent) == 1, "single cPhysicsWaker detected");
+  CHECK(sj_srv_ut_dir_ent_retire(proxy) == -1 && g_s31_ent_retire_calls == 2,
+        "Retire with cPhysicsWaker bails out (-1)");
+
+  comp_arr[0] = &c_low; comp_arr[1] = &c_mid; comp_arr[2] = &c_waker; comp_arr[3] = &c_hi;
+  *(void **)(ent + 0x100) = &comp_arr[0];
+  *(void **)(ent + 0x108) = &comp_arr[4];
+  CHECK(sj_srv_ut_ent_has_phys_waker(ent) == 1, "mid cPhysicsWaker detected via bsearch");
+  CHECK(sj_srv_ut_dir_ent_retire(proxy) == -1 && g_s31_ent_retire_calls == 2,
+        "Retire with mid cPhysicsWaker bails out (-1)");
+
+  /* --- 37C: STARVEJIT-31 Bug B — SetPosition / Teleport platform children guard --- */
+  CHECK(sj_srv_dir_setpos_is_leaf_safe_v2(0, 0, 0, 1, 0.0f, 0.0f, 0.0f, 0, 0, 1, 0) == 0,
+        "setpos_v2 platform children -> 0 even when unregistered & zero delta");
+  CHECK(sj_srv_dir_setpos_is_leaf_safe_v2(1, 1, 0, 0, 0.1f, 0.0f, 0.1f, 0, 0, 1, 0) == 1,
+        "setpos_v2 no platform children & small delta -> 1");
+
+  memset(proxy, 0, sizeof(proxy));
+  memset(tr, 0, sizeof(tr));
+  memset(comp, 0, sizeof(comp));
+  memset(ent, 0, sizeof(ent));
+  memset(child_ent, 0, sizeof(child_ent));
+  memset(sim, 0, sizeof(sim));
+  memset(em, 0, sizeof(em));
+  *(void **)(tr + 0x18) = ent;
+  *(void **)(comp + 0x28) = tr;
+  *(void **)(ent + 0xf0) = sim;
+  *(void **)(sim + 0x78) = em;
+  ent[0x1c9] = 1; /* registered */
+  em[0x268]  = 0; /* sleep disabled: platform children STILL trigger OnPhysicsSleep! */
+  *(float *)(tr + 0x38) = 1.0f;
+
+  /* Transform:SetPosition with platform children (+0xb0 != +0xb8) -> MUST bail (-1) */
+  plat_kids[0] = child_ent;
+  *(void **)(ent + 0xb0) = &plat_kids[0];
+  *(void **)(ent + 0xb8) = &plat_kids[1];
+  *(void **)(proxy + 0x08) = tr;
+  g_s31_tr_setpos_calls = 0;
+  CHECK(sj_srv_ut_dir_tr_set_pos(proxy, 1.05, 0.0, 0.0) == -1 && g_s31_tr_setpos_calls == 0,
+        "Transform:SetPosition bails out when ent+0xb0 != ent+0xb8 (platform children)");
+
+  /* Physics:Teleport with platform children -> MUST bail (-1) */
+  *(void **)(proxy + 0x08) = comp;
+  g_sb_tp_pos_calls = 0; g_sb_tp_clr_calls = 0;
+  CHECK(sj_srv_ut_dir_phys_teleport(proxy, 1.05, 0.0, 0.0) == -1 &&
+        g_sb_tp_pos_calls == 0 && g_sb_tp_clr_calls == 0,
+        "Physics:Teleport bails out when ent+0xb0 != ent+0xb8 (platform children)");
+
+  /* Clear platform children -> both succeed! */
+  *(void **)(ent + 0xb8) = *(void **)(ent + 0xb0);
+  *(void **)(proxy + 0x08) = tr;
+  CHECK(sj_srv_ut_dir_tr_set_pos(proxy, 1.05, 0.0, 0.0) == 0 && g_s31_tr_setpos_calls == 1,
+        "Transform:SetPosition succeeds when platform children empty");
+  *(void **)(proxy + 0x08) = comp;
+  CHECK(sj_srv_ut_dir_phys_teleport(proxy, 1.05, 0.0, 0.0) == 0 &&
+        g_sb_tp_pos_calls == 1 && g_sb_tp_clr_calls == 1,
+        "Physics:Teleport succeeds when platform children empty");
+
+  /* Leaf child (no platform children, no grandchildren) -> still fast (0)! */
+  ent_kids[0] = child_ent;
+  *(void **)(ent + 0x88) = &ent_kids[0];
+  *(void **)(ent + 0x90) = &ent_kids[1];
+  *(void **)(proxy + 0x08) = tr;
+  CHECK(sj_srv_ut_dir_tr_set_pos(proxy, 1.05, 0.0, 0.0) == 0 && g_s31_tr_setpos_calls == 2,
+        "Transform:SetPosition with normal leaf child still takes direct path");
+
+  /* Direct child with platform children -> MUST bail (-1)! */
+  *(void **)(child_ent + 0xb0) = &plat_kids[0];
+  *(void **)(child_ent + 0xb8) = &plat_kids[1];
+  CHECK(sj_srv_ut_dir_tr_set_pos(proxy, 1.05, 0.0, 0.0) == -1 && g_s31_tr_setpos_calls == 2,
+        "Transform:SetPosition bails when direct child has platform children");
+  *(void **)(child_ent + 0xb8) = *(void **)(child_ent + 0xb0);
+
+  /* Direct child with grandchildren -> conservative bail (-1) */
+  grand_kids[0] = parent_ent;
+  *(void **)(child_ent + 0x88) = &grand_kids[0];
+  *(void **)(child_ent + 0x90) = &grand_kids[1];
+  CHECK(sj_srv_ut_dir_tr_set_pos(proxy, 1.05, 0.0, 0.0) == -1 && g_s31_tr_setpos_calls == 2,
+        "Transform:SetPosition bails when child subtree has grandchildren");
+
+  /* --- 37D: STARVEJIT-31 Bug C — SetParent all 4 misses --- */
+  CHECK(sj_srv_setparent_decide_v3(NULL, NULL, parent_ent, 0, 0, 0, 0, 1, 0, 0, 0, 0) == 0,
+        "setparent_v3 NULL ent -> 0");
+  CHECK(sj_srv_setparent_decide_v3(ent, parent_ent, parent_ent, 1, 1, 1, 1, 1, 1, 1, 1, 1) == 0,
+        "setparent_v3 same parent -> 0 no-op");
+  CHECK(sj_srv_setparent_decide_v3(ent, NULL, ent, 0, 0, 0, 0, 0, 0, 0, 0, 0) == -1,
+        "setparent_v3 self-parent -> -1");
+  CHECK(sj_srv_setparent_decide_v3(ent, NULL, parent_ent, 1, 0, 0, 0, 0, 0, 0, 0, 0) == -1,
+        "setparent_v3 mRetired != 0 -> -1 (NEVER treated as in_pending_add)");
+  CHECK(sj_srv_setparent_decide_v3(ent, NULL, parent_ent, 0, 1, 0, 0, 0, 0, 0, 0, 0) == -1,
+        "setparent_v3 has_platform != 0 -> -1");
+  CHECK(sj_srv_setparent_decide_v3(ent, NULL, parent_ent, 0, 0, 1, 0, 0, 0, 0, 0, 0) == -1,
+        "setparent_v3 has_platform_children != 0 -> -1");
+  CHECK(sj_srv_setparent_decide_v3(ent, NULL, parent_ent, 0, 0, 0, 0, 1, 1, 1, 1, 1) == 1,
+        "setparent_v3 unregistered (pre-flush) clean -> 1");
+  CHECK(sj_srv_setparent_decide_v3(ent, NULL, parent_ent, 0, 0, 0, 1, 0, 1, 1, 0, 1) == 1,
+        "setparent_v3 registered, em_sleep_on==0, no children -> 1");
+  CHECK(sj_srv_setparent_decide_v3(ent, NULL, parent_ent, 0, 0, 0, 1, 0, 0, 0, 1, 0) == -1,
+        "setparent_v3 registered, has_children -> -1 even if em_sleep_on==0");
+  CHECK(sj_srv_setparent_decide_v3(ent, NULL, parent_ent, 0, 0, 0, 1, 1, 0, 0, 0, 1) == -1,
+        "setparent_v3 same_spawn_tick == 1 -> -1 (OnEntityWake hazard!)");
+  CHECK(sj_srv_setparent_decide_v3(ent, NULL, parent_ent, 0, 0, 0, 1, 1, 0, 0, 0, 0) == 1,
+        "setparent_v3 awake leaf, !can_sleep, spawn_tick != current_tick -> 1");
+  CHECK(sj_srv_setparent_decide_v3(ent, NULL, parent_ent, 0, 0, 0, 1, 1, 1, 0, 0, 0) == -1,
+        "setparent_v3 can_sleep==1 -> -1");
+  CHECK(sj_srv_setparent_decide_v3(ent, NULL, parent_ent, 0, 0, 0, 1, 1, 0, 1, 0, 0) == -1,
+        "setparent_v3 is_sleeping==1 -> -1");
+
+  /* End-to-end Win64 struct offset verification for sj_srv_ut_dir_ent_set_parent */
+  memset(ent, 0, sizeof(ent));
+  memset(parent_ent, 0, sizeof(parent_ent));
+  memset(sim, 0, sizeof(sim));
+  memset(em, 0, sizeof(em));
+  memset(proxy, 0, sizeof(proxy));
+  memset(parent_proxy, 0, sizeof(parent_proxy));
+  *(void **)(ent + 0xf0) = sim;
+  *(void **)(sim + 0x78) = em;
+  *(uint32_t *)(sim + 0x80) = 100u; /* current_tick */
+  *(uint32_t *)(ent + 0x12c) = 99u; /* spawn_tick != current_tick */
+  *(uint32_t *)(ent + 0x08) = 10u;
+  *(uint32_t *)(parent_ent + 0x08) = 20u;
+  *(void **)(proxy + 0x00) = ent;
+  *(void **)(proxy + 0x08) = sim;
+  *(uint32_t *)(proxy + 0x10) = 10u;
+  *(uint32_t *)(proxy + 0x14) = 100u;
+  *(void **)(parent_proxy + 0x00) = parent_ent;
+  *(void **)(parent_proxy + 0x08) = sim;
+  *(uint32_t *)(parent_proxy + 0x10) = 20u;
+  *(uint32_t *)(parent_proxy + 0x14) = 100u;
+  ent[0x1c9] = 1; /* in_spatial_hash */
+  em[0x268]  = 1; /* sleep enabled */
+
+  g_s31_ent_setparent_calls = 0;
+  /* Miss 1: ent+0xc8 != NULL (on platform) -> bail (-1) */
+  *(void **)(ent + 0xc8) = child_ent;
+  CHECK(sj_srv_ut_dir_ent_set_parent(proxy, parent_proxy) == -1 && g_s31_ent_setparent_calls == 0,
+        "SetParent bails when ent+0xc8 != NULL (mPlatform)");
+  *(void **)(ent + 0xc8) = NULL;
+
+  /* Miss 2: ent+0xb0 != ent+0xb8 (platform children) -> bail (-1) */
+  *(void **)(ent + 0xb0) = &plat_kids[0];
+  *(void **)(ent + 0xb8) = &plat_kids[1];
+  CHECK(sj_srv_ut_dir_ent_set_parent(proxy, parent_proxy) == -1 && g_s31_ent_setparent_calls == 0,
+        "SetParent bails when ent+0xb0 != ent+0xb8 (mPlatformChildren)");
+  *(void **)(ent + 0xb8) = *(void **)(ent + 0xb0);
+
+  /* Miss 3: ent[0x20c] != 0 (mRetired) -> MUST bail (-1), NOT fast-path! */
+  ent[0x20c] = 1;
+  CHECK(sj_srv_ut_dir_ent_set_parent(proxy, parent_proxy) == -1 && g_s31_ent_setparent_calls == 0,
+        "SetParent bails when ent[0x20c] != 0 (mRetired)");
+  ent[0x20c] = 0;
+
+  /* Miss 4: ent+0x12c == sim+0x80 (spawn_tick == current_tick) -> bail (-1) */
+  *(uint32_t *)(ent + 0x12c) = 100u;
+  CHECK(sj_srv_ut_dir_ent_set_parent(proxy, parent_proxy) == -1 && g_s31_ent_setparent_calls == 0,
+        "SetParent bails when spawn_tick (+0x12c) == sim->current_tick (+0x80)");
+  *(uint32_t *)(ent + 0x12c) = 99u;
+
+  /* Clean awake non-sleeping leaf on different tick -> direct call succeeds! */
+  CHECK(sj_srv_ut_dir_ent_set_parent(proxy, parent_proxy) == 0 && g_s31_ent_setparent_calls == 1,
+        "SetParent succeeds when all 4 Win64 guards satisfied");
+
+  /* --- 37E: STARVEJIT-31 Bug D — sj_srv_phys_update_active_hook !luaSJ_in_jit(L) --- */
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(L != NULL, "luaL_newstate for luaSJ_in_jit hook test");
+    if (L) {
+      luaL_openlibs(L);
+      CHECK(luaL_dostring(L,
+        "Ents = { [77] = { components = {} } }\n"
+        "function OnPhysicsWake(guid) end\n") == 0,
+        "setup minimal Lua env for UpdateActiveState hook test");
+      /* Set source of OnPhysicsWake to mainfunctions.lua via starvejit_setfuncsource */
+      lua_getglobal(L, "OnPhysicsWake");
+      starvejit_setfuncsource(L, -1, "scripts/mainfunctions.lua");
+      lua_pop(L, 1);
+
+      memset(comp, 0, sizeof(comp));
+      memset(ent, 0, sizeof(ent));
+      memset(sim, 0, sizeof(sim));
+      memset(body, 0, sizeof(body));
+      *(void **)(comp + 0x18) = ent;
+      *(void **)(comp + 0x78) = body;
+      comp[0xa4] = 1; /* active */
+      *(uint32_t *)(ent + 0x08) = 77u;
+      *(void **)(ent + 0xf0) = sim;
+      *(void **)(sim + 0xb0) = L;
+
+      CHECK(luaSJ_in_jit(L) == 0, "luaSJ_in_jit(L) == 0 outside JIT");
+      /* Simulate live JIT trace on C stack (tvref(G(L)->jit_base) != NULL) */
+      setmref(G(L)->jit_base, L->base);
+      CHECK(luaSJ_in_jit(L) == 1, "luaSJ_in_jit(L) == 1 when jit_base != NULL");
+      sj_srv_ut_call_phys_update_active_hook(comp, 1u);
+      CHECK(sj_srv_ut_pw_ro_is_inited(L) == 0,
+            "UpdateActiveState hook skips sj_srv_pw_ro_try_init while luaSJ_in_jit(L) == 1");
+      setmref(G(L)->jit_base, NULL);
+      *(void **)(body + 0xc8) = NULL; /* reset in_bullet set by sb_mock_orig_update_active */
+      CHECK(luaSJ_in_jit(L) == 0, "luaSJ_in_jit(L) == 0 after clearing jit_base");
+      sj_srv_ut_call_phys_update_active_hook(comp, 1u);
+      CHECK(sj_srv_ut_pw_ro_is_inited(L) == 1,
+            "UpdateActiveState hook initializes pw_ro normally when luaSJ_in_jit(L) == 0");
+
+      sj_dst_opt_win64_server_on_lua_close(L);
+      lua_close(L);
+    }
+  }
+
+  sj_srv_ut_setup_phys_mocks(NULL);
+}
+
 int main(void)
 {
   printf("=== StarveJIT Win64 Dedicated Server Opt Wave 1–8 Unit Tests ===\n");
@@ -3705,6 +4196,7 @@ int main(void)
   test_opt32_wave12_hash_rgba_and_jit();
   test_stream_b_follower_abi_and_phys_opt64a();
   test_sjshape_opt64a_and_table_helpers();
+  test_starvejit_n_fol_stop_and_starvejit_31_guards();
 
   printf("\n=== Summary: %d/%d assertions passed (%d failed) ===\n",
          g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);

@@ -4,6 +4,7 @@
 #include <objbase.h>
 #include <dbghelp.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -300,15 +301,39 @@ static void capture_live_minidump(HANDLE process, DWORD pid, NativeSite &site,
     site.status="captured";
 }
 
-static string scan_third_party_dlls(const fs::path &dir)
+static constexpr const wchar_t *kThirdPartyProxies[] = {
+    L"d3d9.dll", L"d3d11.dll", L"dinput8.dll", L"dsound.dll",
+    L"dxgi.dll", L"opengl32.dll", L"version.dll", L"winhttp.dll",
+    L"winmm.dll", L"xinput1_3.dll", L"xinput1_4.dll"
+};
+
+static vector<wstring> third_party_proxy_list()
 {
-    static constexpr const wchar_t *kProxies[] = {
-        L"d3d9.dll", L"d3d11.dll", L"dinput8.dll", L"dsound.dll",
-        L"dxgi.dll", L"opengl32.dll", L"version.dll", L"winhttp.dll",
-        L"winmm.dll", L"xinput1_3.dll", L"xinput1_4.dll"
-    };
+    vector<wstring> list(begin(kThirdPartyProxies), end(kThirdPartyProxies));
+#ifdef SJ_TEST_FIXTURES
+    if (const wchar_t *extra = _wgetenv(L"SJ_TEST_PROXY_DLL")) {
+        if (*extra) list.emplace_back(extra);
+    }
+#endif
+    return list;
+}
+
+static wstring normalize_win32_dir(const fs::path &dir)
+{
+    wstring s = dir.lexically_normal().wstring();
+    if (s.size() >= 8 && _wcsnicmp(s.c_str(), L"\\\\?\\UNC\\", 8) == 0) {
+        s.replace(0, 8, L"\\\\");
+    } else if (s.size() >= 4 && s.compare(0, 4, L"\\\\?\\") == 0) {
+        s.erase(0, 4);
+    }
+    while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    return s;
+}
+
+static string scan_third_party_dlls_on_disk(const fs::path &dir)
+{
     string out;
-    for (const wchar_t *dll : kProxies) {
+    for (const auto &dll : third_party_proxy_list()) {
         DWORD attr=GetFileAttributesW((dir/dll).c_str());
         if (attr!=INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
             if (!out.empty()) out+=',';
@@ -316,6 +341,74 @@ static string scan_third_party_dlls(const fs::path &dir)
         }
     }
     return out;
+}
+
+static bool scan_loaded_third_party_dlls(DWORD pid, HANDLE process, bool can_read,
+                                         const fs::path &dir, string &out)
+{
+    const wstring target_dir = normalize_win32_dir(dir);
+    if (target_dir.empty()) return false;
+    const auto proxies = third_party_proxy_list();
+    vector<bool> found(proxies.size(), false);
+    auto consider = [&](const wchar_t *full_path) {
+        if (!full_path || !*full_path) return;
+        fs::path mp(full_path);
+        wstring mod_dir = normalize_win32_dir(mp.parent_path());
+        if (mod_dir.empty() || _wcsicmp(mod_dir.c_str(), target_dir.c_str()) != 0) return;
+        wstring leaf = mp.filename().wstring();
+        for (size_t i = 0; i < proxies.size(); ++i) {
+            if (_wcsicmp(leaf.c_str(), proxies[i].c_str()) == 0) {
+                found[i] = true;
+                break;
+            }
+        }
+    };
+
+    bool enumerated = false;
+    HANDLE snap = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if (snap != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_BAD_LENGTH) break;
+    }
+    if (snap != INVALID_HANDLE_VALUE) {
+        Handle guard{snap};
+        MODULEENTRY32W me{};
+        me.dwSize = sizeof(me);
+        if (Module32FirstW(snap, &me)) {
+            enumerated = true;
+            do {
+                consider(me.szExePath);
+            } while (Module32NextW(snap, &me));
+        }
+    }
+
+    if (!enumerated && can_read && process) {
+        HMODULE modules[1024];
+        DWORD bytes = 0;
+        if (EnumProcessModulesEx(process, modules, sizeof(modules), &bytes, LIST_MODULES_ALL)) {
+            enumerated = true;
+            const size_t count = min<size_t>(bytes / sizeof(HMODULE), size(modules));
+            for (size_t i = 0; i < count; ++i) {
+                wchar_t mod_path[1024]{};
+                DWORD len = GetModuleFileNameExW(process, modules[i], mod_path, DWORD(size(mod_path) - 1));
+                if (len > 0) {
+                    mod_path[min<size_t>(len, size(mod_path) - 1)] = L'\0';
+                    consider(mod_path);
+                }
+            }
+        }
+    }
+
+    if (!enumerated) return false;
+    out.clear();
+    for (size_t i = 0; i < proxies.size(); ++i) {
+        if (found[i]) {
+            if (!out.empty()) out += ',';
+            out += fs::path(proxies[i]).u8string();
+        }
+    }
+    return true;
 }
 
 struct WinProcess final : Process {
@@ -326,10 +419,23 @@ struct WinProcess final : Process {
     LogTail tail;
     bool can_dump=false;
     bool jit_dump_captured=false;
+    bool modules_sampled=false;
     NativeSite jit_dump_site;
+    fs::path image_dir;
     fs::path telemetry_file;
     ULONGLONG next_sample=0;
+    ULONGLONG next_dll_sample=0;
     std::map<uint64_t,DebugImage> images;
+
+    void sample_third_party_dlls(Diagnostics &s) {
+        string loaded;
+        if (scan_loaded_third_party_dlls(pid, process.h, can_dump, image_dir, loaded)) {
+            s.third_party_dlls = move(loaded);
+            modules_sampled = true;
+        } else if (!modules_sampled && s.third_party_dlls.empty()) {
+            s.third_party_dlls = scan_third_party_dlls_on_disk(image_dir);
+        }
+    }
 
     // If DST cannot write a dump, the process will already be gone when
     // we see its exit status. Cache only the loaded modules' PE identities.
@@ -429,7 +535,7 @@ struct WinProcess final : Process {
 #endif
         auto expected=client ? L"dontstarve_steam_x64.exe" : L"dontstarve_dedicated_server_nullrenderer_x64.exe";
         if (!fixture && _wcsicmp(leaf.c_str(),expected)) return false;
-        s.third_party_dlls=scan_third_party_dlls(image_path.parent_path());
+        image_dir=image_path.parent_path();
         if (!telemetry.empty()) {
             data.h=CreateFileW(telemetry.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                                nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
@@ -485,9 +591,16 @@ struct WinProcess final : Process {
         return false;
     }
     void sample(Diagnostics &s, bool exited) override {
-        if (!exited && can_dump && page && GetTickCount64()>=next_sample) {
-            sample_images();
-            next_sample=GetTickCount64()+10000;
+        if (!exited) {
+            ULONGLONG now = GetTickCount64();
+            if (now >= next_dll_sample) {
+                sample_third_party_dlls(s);
+                next_dll_sample = now + 10000;
+            }
+            if (can_dump && page && now >= next_sample) {
+                sample_images();
+                next_sample = now + 10000;
+            }
         }
         MEMORYSTATUSEX ram{};
         ram.dwLength=sizeof(ram);

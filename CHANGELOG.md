@@ -2,6 +2,23 @@
 
 All notable changes to **StarveJIT** will be documented in this file.
 
+## [1.1.6] - 2026-12-14
+
+Win64/Linux Direct-Bridge re-entry safety, `Follower:StopFollowing` ABI fix, encrypted-mod tail-call depth parity, and crash-reporter accuracy release for **Don't Starve Together Build `765779` (64-bit)**.
+
+- **Upgrade note**: Strongly recommended for all `v1.1.5` users. Quit DST and run the updated `install_windows.bat` (or `bash install_proton.sh` / `bash install_linux.sh --server`) to overwrite in place; no need to uninstall first.
+- **VM Stability & Encrypted Mod Parity (`vm/src/`)**:
+  - Added VM Direct-Bridge re-entry defense-in-depth (`sj_ccall_depth` in `sj_ccall_reenter_begin`/`end`, `luaSJ_in_jit` C API, deferred `lj_trace_flushall` on `vm_exit_interp` with `SAVE_PC` + safe `L->top` preservation for active `TRACE` vmevent listeners, and GC/stack/snapshot latent guards), preventing trace-stack corruption if an engine callback re-enters Lua.
+  - Added Lua 5.1 `LUAI_MAXCALLS` tail-call depth parity across the interpreter (`BC_CALLT_Z` / `vm_callt_depth`), trace recorder (`lj_record_tailcall`), and Linux Method JIT (`lj_mjit.c`), fixing deeply tail-recursive encrypted mods such as `workshop-3783735406` (*信息卡片* `cx:s0101`).
+- **Win64 & Linux Engine Fixes — Zero Performance Compromise (`dst/`)**:
+  - Fixed `Follower:StopFollowing` (`sj_srv_dir_fol_stop`) Win64 7-argument `cFollowerComponent::FollowSymbol` ABI mismatch (plus 16-byte prologue verification), eliminating `0xC0000005` crashes in `cFollowerComponent::SetOffset`.
+  - Guarded Win64 and Linux Direct-Bridge fast paths for `Entity:Retire` (`cPhysicsWaker`), `Transform:SetPosition` / `Physics:Teleport` (platform children / 1-level subtree), `Entity:SetParent` (`mPlatform`, `mPlatformChildren`, `mRetired`, same-tick spawn), and `cPhysicsComponent::UpdateActiveState` (`!luaSJ_in_jit`) so Lua callbacks never re-enter while a JIT trace is active on the C stack.
+  - Added a `LUAI_MAXCCALLS=200` TLS C-call recursion guard to Win64 `sj_dst_lua_pcall`/`sj_dst_lua_xpcall` while preserving Klei `debug.traceback` / `_TRACEBACK` output.
+- **Crash Reporter (`dst/sj_reporter_win64.h`, `dst/reporter/`)**:
+  - Resolved Klei's `APP:Klei/` `-persistent_storage_root` prefix to `<Documents>\Klei\` on Win64 so `client_log.txt`/`server_log.txt` attach reliably.
+  - Switched third-party DLL detection to loaded-module inspection (`CreateToolhelp32Snapshot` / `EnumProcessModulesEx`), eliminating false `dinput8.dll` tags on dedicated servers that never load it.
+  - Added `~ShardLuaProxy()` / `~NetworkLuaProxy()` teardown lookback suppression for clean shard shutdowns and extended `[CRSM]` summary deduplication to vanilla `scripts/` error headers.
+
 ## [1.1.5] - 2026-12-14
 
 Win64 JIT codegen hotfix, engine `SJShape` parity, and crash-reporter grouping release for **Don't Starve Together Build `765779` (64-bit)**.

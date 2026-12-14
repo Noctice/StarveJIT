@@ -148,6 +148,30 @@ def test_r28_bridge_c():
     print("  [PASS] Round 28A Bridge & Zero-Throw Table Helpers C-API suite (static + dynamic, MJIT=1/0)")
 
 
+def test_vm_direct_reentry_c():
+    src = os.path.join(ROOT, "tests", "c_api", "test_vm_direct_reentry.c")
+    inc = os.path.join(ROOT, "vm", "src")
+    lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
+    lib_dir = os.path.join(ROOT, "lib")
+    with tempfile.TemporaryDirectory() as td:
+        bin_st = os.path.join(td, "test_vm_direct_reentry_static")
+        run(["gcc", "-O2", "-Wall", "-Wextra", f"-I{inc}", src, lib_a, "-lm", "-ldl", "-o", bin_st])
+        for mjit in ("1", "0"):
+            env = dict(os.environ, STARVEJIT_MJIT=mjit)
+            out = run([bin_st], env=env, timeout=60)
+            assert "VM_DIRECT_REENTRY_OK" in out, f"Unexpected static output (MJIT={mjit}): {out!r}"
+        so_path = os.path.join(lib_dir, "libstarvejit.so")
+        if os.path.exists(so_path):
+            bin_dyn = os.path.join(td, "test_vm_direct_reentry_dyn")
+            run(["gcc", "-O2", "-Wall", "-Wextra", f"-I{inc}", src, f"-L{lib_dir}", "-lstarvejit",
+                 f"-Wl,-rpath,{lib_dir}", "-lm", "-ldl", "-o", bin_dyn])
+            for mjit in ("1", "0"):
+                env = dict(os.environ, STARVEJIT_MJIT=mjit)
+                out_dyn = run([bin_dyn], env=env, timeout=60)
+                assert "VM_DIRECT_REENTRY_OK" in out_dyn, f"Unexpected dyn output (MJIT={mjit}): {out_dyn!r}"
+    print("  [PASS] STARVEJIT-31 VM Direct-Reentry, luaSJ_in_jit & vmevent deferred flush (static + dynamic, MJIT=1/0)")
+
+
 def test_vm_table_paths():
     lib = os.path.join(ROOT, "lib", "libstarvejit.a")
     with tempfile.TemporaryDirectory() as td:
@@ -941,8 +965,9 @@ def main():
     test_reporter_launcher()
     if jit_compiled:
         test_recff_c()
+        test_vm_direct_reentry_c()
     else:
-        print("  [SKIP] Stage B recff_c (interpreter-only build: LUAJIT_DISABLE_JIT)")
+        print("  [SKIP] Stage B recff_c + VM direct-reentry (interpreter-only build: LUAJIT_DISABLE_JIT)")
     test_r3_direct_bridge_c()
     test_r12_vm_c()
     test_r28_bridge_c()

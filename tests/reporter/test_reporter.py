@@ -617,6 +617,46 @@ LUA ERROR stack traceback:
         self.assertEqual(ex3["value"], "module 'statusannouncer' not found:")
         self.assertIn("../mods/workshop-343753877/modmain.lua", [f["filename"] for f in ex3["stacktrace"]["frames"]])
 
+        # 4. Verbatim STARVEJIT-2P/2Q pattern: CRSM block with stamped
+        # "[ts]: LUA ERROR stack traceback:" must NOT emit a phantom
+        # "Lua runtime error" duplicate alongside the real error.
+        c4 = """[00:00:50]: MOD ERROR: workshop-3783735406 (信息卡片): Mod: workshop-3783735406 (信息卡片)  Error loading mod!
+[string "../mods/workshop-3783735406/modmain.lua"]:1: attempt to call local 'v' (a nil value)
+LUA ERROR stack traceback:
+        ../mods/workshop-3783735406/modmain.lua(1,1)
+        =(tail call) ?
+        =[C] in function 'xpcall'
+        scripts/util.lua(790,1) in function 'RunInEnvironment'
+[00:00:50]: ----------Lua Error Start----------\t
+[00:00:50]: [string "../mods/workshop-3783735406/modmain.lua"]:1: attempt to call local 'v' (a nil value)\t
+[00:00:50]: LUA ERROR stack traceback:
+        ../mods/workshop-3783735406/modmain.lua(1,1)
+        =(tail call) ?
+        =[C] in function 'xpcall'
+        scripts/util.lua(790,1) in function 'RunInEnvironment'
+[00:00:50]: ERROR\t[string "../mods/workshop-3783735406/modmain.lua"]:1: attempt to call local 'v' (a nil value)
+[00:00:50]: TRACEBACK\t../mods/workshop-3783735406/modmain.lua(1,1)
+[00:00:50]: ----------Lua Error End----------\t
+"""
+        e4, _ = self.single("LuaError", body=c4)
+        ex4 = e4["exception"]["values"][0]
+        self.assertEqual(ex4["value"], "attempt to call local 'v' (a nil value)")
+        self.assertIn("../mods/workshop-3783735406/modmain.lua", [f["filename"] for f in ex4["stacktrace"]["frames"]])
+
+        # 5. CRSM summary wrapping a vanilla scripts/... stamped error line +
+        # stamped LUA ERROR stack traceback must also stay inside in_crsm_summary.
+        c5 = """[00:01:12]: scripts/entityscript.lua:1382: attempt to index field 'Transform' (a nil value)
+LUA ERROR stack traceback:
+        scripts/entityscript.lua:1382 in (method) GetPosition (Lua) <1381-1383>
+[00:01:12]: ----------Lua Error Start----------\t
+[00:01:12]: scripts/entityscript.lua:1382: attempt to index field 'Transform' (a nil value)\t
+[00:01:12]: LUA ERROR stack traceback:
+        scripts/entityscript.lua:1382 in (method) GetPosition (Lua) <1381-1383>
+[00:01:12]: ----------Lua Error End----------\t
+"""
+        e5, _ = self.single("LuaError", body=c5)
+        self.assertEqual(e5["exception"]["values"][0]["value"], "attempt to index field 'Transform' (a nil value)")
+
     def test_teardown_exit_one_and_tabbed_load_fe(self):
         # STARVEJIT-1J: post-lua_close + auth-ticket-cancelled exit(1) must be suppressed.
         teardown = (
@@ -629,10 +669,47 @@ LUA ERROR stack traceback:
             "[00:06:31]: [Steam] Auth ticket cancelled\n"
         )
         self.assertEqual(self.run_case("exit_one", teardown), [])
+
+        # STARVEJIT-2E: full-process shutdown (~ShardLuaProxy / ~NetworkLuaProxy /
+        # [Shard] Stopping shard mode + lua_close) must suppress exit(1) even if
+        # the process exits before "[Steam] Auth ticket cancelled".
+        full_teardown_proxies = (
+            "[00:05:31]: Online Server Started on port: 10999\n"
+            "[00:06:24]: [Shard] Stopping shard mode\n"
+            "[00:06:24]: Collecting garbage...\n"
+            "[00:06:24]: lua_gc took 0.07 seconds\n"
+            "[00:06:24]: ~ShardLuaProxy()\n"
+            "[00:06:24]: ~NetworkLuaProxy()\n"
+            "[00:06:24]: ~SimLuaProxy()\n"
+            "[00:06:24]: [Workshop] CancelDownloads for all pending downloads\n"
+            "[00:06:24]: lua_close took 0.07 seconds\n"
+        )
+        self.assertEqual(self.run_case("exit_one", full_teardown_proxies), [])
+
+        full_teardown_shard_only = (
+            "[00:05:31]: Online Server Started on port: 10999\n"
+            "[00:06:24]: ~NetworkLuaProxy()\n"
+            "[00:06:24]: lua_close took 0.05 seconds\n"
+        )
+        self.assertEqual(self.run_case("exit_one", full_teardown_shard_only), [])
+
+        # Mid-session Reset() only logs ~SimLuaProxy() + lua_close (NO full-shutdown
+        # proxy/shard marker) -> exit(1) MUST still be reported!
+        mid_session_reset = (
+            "[00:05:31]: Online Server Started on port: 10999\n"
+            "[00:05:32]: Reset() returning\n"
+            "[00:05:40]: Collecting garbage...\n"
+            "[00:05:40]: ~SimLuaProxy()\n"
+            "[00:05:40]: lua_close took 0.05 seconds\n"
+        )
+        e_reset, _ = self.single("UnexpectedExit", "exit_one", mid_session_reset)
+        self.assertIn("exit-00000001", e_reset["fingerprint"][1])
+
         # After returning to Main Menu (\tLoad FE\t), session must be 'menu' on client,
         # and teardown_done must reset so a mid-menu exit(1) IS still reported.
         back_to_menu = (
             "[00:05:31]: Online Server Started on port: 10999\n"
+            "[00:05:40]: ~ShardLuaProxy()\n"
             "[00:05:40]: lua_close took 0.91 seconds\n"
             "[00:05:40]: [Steam] Auth ticket cancelled\n"
             "[00:05:41]: \tLoad FE\t\n"
@@ -845,11 +922,22 @@ LUA ERROR stack traceback:
         local_bin.mkdir()
         local_fix = local_bin / "SJReportFixture.exe"
         shutil.copy2(FIXTURE, local_fix)
+        # Unloaded proxy DLLs sitting in bin64/ MUST NOT be blamed (STARVEJIT-2N).
         (local_bin / "dinput8.dll").write_bytes(b"")
         (local_bin / "winmm.dll").write_bytes(b"")
-        e, _ = self.single("LuaError", body=LUA, fixture_bin=local_fix)
-        self.assertEqual(e["tags"]["third_party_dlls"], "dinput8.dll,winmm.dll")
-        self.assertEqual(e["contexts"]["dst"]["third_party_dlls"], "dinput8.dll,winmm.dll")
+        self.env["SJ_TEST_PROXY_DLL"] = "dbghelp.dll"
+        e_unloaded, _ = self.single("LuaError", body=LUA, fixture_bin=local_fix)
+        self.assertNotIn("third_party_dlls", e_unloaded["tags"])
+        self.assertNotIn("third_party_dlls", e_unloaded["contexts"]["dst"])
+
+        # A proxy DLL actually loaded from bin64/ MUST be detected while unloaded
+        # siblings (dinput8.dll / winmm.dll) remain excluded.
+        sys_dbghelp = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "dbghelp.dll"
+        if sys_dbghelp.exists():
+            shutil.copy2(sys_dbghelp, local_bin / "dbghelp.dll")
+            e_loaded, _ = self.single("LuaError", body=LUA, fixture_bin=local_fix)
+            self.assertEqual(e_loaded["tags"]["third_party_dlls"], "dbghelp.dll")
+            self.assertEqual(e_loaded["contexts"]["dst"]["third_party_dlls"], "dbghelp.dll")
 
     def test_panic_and_exit(self):
         e,_=self.single("UnexpectedExit","startup_cold",prefix="")

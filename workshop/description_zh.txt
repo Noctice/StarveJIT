@@ -1,6 +1,6 @@
 [h1]StarveJIT[/h1]
 
-[b]v1.1.5 紧急修复 v1.1.4 引入的 Win64 高地址 JIT 常量池偏移崩溃及加密模组（如丰耘秘境）解密报错、Win64 下 table.remove 跨 2GB 内存异常与 SJShape 物理/寻路回调兼容问题。强烈建议所有玩家退出游戏并运行新版 install_windows.bat（或 install_proton.sh）覆盖更新，无需先卸载。[/b]
+[b]v1.1.6 修复 Win64 下 Follower:StopFollowing 闪退、Win64/Linux 引擎直连快路径 Lua 重入崩溃、深度尾调用加密模组（如信息卡片）兼容问题、Win64 pcall 栈溢出保护及崩溃上报日志识别问题。强烈建议所有玩家退出游戏并运行新版 install_windows.bat（或 install_proton.sh）覆盖更新，无需先卸载。[/b]
 
 故障上报默认开启。游戏或专服发生故障时，向 Sentry 发送未经隐私过滤的日志、Lua 局部变量、模组、硬件、运行数据，以及 Windows / Proton 小型转储或 Linux 调用栈。可能包含聊天、个人信息和内存片段。关闭可设置 STARVEJIT_REPORTS=0，Proton 启动选项使用 STARVEJIT_REPORTS=0 %command%。
 https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
@@ -93,6 +93,12 @@ https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
 项目源码与问题反馈：[url=https://github.com/f1sherb0y/StarveJIT]https://github.com/f1sherb0y/StarveJIT[/url]
 
 [h2]更新日志[/h2]
+[b]v1.1.6[/b]　2026-12-14
+[list]
+[*]修复 Win64 下 [code]Follower:StopFollowing[/code] 参数传递错误引发的闪退，并加固 Win64 与 Linux 引擎直连快路径（[code]Retire[/code] / [code]SetPosition[/code] / [code]Teleport[/code] / [code]SetParent[/code] / 物理唤醒）及 VM 层防重入保护（零性能损失）。
+[*]补齐解释器、Trace JIT 与 Method JIT 的 Lua 5.1 尾调用深度一致性，彻底修复《信息卡片》等深度尾调用加密模组的兼容问题，并为 Win64 [code]pcall[/code]/[code]xpcall[/code] 增加防栈溢出保护（保留完整报错栈）。
+[*]改进 Windows 崩溃上报：正确解析 [code]APP:Klei/[/code] 存档日志路径、仅标记进程实际加载的第三方 DLL（避免专服误报 [code]dinput8.dll[/code]），并优化分片退出与 [code][CRSM][/code] 日志去重。
+[/list]
 [b]v1.1.5[/b]　2026-12-14
 [list]
 [*]修复 Win64 高地址 JIT 常量池偏移缺陷（[code]asm_fuseloadk64[/code]），彻底消除 v1.1.4 中的随机 JIT 闪退以及加密模组（如《丰耘秘境》）解密时偶发 [code]poly_block[/code] 空值报错。

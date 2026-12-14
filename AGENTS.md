@@ -1,6 +1,6 @@
 # StarveJIT Agent & Contributor Guide
 
-**StarveJIT** (`v1.1.5`, targeting **Don't Starve Together Build `765779` 64-bit**) is a LuaJIT 2.1–based Lua 5.1 runtime, native DST C++ engine optimizer, and out-of-process crash reporter for Linux x86-64 Dedicated Servers and Windows x86-64 / Proton Clients & Servers.
+**StarveJIT** (`v1.1.6`, targeting **Don't Starve Together Build `765779` 64-bit**) is a LuaJIT 2.1–based Lua 5.1 runtime, native DST C++ engine optimizer, and out-of-process crash reporter for Linux x86-64 Dedicated Servers and Windows x86-64 / Proton Clients & Servers.
 
 For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQUIREMENTS.md).
 

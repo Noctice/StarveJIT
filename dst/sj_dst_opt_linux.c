@@ -105,7 +105,7 @@
 #ifdef STARVEJIT_OPT_UNIT_TEST
 #define SJ_OPT_API
 #else
-#define SJ_OPT_API static
+#define SJ_OPT_API static __attribute__((unused))
 #endif
 
 /* =========================================================================
@@ -4145,6 +4145,67 @@ SJ_OPT_API int sj_dir_ent_retire_is_nonreentrant_r27(const void *netcomp,
   return 1;
 }
 
+#define SJ_LIN_COMP_TYPEID_PHYSICS_WAKER 0x248c82c7u
+
+/* Verified on Build 765779 Linux Server (cEntity::Retire 0x1acac0 ->
+   0x1acb50..0x1acb99, cPhysicsWaker::StaticTypeId 0x1438f0):
+   mComponents is [ent+0xd0..ent+0xd8), sorted ascending by Itanium ABI
+   vtable[+0x38] (slot 7) GetTypeId() vs 0x248c82c7u. */
+static inline int sj_dir_ent_has_phys_waker_linux(const uint8_t *ent)
+{
+  typedef uint32_t (*get_tid_fn)(void *);
+  void *const *beg = *(void *const *const *)(ent + 0xd0);
+  void *const *end = *(void *const *const *)(ent + 0xd8);
+  size_t lo = 0, hi;
+  if (!beg || !end || end <= beg)
+    return 0;
+  hi = (size_t)(end - beg);
+  while (lo < hi) {
+    size_t mid = lo + ((hi - lo) >> 1);
+    void *c = beg[mid];
+    uint32_t tid;
+    if (!c) return 1;
+    tid = ((get_tid_fn)(*(void *const *const *)c)[7])(c);
+    if (tid < SJ_LIN_COMP_TYPEID_PHYSICS_WAKER)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (lo < (size_t)(end - beg)) {
+    void *c = beg[lo];
+    if (!c) return 1;
+    if (((get_tid_fn)(*(void *const *const *)c)[7])(c) == SJ_LIN_COMP_TYPEID_PHYSICS_WAKER)
+      return 1;
+  }
+  return 0;
+}
+
+SJ_OPT_API int sj_dir_ent_retire_is_nonreentrant_v2(const void *netcomp,
+                                                    const void *ch_beg,
+                                                    const void *ch_end,
+                                                    const void *fl_beg,
+                                                    const void *fl_end,
+                                                    int has_phys_waker)
+{
+  if (has_phys_waker)
+    return 0;
+  return sj_dir_ent_retire_is_nonreentrant_r27(netcomp, ch_beg, ch_end, fl_beg, fl_end);
+}
+
+static inline int sj_dir_ent_retire_check_linux(const uint8_t *ent)
+{
+  if (!ent)
+    return 1;
+  if (!sj_dir_ent_retire_is_nonreentrant_r27(
+          *(void *const *)(ent + 0x1b8),
+          *(void *const *)(ent + 0x70), *(void *const *)(ent + 0x78),
+          *(void *const *)(ent + 0xb0), *(void *const *)(ent + 0xb8)))
+    return 0;
+  if (sj_dir_ent_has_phys_waker_linux(ent))
+    return 0;
+  return 1;
+}
+
 /* =========================================================================
 ** Round 28 (Opts 71B-71F + 71A-Part1) Pure Unit-Testable Kernels
 ** ========================================================================= */
@@ -4827,6 +4888,72 @@ SJ_OPT_API int sj_dir_setparent_decide_r29(const void *ent, const void *cur_pare
   return -1;  /* Could sleep/wake -> bail cleanly to stock. */
 }
 
+/* STARVEJIT-31: Complete zero-Lua-reentry decision kernel for Linux Direct-Bridge
+   Entity:SetParent (cEntity::SetParent 0x1ad610, TrySleepEntity 0x1b2ff0,
+   cEntity::SetSleeping 0x1aa6c0, OnEntityMoved 0x1bb060 / 0x1bae60):
+   1. ent+0xa8 != NULL (mPlatform): SetParent calls SetPlatform(NULL) (0x1ad970) -> Lua.
+   2. ent+0x90 != ent+0x98 (mPlatformChildren): OnParentChanged -> OnEntityMoved -> OnPhysicsSleep.
+   3. ent[0x1f4] is mRetired (NOT in_pending_add): bail when retired != 0.
+   4. ent[0x1b1] != 0 (in_spatial_hash): OnEntityMoved & TrySleepEntity can fire
+      OnEntityWake/OnEntitySleep when em[0x220] != 0, including when can_sleep==0 &&
+      is_sleeping==0 if ent->spawn_tick (+0xfc) == sim->current_tick (+0xa8) (0x1aa6d4..0x1aa6e7). */
+SJ_OPT_API int sj_dir_setparent_decide_v3(const void *ent,
+                                          const void *cur_parent,
+                                          const void *new_parent,
+                                          uint8_t is_retired,
+                                          int has_platform,
+                                          int has_platform_children,
+                                          uint8_t in_spatial_hash,
+                                          int em_sleep_on,
+                                          uint8_t can_sleep,
+                                          uint8_t is_sleeping,
+                                          int has_children,
+                                          int same_spawn_tick)
+{
+  if (!ent || cur_parent == new_parent)
+    return 0; /* Exact no-op (zero Lua possible). */
+  if (ent == new_parent)
+    return -1; /* Self-parent -> bail cleanly to stock. */
+  if (is_retired != 0u)
+    return -1; /* mRetired != 0 still runs SetPlatform / OnParentChanged -> bail. */
+  if (has_platform || has_platform_children)
+    return -1; /* SetPlatform(NULL) / OnEntityMoved platform children -> Lua. */
+  if (in_spatial_hash == 0u)
+    return 1; /* Not in SpatialHash (incl. all pre-flush entities): TrySleepEntity & OnEntityMoved return immediately. */
+  if (has_children)
+    return -1; /* Subtree recursion in OnEntityMoved / TrySleepEntity -> bail. */
+  if (!em_sleep_on)
+    return 1; /* em->sleep_enabled == 0 & no children/platform children -> zero Lua. */
+  if (can_sleep == 0u && is_sleeping == 0u && !same_spawn_tick)
+    return 1; /* SleepPred -> SetSleeping(0) early-returns (is_sleeping==0 && spawn_tick!=current_tick). */
+  return -1;
+}
+
+static inline int sj_dir_ent_setparent_check_linux(const uint8_t *ent,
+                                                   const void *parent_ent,
+                                                   int allow_post_flush)
+{
+  const uint8_t *sim, *em;
+  int has_platform, has_plat_children, has_children, em_sleep_on, same_spawn_tick;
+  if (!ent)
+    return 0;
+  if (!allow_post_flush && ent[0x1b1] != 0u) {
+    /* Post-flush direct SetParent disabled: still allow pure no-op, bail otherwise. */
+    return (*(void *const *)(ent + 0x88) == parent_ent) ? 0 : -1;
+  }
+  sim = *(const uint8_t *const *)(ent + 0xc8);
+  em  = sim ? *(const uint8_t *const *)(sim + 0xa0) : NULL;
+  has_platform      = (*(void *const *)(ent + 0xa8) != NULL) ? 1 : 0;
+  has_plat_children = (*(void *const *)(ent + 0x90) != *(void *const *)(ent + 0x98)) ? 1 : 0;
+  has_children      = (*(void *const *)(ent + 0x70) != *(void *const *)(ent + 0x78)) ? 1 : 0;
+  em_sleep_on       = em ? (em[0x220] != 0u) : 1;
+  same_spawn_tick   = (!sim || *(const uint32_t *)(ent + 0xfc) == *(const uint32_t *)(sim + 0xa8)) ? 1 : 0;
+  return sj_dir_setparent_decide_v3(ent, *(void *const *)(ent + 0x88), parent_ent,
+                                    ent[0x1f4], has_platform, has_plat_children,
+                                    ent[0x1b1], em_sleep_on, ent[0x1ae], ent[0x1ac],
+                                    has_children, same_spawn_tick);
+}
+
 /* =========================================================================
 ** Round 19 (Opts 62A-62D) Pure Unit-Testable Kernels
 ** ========================================================================= */
@@ -5463,6 +5590,83 @@ SJ_OPT_API int sj_dir_setpos_is_leaf_safe(int ent_registered, int em_sleep_on,
   return 1;
 }
 
+SJ_OPT_API int sj_dir_setpos_is_leaf_safe_v2(int ent_registered, int em_sleep_on,
+                                             int has_parent, int has_platform_children,
+                                             float dx, float dy, float dz,
+                                             int has_phys, int phys_in_bullet,
+                                             int phys_want_active, int phys_body_flag0)
+{
+  if (has_platform_children)
+    return 0; /* 0x1bb060 -> 0x1bae60 platform children [ent+0x90..0x98] -> OnPhysicsSleep */
+  return sj_dir_setpos_is_leaf_safe(ent_registered, em_sleep_on, has_parent,
+                                    dx, dy, dz, has_phys, phys_in_bullet,
+                                    phys_want_active, phys_body_flag0);
+}
+
+SJ_OPT_API int sj_phys_should_be_active(const uint8_t *phys);
+
+static inline int sj_dir_ent_subtree_has_plat_children_linux(const uint8_t *ent)
+{
+  void *const *cbeg = *(void *const *const *)(ent + 0x70);
+  void *const *cend = *(void *const *const *)(ent + 0x78);
+  while (cbeg < cend) {
+    const uint8_t *ch = (const uint8_t *)(*cbeg++);
+    if (!ch) continue;
+    /* Linux 0x1bae60 recurses into mChildren (+0x70/+0x78) and loops each
+       child's mPlatformChildren (+0x90/+0x98). */
+    if (*(void *const *)(ch + 0x90) != *(void *const *)(ch + 0x98) ||
+        *(void *const *)(ch + 0x70) != *(void *const *)(ch + 0x78))
+      return 1;
+  }
+  return 0;
+}
+
+static inline int sj_dir_setpos_check_leaf_safe_impl(const uint8_t *tr,
+                                                     const uint8_t *phys,
+                                                     float fx, float fy, float fz)
+{
+  const uint8_t *ent = tr ? *(const uint8_t *const *)(tr + 0x18) : NULL;
+  int ent_reg = 0, em_sleep_on = 0, has_parent = 0, has_plat_children = 0;
+  float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+  int has_phys = (phys != NULL), in_bullet = 0, want_act = 0, body_flag0 = 0;
+
+  if (!tr || !ent)
+    return 0;
+  /* STARVEJIT-31: Linux OnEntityMoved (0x1bb060) -> 0x1bae60 loops platform
+     children [ent+0x90..ent+0x98] even when delta_sq <= 1.0f -> OffsetPosition
+     (0x1298e0) -> UpdateActiveState -> OnPhysicsSleep. */
+  if (*(void *const *)(ent + 0x90) != *(void *const *)(ent + 0x98))
+    return 0;
+  if (ent[0x1b1] != 0u) {
+    const uint8_t *sim = *(const uint8_t *const *)(ent + 0xc8);
+    const uint8_t *em  = sim ? *(const uint8_t *const *)(sim + 0xa0) : NULL;
+    ent_reg = 1;
+    if (sj_dir_ent_subtree_has_plat_children_linux(ent))
+      has_plat_children = 1;
+    em_sleep_on = (em && em[0x220] != 0u) ? 1 : 0;
+    if (em_sleep_on) {
+      has_parent = (*(void *const *)(ent + 0x88) != NULL) ? 1 : 0;
+      if (!has_parent) {
+        const float *oldp = (const float *)(tr + 0x50);
+        dx = fx - oldp[0];
+        dy = fy - oldp[1];
+        dz = fz - oldp[2];
+      }
+    }
+  }
+  if (phys) {
+    const uint8_t *body = *(const uint8_t *const *)(phys + 0x78);
+    if (body && *(void *const *)(body + 0xc0) != NULL) {
+      in_bullet = 1;
+      want_act = sj_phys_should_be_active(phys);
+      body_flag0 = ((body[0xe0] & 1u) != 0u) ? 1 : 0;
+    }
+  }
+  return sj_dir_setpos_is_leaf_safe_v2(ent_reg, em_sleep_on, has_parent,
+                                       has_plat_children, dx, dy, dz,
+                                       has_phys, in_bullet, want_act, body_flag0);
+}
+
 /* Opt 64A: Mandatory zero-Lua-reentry decision kernel for Physics velocity/damping
    Direct-Bridge wrappers (SetVel, Stop, SetMotorVel, SetMotorVelOverride,
    ClearMotorVelOverride, SetDamping). All tail-call 0x128750 -> 0x1440e0
@@ -5612,6 +5816,30 @@ SJ_OPT_API cTValue *sj_opt_ut_tab_getstr_fast(const GCtab *t, const GCstr *key)
 SJ_OPT_API int sj_opt_ut_tab_is_empty_fast(const GCtab *t)
 {
   return sj_lj_tab_is_empty_fast(t);
+}
+
+SJ_OPT_API int sj_opt_ut_ent_has_phys_waker(const uint8_t *ent)
+{
+  return sj_dir_ent_has_phys_waker_linux(ent);
+}
+
+SJ_OPT_API int sj_opt_ut_ent_retire_check(const uint8_t *ent)
+{
+  return sj_dir_ent_retire_check_linux(ent);
+}
+
+SJ_OPT_API int sj_opt_ut_ent_setparent_check(const uint8_t *ent,
+                                             const void *parent_ent,
+                                             int allow_post_flush)
+{
+  return sj_dir_ent_setparent_check_linux(ent, parent_ent, allow_post_flush);
+}
+
+SJ_OPT_API int sj_opt_ut_setpos_check_leaf_safe(const uint8_t *tr,
+                                                const uint8_t *phys,
+                                                float fx, float fy, float fz)
+{
+  return sj_dir_setpos_check_leaf_safe_impl(tr, phys, fx, fy, fz);
 }
 #endif
 
@@ -14857,47 +15085,13 @@ static int32_t sj_dir_transform_get_world_pos(void *proxy, double *out)
 
 SJ_OPT_API int sj_phys_should_be_active(const uint8_t *phys);
 
-/* Opt 64A: Mandatory leaf-C zero-Lua-reentry guard for Transform:SetPosition
-   and Physics:Teleport (0x150cb0 / 0x1296b0). Returns 1 ONLY when neither
-   OnEntityMoved (0x1bb060 -> 0x1b3280) nor CheckActive (0x129610 -> 0x1294e0)
-   can invoke Lua; returns 0 to force clean -1 fallback to stock Lua C-call. */
+/* Opt 64A + STARVEJIT-31: Mandatory leaf-C zero-Lua-reentry guard for
+   Transform:SetPosition and Physics:Teleport (0x150cb0 / 0x1296b0). */
 static inline int sj_dir_setpos_check_leaf_safe(const uint8_t *tr,
                                                 const uint8_t *phys,
                                                 float fx, float fy, float fz)
 {
-  const uint8_t *ent = tr ? *(const uint8_t *const *)(tr + 0x18) : NULL;
-  int ent_reg = 0, em_sleep_on = 0, has_parent = 0;
-  float dx = 0.0f, dy = 0.0f, dz = 0.0f;
-  int has_phys = (phys != NULL), in_bullet = 0, want_act = 0, body_flag0 = 0;
-
-  if (!tr || !ent)
-    return 0;
-  if (ent[0x1b1] != 0u) {
-    const uint8_t *sim = *(const uint8_t *const *)(ent + 0xc8);
-    const uint8_t *em  = sim ? *(const uint8_t *const *)(sim + 0xa0) : NULL;
-    ent_reg = 1;
-    em_sleep_on = (em && em[0x220] != 0u) ? 1 : 0;
-    if (em_sleep_on) {
-      has_parent = (*(void *const *)(ent + 0x88) != NULL) ? 1 : 0;
-      if (!has_parent) {
-        const float *oldp = (const float *)(tr + 0x50);
-        dx = fx - oldp[0];
-        dy = fy - oldp[1];
-        dz = fz - oldp[2];
-      }
-    }
-  }
-  if (phys) {
-    const uint8_t *body = *(const uint8_t *const *)(phys + 0x78);
-    if (body && *(void *const *)(body + 0xc0) != NULL) {
-      in_bullet = 1;
-      want_act = sj_phys_should_be_active(phys);
-      body_flag0 = ((body[0xe0] & 1u) != 0u) ? 1 : 0;
-    }
-  }
-  return sj_dir_setpos_is_leaf_safe(ent_reg, em_sleep_on, has_parent,
-                                    dx, dy, dz,
-                                    has_phys, in_bullet, want_act, body_flag0);
+  return sj_dir_setpos_check_leaf_safe_impl(tr, phys, fx, fy, fz);
 }
 
 /* Opt 64A: Mandatory leaf-C guard for Physics velocity/damping setters that
@@ -19135,12 +19329,9 @@ static int32_t sj_dir_ent_retire_r27(void *proxy)
   SJ_RESOLVE_ENTITY_PROXY(proxy, ent);
   if (!ent) return 0; /* Dead entity -> stock Retire returns immediately. */
   /* CRITICAL SOUNDNESS GUARD: cEntity::Retire (0x1acac0) can re-enter Lua
-     via cNetworkComponent (0xe4980 -> 0x1a2680 -> 0x1a03a0) or children
-     (0x1a26f0 -> 0x1a03a0). Only take Direct-Bridge when provably leaf! */
-  if (!sj_dir_ent_retire_is_nonreentrant_r27(
-          *(void *const *)(ent + 0x1b8),
-          *(void *const *)(ent + 0x70), *(void *const *)(ent + 0x78),
-          *(void *const *)(ent + 0xb0), *(void *const *)(ent + 0xb8)))
+     via cNetworkComponent (+0x1b8), children (+0x70/+0x78), followers
+     (+0xb0/+0xb8), or cPhysicsWaker::Disable (0x1439d0 -> OnPhysicsSleep). */
+  if (!sj_dir_ent_retire_check_linux(ent))
     return -1;
   ((ent_retire_fn)(g_opt_pie + DST_OFF_DB_ENTITY_RETIRE_FN))(ent);
   return 0;
@@ -19150,24 +19341,20 @@ static int32_t sj_dir_ent_set_parent_nil_r27(void *proxy, const char *opt_str)
 {
   typedef void (*ent_setparent_c_fn)(void *child, void *parent, uint8_t flag);
   uint8_t *ent;
+  int decision;
   if (opt_str != NULL)
     return -1; /* Non-nil string -> safe fallback. */
   SJ_RESOLVE_ENTITY_PROXY(proxy, ent);
   if (!ent) return 0;
-  /* Already detached -> 0x1ad63a returns immediately (zero-cost no-op). */
-  if (*(void *const *)(ent + 0x88) == NULL)
-    return 0;
-  /* CRITICAL SOUNDNESS GUARD: When ent[0x1f4] == 0, 0x1ad7ec calls 0x1b2ff0
-     which can invoke OnEntitySleep (0x1a03a0). Fall back to sj_ent_setparent_hook! */
-  if (ent[0x1f4] == 0u)
-    return -1;
+  decision = sj_dir_ent_setparent_check_linux(ent, NULL, g_opt_setparent_defer_r29);
+  if (decision <= 0)
+    return decision;
   ((ent_setparent_c_fn)(g_opt_pie + DST_OFF_ENT_SETPARENT_FN))(ent, NULL, 0u);
   return 0;
 }
 
-/* Opt 71A-Part2: Full Direct-Bridge Entity:SetParent(parent_ent_or_nil) using
-   SJ_DARG_OPT_UDATA_THIS. Strict pre-flush guard (ent[0x1f4] != 0) guarantees
-   zero OnEntitySleep/OnEntityWake Lua re-entry inside 0x1ad610! */
+/* Opt 71A-Part2 + STARVEJIT-31: Full Direct-Bridge Entity:SetParent(parent_ent_or_nil)
+   using SJ_DARG_OPT_UDATA_THIS with complete zero-Lua-reentry guard. */
 #ifdef STARVEJIT_HAS_R28_BRIDGE_HELPERS
 static int32_t sj_dir_ent_set_parent_r28(void *self_proxy, void *parent_proxy)
 {
@@ -19182,17 +19369,7 @@ static int32_t sj_dir_ent_set_parent_r28(void *self_proxy, void *parent_proxy)
     if (!parent_ent)
       return 0; /* Exact match to EntityProxy::SetParent 0x1b04d3: invalid parent -> no-op. */
   }
-  if (g_opt_setparent_defer_r29) {
-    /* Opt 72D-1 hygiene fix: ent[0x1aa] is mFlushed (0=pre-flush), ent[0x1f4] is mRemoved. */
-    uint8_t pre_or_rem = (ent[0x1aa] == 0u || ent[0x1f4] != 0u) ? 1u : 0u;
-    decision = sj_dir_setparent_decide_r29(
-        ent, *(void *const *)(ent + 0x88), parent_ent,
-        pre_or_rem, ent[0x1b1], ent[0x1ae], ent[0x1ac],
-        (*(void *const *)(ent + 0x70) != *(void *const *)(ent + 0x78)) ? 1 : 0);
-  } else {
-    decision = sj_dir_setparent_decide_r28(ent, *(void *const *)(ent + 0x88),
-                                           parent_ent, ent[0x1f4]);
-  }
+  decision = sj_dir_ent_setparent_check_linux(ent, parent_ent, g_opt_setparent_defer_r29);
   if (decision <= 0)
     return decision; /* 0 = no-op, -1 = clean pre-mutation bail to stock */
   ((ent_setparent_c_fn)(g_opt_pie + DST_OFF_ENT_SETPARENT_FN))(ent, parent_ent, 0u);
@@ -28528,6 +28705,9 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
     }
   }
 #endif
+
+  if (luaSJ_in_jit(L))
+    return 0; /* STARVEJIT-31: never touch Lua C API while jit_base != NULL */
 
   top = lua_gettop(L);
 

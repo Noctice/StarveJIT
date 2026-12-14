@@ -316,12 +316,82 @@ static void sj_dst_prof_pop(void *self)
   starvejit_profiler_zone_pop();
 }
 
+/* Per-OS-thread C-call nesting depth guard matching PUC-Rio Lua 5.1
+   LUAI_MAXCCALLS (200) + error-handler headroom (+25 = 225). Prevents
+   recursive GLOBAL.pcall / GLOBAL.xpcall (including across coroutines)
+   from exhausting Win64's 1 MiB C stack. Uses native Win32 TLS (zero
+   libwinpthread dependency) and always restores depth before returning. */
+#define SJ_DST_LUAI_MAXCCALLS     200u
+#define SJ_DST_LUAI_MAXCCALLS_ERR (SJ_DST_LUAI_MAXCCALLS + (SJ_DST_LUAI_MAXCCALLS >> 3))
+
+static DWORD g_pcall_depth_tls = TLS_OUT_OF_INDEXES;
+static volatile LONG g_pcall_depth_fallback = 0;
+
+static inline DWORD sj_pcall_depth_slot(void)
+{
+  DWORD slot = g_pcall_depth_tls;
+  if (slot == TLS_OUT_OF_INDEXES) {
+    DWORD alloc = TlsAlloc();
+    if (alloc != TLS_OUT_OF_INDEXES) {
+      DWORD prev = (DWORD)InterlockedCompareExchange(
+          (LONG volatile *)&g_pcall_depth_tls, (LONG)alloc, (LONG)TLS_OUT_OF_INDEXES);
+      if (prev != TLS_OUT_OF_INDEXES) {
+        TlsFree(alloc);
+        slot = prev;
+      } else {
+        slot = alloc;
+      }
+    }
+  }
+  return slot;
+}
+
+static inline uintptr_t sj_pcall_depth_get(void)
+{
+  DWORD slot = sj_pcall_depth_slot();
+  if (slot != TLS_OUT_OF_INDEXES)
+    return (uintptr_t)TlsGetValue(slot);
+  return (uintptr_t)InterlockedCompareExchange(&g_pcall_depth_fallback, 0, 0);
+}
+
+static inline uintptr_t sj_pcall_depth_enter(void)
+{
+  DWORD slot = sj_pcall_depth_slot();
+  if (slot != TLS_OUT_OF_INDEXES) {
+    uintptr_t prev = (uintptr_t)TlsGetValue(slot);
+    TlsSetValue(slot, (LPVOID)(prev + 1u));
+    return prev;
+  }
+  return (uintptr_t)(InterlockedIncrement(&g_pcall_depth_fallback) - 1);
+}
+
+static inline void sj_pcall_depth_leave(uintptr_t prev)
+{
+  DWORD slot = g_pcall_depth_tls;
+  if (slot != TLS_OUT_OF_INDEXES) {
+    TlsSetValue(slot, (LPVOID)prev);
+  } else {
+    InterlockedDecrement(&g_pcall_depth_fallback);
+  }
+}
+
 static int sj_dst_pcall_checked(lua_State *L, int nargs, int nresults, int errfunc)
 {
+  uintptr_t depth = sj_pcall_depth_get();
+  uintptr_t prev;
   int rc;
+  if (depth >= SJ_DST_LUAI_MAXCCALLS_ERR) {
+    int new_top = lua_gettop(L) - (nargs + 1);
+    if (new_top < 0) new_top = 0;
+    lua_settop(L, new_top);
+    lua_pushliteral(L, "C stack overflow");
+    return LUA_ERRERR;
+  }
+  prev = sj_pcall_depth_enter();
   starvejit_profiler_lua_enter(L);
   rc = lua_pcall(L, nargs, nresults, errfunc);
   starvejit_profiler_lua_leave(L);
+  sj_pcall_depth_leave(prev);
   if (rc == 0 && sj_dst_has_error())
     rc = LUA_ERRRUN;
   return rc;
@@ -344,6 +414,12 @@ static int sj_dst_lua_pcall(lua_State *L)
 {
   int status;
   luaL_checkany(L, 1);
+  if (sj_pcall_depth_get() >= SJ_DST_LUAI_MAXCCALLS) {
+    lua_settop(L, 0);
+    lua_pushboolean(L, 0);
+    lua_pushliteral(L, "C stack overflow");
+    return 2;
+  }
   status = sj_dst_pcall_checked(L, lua_gettop(L) - 1, LUA_MULTRET, 0);
   lua_pushboolean(L, (status == 0));
   lua_insert(L, 1);
@@ -353,8 +429,41 @@ static int sj_dst_lua_pcall(lua_State *L)
 static int sj_dst_lua_xpcall(lua_State *L)
 {
   int status;
+  uintptr_t depth;
   luaL_checkany(L, 2);
   lua_settop(L, 2);
+  depth = sj_pcall_depth_get();
+  if (depth >= SJ_DST_LUAI_MAXCCALLS) {
+    if (depth >= SJ_DST_LUAI_MAXCCALLS_ERR) {
+      lua_settop(L, 0);
+      lua_pushboolean(L, 0);
+      lua_pushliteral(L, "error in error handling");
+      return 2;
+    }
+    {
+      uintptr_t prev;
+      lua_pushvalue(L, 2); /* errfunc */
+      lua_pushliteral(L, "C stack overflow");
+      /* Invoke errfunc without sj_dst_has_error() override: Klei's
+         debug.traceback (db_errorfb) unconditionally calls lua_seterror(), so
+         sj_dst_pcall_checked() would flip rc=0 to LUA_ERRRUN and discard the
+         traceback string with "error in error handling". */
+      prev = sj_pcall_depth_enter();
+      starvejit_profiler_lua_enter(L);
+      status = lua_pcall(L, 1, 1, 0);
+      starvejit_profiler_lua_leave(L);
+      sj_pcall_depth_leave(prev);
+    }
+    if (status != 0) {
+      lua_settop(L, 0);
+      lua_pushboolean(L, 0);
+      lua_pushliteral(L, "error in error handling");
+      return 2;
+    }
+    lua_pushboolean(L, 0);
+    lua_insert(L, -2);
+    return 2;
+  }
   lua_insert(L, 1);  /* put error function under function to be called */
   status = sj_dst_pcall_checked(L, 0, LUA_MULTRET, 1);
   lua_pushboolean(L, (status == 0));
@@ -955,10 +1064,16 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
 {
   if (fdwReason == DLL_PROCESS_ATTACH) {
     g_self_module = (HMODULE)hinstDLL;
+    g_pcall_depth_tls = TlsAlloc();
     DisableThreadLibraryCalls(hinstDLL);
     starvejit_dst_inject_init();
-  } else if (fdwReason == DLL_PROCESS_DETACH && !lpvReserved && g_sj_exception_observer) {
-    RemoveVectoredExceptionHandler(g_sj_exception_observer);
+  } else if (fdwReason == DLL_PROCESS_DETACH && !lpvReserved) {
+    if (g_sj_exception_observer)
+      RemoveVectoredExceptionHandler(g_sj_exception_observer);
+    if (g_pcall_depth_tls != TLS_OUT_OF_INDEXES) {
+      TlsFree(g_pcall_depth_tls);
+      g_pcall_depth_tls = TLS_OUT_OF_INDEXES;
+    }
   }
   return TRUE;
 }
