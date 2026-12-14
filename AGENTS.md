@@ -58,6 +58,7 @@ For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQ
      1. `steamcmd` VDF uploads **cannot set Workshop tags**, leaving a stale `version:<old>` tag that mismatches `workshop/modinfo.lua` and traps DST subscribers in an **infinite "Mod Out of Date" update loop**.
      2. `steamcmd +login` starts a competing Steam login session that **kicks the running Steam desktop client offline and breaks Steam Cloud Sync**.
    - **ALWAYS** publish through **`python3 tools/publish_workshop.py`** (`--dry-run` first; `--tags-only` to repair tags). It uses the Steamworks flat C API (`ISteamUGC_v016` + `ISteamUtils_v010`, `SteamAppId=322330`) via the already-running Steam desktop client, sets exact tags `["client_only_mod", "tweak", "utility", "version:<ver>"]`, and verifies `version:<ver>` live against `GetPublishedFileDetails`.
+   - **Workshop BBCode rules (`workshop/description_*.txt`):** NEVER use `[code]` / `[/code]` tags (Steam renders them as full-width block boxes that shatter inline sentences) and keep UTF-8 size `<= 8,000` bytes (Steam's `k_EResultInvalidParam` limit). Enforced by `tools/check_repo_invariants.py`.
    - **NEVER** leave a duplicate `<DST>/mods/StarveJIT` dev copy alongside the subscribed `workshop-3853257361` folder in local DST installations.
 
 ---

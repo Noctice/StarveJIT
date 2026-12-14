@@ -10,6 +10,9 @@ Enforces:
      Reporter headers, diagnose.bat, CHANGELOG.md, and REQUIREMENTS.md.
   4. Dynamic version resolution (no hardcoded VERSION="vX.Y.Z") in
      tools/package_release.sh.
+  5. Steam Workshop BBCode description rules on workshop/description_*.txt:
+     no [code]/[/code] tags (Steam renders them as full-width block boxes)
+     and UTF-8 size <= 8,000 bytes (Steam's k_EResultInvalidParam cap).
 """
 
 from pathlib import Path
@@ -18,6 +21,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 UTF8_BOM = b"\xef\xbb\xbf"
+WORKSHOP_DESC_MAX_BYTES = 8000
 
 
 def check_bat_files(errors):
@@ -138,18 +142,49 @@ def check_versions(errors):
     return ver
 
 
+def check_workshop_descriptions(errors):
+    workshop_dir = ROOT / "workshop"
+    desc_files = sorted(workshop_dir.glob("description_*.txt"))
+    required = {workshop_dir / "description_zh.txt", workshop_dir / "description_en.txt"}
+    for req in sorted(required):
+        if not req.is_file():
+            errors.append(f"Missing Workshop description file: {req.relative_to(ROOT)}")
+    for path in desc_files:
+        rel = path.relative_to(ROOT)
+        raw = path.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            errors.append(f"{rel}: invalid UTF-8 encoding: {exc}")
+            continue
+        if len(raw) > WORKSHOP_DESC_MAX_BYTES:
+            errors.append(
+                f"{rel}: UTF-8 byte length {len(raw)} exceeds Steam Workshop "
+                f"{WORKSHOP_DESC_MAX_BYTES}-byte limit"
+            )
+        hit = re.search(r"\[/?code\]", text, re.IGNORECASE)
+        if hit:
+            line_no = text[: hit.start()].count("\n") + 1
+            errors.append(
+                f"{rel}:{line_no}: forbidden {hit.group(0)} tag "
+                "(Steam Workshop renders [code] as full-width block boxes; use plain text or [b]...[/b])"
+            )
+
+
 def main():
     errors = []
     check_bat_files(errors)
     check_ps1_bom(errors)
     ver = check_versions(errors)
+    check_workshop_descriptions(errors)
     if errors:
         for err in errors:
             print(f"[FAIL] {err}", file=sys.stderr)
         sys.exit(1)
     print(
         f"[OK] All repo invariants passed "
-        f"(version={ver}, 3 .bat strict CRLF/ASCII-launcher, 2 .ps1 UTF-8 BOM, dynamic package_release.sh)"
+        f"(version={ver}, 3 .bat strict CRLF/ASCII-launcher, 2 .ps1 UTF-8 BOM, "
+        f"dynamic package_release.sh, Workshop descriptions <= {WORKSHOP_DESC_MAX_BYTES}B & zero [code] tags)"
     )
 
 
