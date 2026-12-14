@@ -1,13 +1,7 @@
 [h1]StarveJIT[/h1]
 
-[b]v1.1.7 fixes sporadic crashes and mod errors (such as healthbar and UI mods) during long or heavily modded sessions, and improves stability for animations, entity rotation, and multiplayer sync on Windows and Linux with zero performance loss. Quit DST and run the updated install_windows.bat / install_proton.sh — no need to uninstall first.[/b]
-
-Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, mods, hardware, telemetry and Windows/Proton minidumps or Linux stacks on faults. These may include chat, personal data and memory fragments. Set STARVEJIT_REPORTS=0 to disable. On Proton use STARVEJIT_REPORTS=0 %command% in Steam Launch Options.
-https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
-
-A performance engine replacement for [i]Don't Starve Together[/i], focused on high frame rates and broad mod compatibility.
-
-Supported build: [b]DST Build 765779 (64-bit)[/b] — Windows (Client & Self-Hosted), Linux / Steam Deck (Proton), and Linux Dedicated Servers.
+A high-performance engine replacement for [i]Don't Starve Together[/i] — dramatically higher frame rates, lower frame spikes, and broad mod compatibility.
+Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.1.7[/b]
 
 [h2]Performance Comparison[/h2]
 Sustained stress test: 1,504 persistent active entities on screen (781 invincible multi-faction fighting mobs, 50 continuously firing Houndius Shootius turrets, 38 powered Winona's Catapults, 375 active critters, and 50 Scaled Furnaces plus bushes/flowers — zero extinguishing, zero freezing, zero deaths). 10s warmup followed by 20s pure steady-state recording using the same probe script (median of 3 runs):
@@ -81,16 +75,18 @@ Tested builds (all default settings): Vanilla DST (Build 765779), HyperCore Serv
 [*]Does not modify game executables; automatically falls back to Vanilla after game updates until a matching build is released.
 [/list]
 
-[h2]Install and update[/h2]
+[h2]Install and Update[/h2]
 [olist]
 [*]Subscribe, wait for Steam to finish downloading and quit DST. Open [b]steamapps/workshop/content/322330/3853257361[/b] in your Steam library or extract the complete [b]StarveJIT-*-win64-dst.zip[/b] from [url=https://github.com/f1sherb0y/StarveJIT/releases/latest]GitHub Releases[/url].
-[*]Run [b]install_windows.bat[/b] on Windows or [b]bash install_proton.sh[/b] on Proton. Run it again after updates — no need to uninstall first.
+[*]Run [b]install_windows.bat[/b] on Windows or [b]bash install_proton.sh[/b] on Proton. [b]To update after a release, quit DST and re-run the install script — no need to uninstall first.[/b]
 [*]Launch 64-bit DST and enable this companion to check the engine version on the main menu.
 [/olist]
 Manual install: copy [b]dbghelp.dll[/b] and the entire [b]StarveJIT/[/b] folder from [b]bin64/[/b] (or the ZIP) into your DST [b]bin64/[/b] folder.
 Uninstall: quit DST and run [b]uninstall_windows.bat[/b] or [b]bash uninstall_proton.sh[/b].
 
-Source & issues: [url=https://github.com/f1sherb0y/StarveJIT]https://github.com/f1sherb0y/StarveJIT[/url]
+[h2]Crash Reporting & Privacy[/h2]
+Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, mods, hardware, telemetry and Windows/Proton minidumps or Linux stacks on faults. These may include chat, personal data and memory fragments. Set [b]STARVEJIT_REPORTS=0[/b] to disable; on Proton, use [b]STARVEJIT_REPORTS=0 %command%[/b] in Steam Launch Options.
+Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md]docs/windows-crash-reporting.md[/url]
 
 [h2]Recent Updates[/h2]
 [b]v1.1.7[/b] — 2026-12-14
@@ -110,3 +106,5 @@ Source & issues: [url=https://github.com/f1sherb0y/StarveJIT]https://github.com/
 [*]Fixed rare missed physics, pathfinding, and sleep callbacks, and improved crash report diagnostics.
 [/list]
 For earlier releases and full technical details, see [url=https://github.com/f1sherb0y/StarveJIT/blob/main/CHANGELOG.md]CHANGELOG.md[/url].
+
+Source & issues: [url=https://github.com/f1sherb0y/StarveJIT]https://github.com/f1sherb0y/StarveJIT[/url]
