@@ -49,6 +49,15 @@ extern int sj_opt_ut_ent_setparent_check(const uint8_t *ent,
 extern int sj_opt_ut_setpos_check_leaf_safe(const uint8_t *tr,
                                             const uint8_t *phys,
                                             float fx, float fy, float fz);
+extern int sj_dir_setrot_is_leaf_safe(int has_platform_children,
+                                      int has_phys,
+                                      int phys_vel_safe);
+extern int sj_opt_ut_setrot_check_leaf_safe(const uint8_t *tr);
+extern int sj_opt_ut_setfaced_decide_linux(const uint8_t *tr, int faced);
+extern int sj_dir_ent_flush_local_dirty_nv_decide(int has_ent,
+                                                  int has_netcomp,
+                                                  uint8_t has_dirty_nv);
+extern int32_t sj_opt_ut_dir_ent_flush_local_dirty_nv(void *proxy);
 
 static int g_fail = 0;
 
@@ -291,12 +300,135 @@ static void test_luaSJ_in_jit_api(void)
   lua_close(L);
 }
 
+static void test_v117_setrot_and_setfaced_linux(void)
+{
+  uint8_t tr[0x200], ent[0x240], child_ent[0x240], phys[0x100], waker[0x80];
+  void *plat_kids[2];
+
+  /* Pure kernel truth table */
+  CHECK(sj_dir_setrot_is_leaf_safe(0, 0, 1) == 1, "setrot kernel: safe no-phys -> 1");
+  CHECK(sj_dir_setrot_is_leaf_safe(0, 1, 1) == 1, "setrot kernel: safe phys -> 1");
+  CHECK(sj_dir_setrot_is_leaf_safe(1, 0, 1) == 0, "setrot kernel: platform children -> 0");
+  CHECK(sj_dir_setrot_is_leaf_safe(0, 1, 0) == 0, "setrot kernel: enabled phys waker -> 0");
+  CHECK(sj_dir_setrot_is_leaf_safe(1, 1, 0) == 0, "setrot kernel: both hazards -> 0");
+
+  /* Real Linux Build 765779 struct layout:
+     tr+0x18 ent, tr+0x28 phys, tr+0x194 facing_model,
+     ent+0x90/+0x98 mPlatformChildren, phys+0x20 waker, waker[0x68] enabled. */
+  memset(tr, 0, sizeof(tr));
+  memset(ent, 0, sizeof(ent));
+  memset(child_ent, 0, sizeof(child_ent));
+  memset(phys, 0, sizeof(phys));
+  memset(waker, 0, sizeof(waker));
+  *(void **)(tr + 0x18) = ent;
+
+  CHECK(sj_opt_ut_setrot_check_leaf_safe(tr) == 1,
+        "Linux SetRotation safe entity (no phys) -> 1");
+
+  *(void **)(tr + 0x28) = phys;
+  CHECK(sj_opt_ut_setrot_check_leaf_safe(tr) == 1,
+        "Linux SetRotation safe entity (phys, NULL waker) -> 1");
+
+  *(void **)(phys + 0x20) = waker;
+  waker[0x68] = 0u;
+  CHECK(sj_opt_ut_setrot_check_leaf_safe(tr) == 1,
+        "Linux SetRotation safe entity (phys, disabled waker) -> 1");
+
+  waker[0x68] = 1u;
+  CHECK(sj_opt_ut_setrot_check_leaf_safe(tr) == 0,
+        "Linux SetRotation with enabled cPhysicsWaker (waker[0x68]!=0) -> 0");
+  waker[0x68] = 0u;
+
+  plat_kids[0] = child_ent;
+  *(void **)(ent + 0x90) = &plat_kids[0];
+  *(void **)(ent + 0x98) = &plat_kids[1];
+  CHECK(sj_opt_ut_setrot_check_leaf_safe(tr) == 0,
+        "Linux SetRotation with mPlatformChildren (ent+0x90!=ent+0x98) -> 0");
+  *(void **)(ent + 0x98) = *(void **)(ent + 0x90);
+
+  *(void **)(tr + 0x18) = NULL;
+  CHECK(sj_opt_ut_setrot_check_leaf_safe(tr) == 0,
+        "Linux SetRotation NULL ent -> 0");
+  *(void **)(tr + 0x18) = ent;
+
+  /* SetFacingModel: unchanged (+0x194 == faced) -> 0 no-op even with hazards;
+     changed checks SetRotation leaf safety (1 = safe, -1 = bail). */
+  *(int32_t *)(tr + 0x194) = 1; /* FourFaced */
+  *(void **)(ent + 0x90) = &plat_kids[0];
+  *(void **)(ent + 0x98) = &plat_kids[1];
+  waker[0x68] = 1u;
+  CHECK(sj_opt_ut_setfaced_decide_linux(tr, 1) == 0,
+        "Linux SetFacingModel unchanged mode -> 0 no-op even with hazards");
+
+  waker[0x68] = 0u;
+  CHECK(sj_opt_ut_setfaced_decide_linux(tr, 3) == -1,
+        "Linux SetFacingModel changed mode with mPlatformChildren -> -1");
+  *(void **)(ent + 0x98) = *(void **)(ent + 0x90);
+
+  waker[0x68] = 1u;
+  CHECK(sj_opt_ut_setfaced_decide_linux(tr, 3) == -1,
+        "Linux SetFacingModel changed mode with enabled cPhysicsWaker -> -1");
+  waker[0x68] = 0u;
+
+  CHECK(sj_opt_ut_setfaced_decide_linux(tr, 3) == 1,
+        "Linux SetFacingModel changed mode on safe entity -> 1");
+}
+
+static void test_v117_flush_local_dirty_nv_linux(void)
+{
+  uint8_t proxy[0x20], ent[0x240], sim[0x100], netcomp[0x40];
+
+  /* Pure kernel truth table */
+  CHECK(sj_dir_ent_flush_local_dirty_nv_decide(0, 0, 0) == 0, "flush_nv: no ent -> 0");
+  CHECK(sj_dir_ent_flush_local_dirty_nv_decide(0, 1, 1) == 0, "flush_nv: no ent -> 0");
+  CHECK(sj_dir_ent_flush_local_dirty_nv_decide(1, 0, 1) == 0, "flush_nv: no netcomp -> 0");
+  CHECK(sj_dir_ent_flush_local_dirty_nv_decide(1, 1, 0) == 0, "flush_nv: clean nv -> 0");
+  CHECK(sj_dir_ent_flush_local_dirty_nv_decide(1, 1, 1) == -1, "flush_nv: dirty nv -> -1 bailout");
+
+  /* Real Linux Build 765779 EntityProxy + cEntity layout:
+     proxy+0x00 ent, proxy+0x08 sim, proxy+0x10 guid, proxy+0x14 step;
+     sim+0xa8 step; ent+0x08 guid, ent+0x1b8 netcomp, ent[0x1b3] has_dirty_nv. */
+  memset(proxy, 0, sizeof(proxy));
+  memset(ent, 0, sizeof(ent));
+  memset(sim, 0, sizeof(sim));
+  memset(netcomp, 0, sizeof(netcomp));
+  *(void **)(proxy + 0x00) = ent;
+  *(void **)(proxy + 0x08) = sim;
+  *(uint32_t *)(proxy + 0x10) = 77u;
+  *(uint32_t *)(proxy + 0x14) = 10u;
+  *(uint32_t *)(sim + 0xa8)   = 10u;
+  *(uint32_t *)(ent + 0x08)   = 77u;
+
+  /* No netcomp -> fast leaf no-op (0) even if dirty flag set */
+  ent[0x1b3] = 1u;
+  CHECK(sj_opt_ut_dir_ent_flush_local_dirty_nv(proxy) == 0,
+        "Linux FlushLocalDirtyNetVars without netcomp -> 0 no-op");
+
+  /* Netcomp present, clean -> fast leaf no-op (0) */
+  *(void **)(ent + 0x1b8) = netcomp;
+  ent[0x1b3] = 0u;
+  CHECK(sj_opt_ut_dir_ent_flush_local_dirty_nv(proxy) == 0,
+        "Linux FlushLocalDirtyNetVars clean entity -> 0 no-op");
+
+  /* Netcomp present AND dirty -> MUST bail (-1) so stock 0x1afc00 -> 0x1ae2e0 runs outside JIT! */
+  ent[0x1b3] = 1u;
+  CHECK(sj_opt_ut_dir_ent_flush_local_dirty_nv(proxy) == -1,
+        "Linux FlushLocalDirtyNetVars dirty entity -> -1 bailout");
+
+  /* Invalid/NULL proxy entity -> 0 no-op */
+  *(void **)(proxy + 0x00) = NULL;
+  CHECK(sj_opt_ut_dir_ent_flush_local_dirty_nv(proxy) == 0,
+        "Linux FlushLocalDirtyNetVars NULL ent -> 0 no-op");
+}
+
 int main(void)
 {
   test_retire_phys_waker_linux();
   test_setpos_platform_children_linux();
   test_setparent_4_misses_linux();
   test_luaSJ_in_jit_api();
+  test_v117_setrot_and_setfaced_linux();
+  test_v117_flush_local_dirty_nv_linux();
   if (g_fail) {
     fprintf(stderr, "FAILED: %d assertion(s)\n", g_fail);
     return 1;

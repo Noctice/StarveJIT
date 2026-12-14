@@ -5677,6 +5677,100 @@ SJ_OPT_API int sj_phys_vel_is_leaf_safe_decide(int has_waker, int waker_enabled)
   return (!has_waker || !waker_enabled) ? 1 : 0;
 }
 
+/* v1.1.7 (Verifier #3): Mandatory leaf-C zero-Lua-reentry guard for Linux
+   Transform:SetRotation (0x150e80) and SetFacingModel (0x151250 -> 0x150e80).
+   Three Lua re-entry paths exist inside cTransformComponent::SetRotation:
+     1. ent->mPlatformChildren [ent+0x90..ent+0x98] non-empty ->
+        cPhysicsComponent::OffsetPosition (0x1298e0) -> UpdateActiveState -> OnPhysicsSleep
+     2. ent->mPlatformChildren [ent+0x90..ent+0x98] non-empty ->
+        cTransformComponent::OffsetPosition (0x150cd0) -> OnEntityMoved -> OnEntityWake/Sleep
+     3. ent's cPhysicsComponent (cached at tr+0x28) -> cPhysicsComponent::SetRotation (0x128e20) ->
+        WakePhysicsWaker (0x128750) -> cPhysicsWaker (0x1440e0) -> OnPhysicsWake
+        (only when phys->mWaker [phys+0x20] != NULL && waker->mEnabled [waker+0x68] != 0). */
+SJ_OPT_API int sj_dir_setrot_is_leaf_safe(int has_platform_children,
+                                          int has_phys,
+                                          int phys_vel_safe)
+{
+  if (has_platform_children)
+    return 0;
+  if (has_phys && !phys_vel_safe)
+    return 0;
+  return 1;
+}
+
+static inline int sj_dir_setrot_check_leaf_safe_impl(const uint8_t *tr)
+{
+  const uint8_t *ent = tr ? *(const uint8_t *const *)(tr + 0x18) : NULL;
+  const uint8_t *phys;
+  int has_plat_children, has_phys, vel_safe;
+  if (!tr || !ent)
+    return 0;
+  has_plat_children = (*(void *const *)(ent + 0x90) != *(void *const *)(ent + 0x98)) ? 1 : 0;
+  phys = *(const uint8_t *const *)(tr + 0x28);
+  has_phys = (phys != NULL) ? 1 : 0;
+  if (phys) {
+    const uint8_t *waker = *(const uint8_t *const *)(phys + 0x20);
+    vel_safe = sj_phys_vel_is_leaf_safe_decide(waker != NULL,
+                                               (waker && waker[0x68] != 0u) ? 1 : 0);
+  } else {
+    vel_safe = 1;
+  }
+  return sj_dir_setrot_is_leaf_safe(has_plat_children, has_phys, vel_safe);
+}
+
+/* Returns: 0 = unchanged no-op (exact match to 0x151250), 1 = safe direct call, -1 = bailout. */
+static inline int sj_dir_setfaced_decide_linux(const uint8_t *tr, int faced)
+{
+  if (!tr) return -1;
+  if (*(const int32_t *)(tr + 0x194) == faced)
+    return 0;
+  return sj_dir_setrot_check_leaf_safe_impl(tr) ? 1 : -1;
+}
+
+/* EntityProxy::Resolve() matching 0x1af2b0 / 0x1af770 / 0x1af5d0.
+   Macro form ensures always-inline across both normal and target("no-sse") leaves. */
+#define SJ_RESOLVE_ENTITY_PROXY(proxy_ptr, ent_out) do { \
+  uint8_t *_p = (uint8_t *)(proxy_ptr); \
+  uint8_t *_ent = *(uint8_t **)(_p + 0x00); \
+  uint8_t *_sim = *(uint8_t **)(_p + 0x08); \
+  if (_sim) { \
+    uint32_t _step = *(const uint32_t *)(_sim + 0xa8); \
+    if (_step > *(const uint32_t *)(_p + 0x14)) { \
+      if (_ent && *(const uint32_t *)(_ent + 0x08) == *(const uint32_t *)(_p + 0x10)) { \
+        *(uint32_t *)(_p + 0x14) = _step; \
+      } else { \
+        *(uint8_t **)(_p + 0x00) = NULL; \
+        *(uint32_t *)(_p + 0x14) = *(const uint32_t *)(_sim + 0xa8); \
+        _ent = NULL; \
+      } \
+    } \
+  } \
+  (ent_out) = _ent; \
+} while (0)
+
+/* v1.1.7 (Verifier #3): Mandatory decision kernel for Linux
+   Entity:FlushLocalDirtyNetVars (0x1afc00 -> 0x1ae2e0 -> PushEntityEvent -> lua_pcall).
+   Returns 0 (pure inline no-op matching 0x1afc00) when !ent || !netcomp || !has_dirty_nv;
+   returns -1 (clean bailout to stock Lua C-call) when a dirty netvar flush would fire Lua. */
+SJ_OPT_API int sj_dir_ent_flush_local_dirty_nv_decide(int has_ent,
+                                                      int has_netcomp,
+                                                      uint8_t has_dirty_nv)
+{
+  if (has_ent && has_netcomp && has_dirty_nv != 0u)
+    return -1;
+  return 0;
+}
+
+static inline int32_t sj_dir_ent_flush_local_dirty_nv_impl(void *proxy)
+{
+  uint8_t *ent;
+  SJ_RESOLVE_ENTITY_PROXY(proxy, ent);
+  return (int32_t)sj_dir_ent_flush_local_dirty_nv_decide(
+      ent != NULL,
+      (ent && *(void *const *)(ent + 0x1b8) != NULL) ? 1 : 0,
+      ent ? ent[0x1b3] : 0u);
+}
+
 SJ_OPT_API uint8_t sj_tagset_has_tag_u32(const uint32_t *arr, uint32_t n,
                                          uint32_t tag);
 
@@ -5840,6 +5934,21 @@ SJ_OPT_API int sj_opt_ut_setpos_check_leaf_safe(const uint8_t *tr,
                                                 float fx, float fy, float fz)
 {
   return sj_dir_setpos_check_leaf_safe_impl(tr, phys, fx, fy, fz);
+}
+
+SJ_OPT_API int sj_opt_ut_setrot_check_leaf_safe(const uint8_t *tr)
+{
+  return sj_dir_setrot_check_leaf_safe_impl(tr);
+}
+
+SJ_OPT_API int sj_opt_ut_setfaced_decide_linux(const uint8_t *tr, int faced)
+{
+  return sj_dir_setfaced_decide_linux(tr, faced);
+}
+
+SJ_OPT_API int32_t sj_opt_ut_dir_ent_flush_local_dirty_nv(void *proxy)
+{
+  return sj_dir_ent_flush_local_dirty_nv_impl(proxy);
 }
 #endif
 
@@ -15012,27 +15121,6 @@ SJ_OPT_API void sj_anim_show_inline(uint8_t *comp, uint32_t hash)
 
 #if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_DIRECT_CFUNC)
 
-/* EntityProxy::Resolve() matching 0x1af2b0 / 0x1af770 / 0x1af5d0.
-   Macro form ensures always-inline across both normal and target("no-sse") leaves. */
-#define SJ_RESOLVE_ENTITY_PROXY(proxy_ptr, ent_out) do { \
-  uint8_t *_p = (uint8_t *)(proxy_ptr); \
-  uint8_t *_ent = *(uint8_t **)(_p + 0x00); \
-  uint8_t *_sim = *(uint8_t **)(_p + 0x08); \
-  if (_sim) { \
-    uint32_t _step = *(const uint32_t *)(_sim + 0xa8); \
-    if (_step > *(const uint32_t *)(_p + 0x14)) { \
-      if (_ent && *(const uint32_t *)(_ent + 0x08) == *(const uint32_t *)(_p + 0x10)) { \
-        *(uint32_t *)(_p + 0x14) = _step; \
-      } else { \
-        *(uint8_t **)(_p + 0x00) = NULL; \
-        *(uint32_t *)(_p + 0x14) = *(const uint32_t *)(_sim + 0xa8); \
-        _ent = NULL; \
-      } \
-    } \
-  } \
-  (ent_out) = _ent; \
-} while (0)
-
 /* ComponentProxy::Resolve() matching Transform/Physics/AnimState/Map.
    Macro form ensures always-inline across both normal and target("no-sse") leaves.
    Returns NULL WITHOUT mutating proxy on stale/invalid component so caller
@@ -15142,6 +15230,8 @@ static int32_t sj_dir_transform_set_rot(void *proxy, double deg)
   typedef void (*tr_setrot_fn)(void *comp, int a, int b, float deg_f);
   uint8_t *comp = *(uint8_t **)((uint8_t *)proxy + 0x08);
   if (!comp) return -1;
+  if (!sj_dir_setrot_check_leaf_safe_impl(comp))
+    return -1; /* v1.1.7: platform children or enabled cPhysicsWaker -> deopt */
   ((tr_setrot_fn)(g_opt_pie + DST_OFF_DB_TRANSFORM_SETROT_FN))(comp, 1, 1, (float)deg);
   return 0;
 }
@@ -15973,7 +16063,11 @@ static int32_t sj_dir_transform_set_faced_impl(void *proxy, int faced)
 {
   typedef void (*tr_setfaced_fn)(void *comp, int faced, int flag);
   uint8_t *comp = sj_resolve_comp_proxy((uint8_t *)proxy);
+  int dec;
   if (!comp) return -1;
+  dec = sj_dir_setfaced_decide_linux(comp, faced);
+  if (dec <= 0)
+    return dec;
   ((tr_setfaced_fn)(g_opt_pie + DST_OFF_DB_TRANSFORM_SETFACED_FN))(comp, faced, 0);
   return 0;
 }
@@ -19528,12 +19622,11 @@ static int32_t sj_dir_ent_can_predict_mvmt_r30(void *proxy)
 
 static int32_t sj_dir_ent_flush_local_dirty_nv_r30(void *proxy)
 {
-  typedef void (*ent_flush_nv_fn)(void *ent);
-  uint8_t *ent;
-  SJ_RESOLVE_ENTITY_PROXY(proxy, ent);
-  if (ent && *(void *const *)(ent + 0x1b8) != NULL && ent[0x1b3] != 0u)
-    ((ent_flush_nv_fn)(g_opt_pie + DST_OFF_DB_ENT_FLUSHLOCALNV_FN))(ent);
-  return 0;
+  /* v1.1.7 (Verifier #3): When dirty local netvars exist, cEntity::FlushLocalDirtyNetVars
+     (0x1ae2e0) calls PushEntityEvent (0x1a2680) -> lua_pcall (0x421200). Bail out (-1)
+     to stock EntityProxy::FlushLocalDirtyNetVars (0x1afc00) when flush is needed; stay
+     on the zero-call inline leaf fast path (return 0) when entity is clean/no-netcomp. */
+  return sj_dir_ent_flush_local_dirty_nv_impl(proxy);
 }
 
 static const SjDirectSpec g_dst_direct_specs_r30[] = {

@@ -501,6 +501,228 @@ static void test_unwind_depth_no_leak(void)
   printf("  [PASS] test_unwind_depth_no_leak (pcall/cpcall/resume/lua_call)\n");
 }
 
+/* Test 6 (STARVEJIT-3C): BC_FUNCC / BC_FUNCF side traces must load unmodified
+** non-inherited SLOAD argument slots (J->base[i] == 0 after lj_snap_replay)
+** before recff_c / sj_direct_check_pre / recff_stitch / lj_ffrecord_mjitcall.
+*/
+typedef struct {
+  void *tag;
+  void *self_ptr;
+  double x, y, z;
+  int calls;
+} FakeTransform3C;
+
+static int g_tag_3c = 0x3c;
+static int g_deopt_3c = 0;
+
+static int32_t nat_set_pos_3c(void *self_ptr, double x, double y, double z)
+{
+  FakeTransform3C *tr = (FakeTransform3C *)self_ptr;
+  if (g_deopt_3c)
+    return -1; /* Force Direct-Bridge deopt to BC_FUNCC pre-call snapshot. */
+  tr->x = x; tr->y = y; tr->z = z;
+  tr->calls++;
+  return 0;
+}
+
+static int l_set_pos_3c(lua_State *L)
+{
+  FakeTransform3C *tr = (FakeTransform3C *)luaL_checkudata(L, 1, "FakeTransform3C");
+  double x = luaL_checknumber(L, 2);
+  double y = luaL_checknumber(L, 3);
+  double z = luaL_checknumber(L, 4);
+  tr->x = x; tr->y = y; tr->z = z;
+  tr->calls++;
+  return 0;
+}
+
+static int32_t nat_set_pos_multi_3c(void *self_ptr, const char *label, double x, double y)
+{
+  FakeTransform3C *tr = (FakeTransform3C *)self_ptr;
+  if (g_deopt_3c)
+    return -1;
+  assert(label != NULL && strcmp(label, "ok_lbl") == 0);
+  tr->x = x; tr->y = y;
+  tr->calls++;
+  return 0;
+}
+
+static int l_set_pos_multi_3c(lua_State *L)
+{
+  /* Also exercises 2nd unmodified non-inherited arg (tag string) + re-entry blacklist -> recff_stitch. */
+  FakeTransform3C *tr = (FakeTransform3C *)luaL_checkudata(L, 1, "FakeTransform3C");
+  const char *label = luaL_checkstring(L, 2);
+  double x = luaL_checknumber(L, 3);
+  double y = luaL_checknumber(L, 4);
+  assert(strcmp(label, "ok_lbl") == 0);
+  tr->x = x; tr->y = y;
+  tr->calls++;
+  if (g_deopt_3c == 2) {
+    /* Trigger re-entry once so sj_ccall blacklists this fn -> forces recff_stitch path! */
+    lua_getglobal(L, "__sj_3c_noop");
+    lua_call(L, 0, 0);
+  }
+  return 0;
+}
+
+static int l_new_transform_3c(lua_State *L)
+{
+  FakeTransform3C *tr = (FakeTransform3C *)lua_newuserdata(L, sizeof(FakeTransform3C));
+  tr->tag = &g_tag_3c;
+  tr->self_ptr = tr;
+  tr->x = tr->y = tr->z = 0.0;
+  tr->calls = 0;
+  luaL_getmetatable(L, "FakeTransform3C");
+  lua_setmetatable(L, -2);
+  return 1;
+}
+
+static int l_get_transform_3c(lua_State *L)
+{
+  FakeTransform3C *tr = (FakeTransform3C *)luaL_checkudata(L, 1, "FakeTransform3C");
+  lua_pushnumber(L, tr->x);
+  lua_pushnumber(L, tr->y);
+  lua_pushnumber(L, tr->z);
+  lua_pushinteger(L, tr->calls);
+  return 4;
+}
+
+static int l_set_deopt_3c(lua_State *L)
+{
+  g_deopt_3c = (int)luaL_checkinteger(L, 1);
+  return 0;
+}
+
+static void test_side_trace_unloaded_call_args_3c(void)
+{
+  lua_State *L = luaL_newstate();
+  assert(L != NULL);
+  luaL_openlibs(L);
+
+  luaL_newmetatable(L, "FakeTransform3C");
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  lua_pushcfunction(L, l_set_pos_3c);
+  lua_setfield(L, -2, "SetPosition");
+  lua_pushcfunction(L, l_set_pos_multi_3c);
+  lua_setfield(L, -2, "SetPosMulti");
+  lua_pushcfunction(L, l_get_transform_3c);
+  lua_setfield(L, -2, "GetStats");
+  lua_pop(L, 1);
+
+  lua_pushcfunction(L, l_new_transform_3c);
+  lua_setglobal(L, "NewTransform3C");
+  lua_pushcfunction(L, l_set_deopt_3c);
+  lua_setglobal(L, "SetDeopt3C");
+
+  SJDirectCFuncDesc d;
+  memset(&d, 0, sizeof(d));
+  d.lua_cfunc = l_set_pos_3c;
+  d.native_fn = (void *)nat_set_pos_3c;
+  d.ud_mt_name = "FakeTransform3C";
+  d.min_ud_len = (uint32_t)sizeof(FakeTransform3C);
+  d.tag_ofs = 0;
+  d.this_ofs = (uint32_t)sizeof(void *);
+  d.expected_tag = &g_tag_3c;
+  d.nlua_args = 4;
+  d.min_lua_args = 4;
+  d.nnative_args = 4;
+  d.arg_kinds[0] = SJ_DARG_SELF_THIS; d.arg_lua_pos[0] = 1;
+  d.arg_kinds[1] = SJ_DARG_NUM;       d.arg_lua_pos[1] = 2;
+  d.arg_kinds[2] = SJ_DARG_NUM;       d.arg_lua_pos[2] = 3;
+  d.arg_kinds[3] = SJ_DARG_NUM;       d.arg_lua_pos[3] = 4;
+  d.ret_kind = SJ_DRET_VOID;
+  d.flags = 0;
+  assert(starvejit_register_direct_cfunc(L, &d) == 0);
+
+  /* Register SetPosMulti as Direct-Bridge too so deopt -> BC_FUNCC side trace -> recff_stitch is exercised. */
+  SJDirectCFuncDesc d2;
+  memset(&d2, 0, sizeof(d2));
+  d2.lua_cfunc = l_set_pos_multi_3c;
+  d2.native_fn = (void *)nat_set_pos_multi_3c;
+  d2.ud_mt_name = "FakeTransform3C";
+  d2.min_ud_len = (uint32_t)sizeof(FakeTransform3C);
+  d2.tag_ofs = 0;
+  d2.this_ofs = (uint32_t)sizeof(void *);
+  d2.expected_tag = &g_tag_3c;
+  d2.nlua_args = 4;
+  d2.min_lua_args = 4;
+  d2.nnative_args = 4;
+  d2.arg_kinds[0] = SJ_DARG_SELF_THIS; d2.arg_lua_pos[0] = 1;
+  d2.arg_kinds[1] = SJ_DARG_STR_PTR;   d2.arg_lua_pos[1] = 2;
+  d2.arg_kinds[2] = SJ_DARG_NUM;       d2.arg_lua_pos[2] = 3;
+  d2.arg_kinds[3] = SJ_DARG_NUM;       d2.arg_lua_pos[3] = 4;
+  d2.ret_kind = SJ_DRET_VOID;
+  d2.flags = 0;
+  assert(starvejit_register_direct_cfunc(L, &d2) == 0);
+
+  const char *script =
+    "function __sj_3c_noop() end\n"
+    "-- 6a: Exact STARVEJIT-3C repro (dychealthbar.lua CALLM + stitch/IR_RETF + Direct-Bridge -1 deopt)\n"
+    "local function get_xyz(i)\n"
+    "  local _ = string.gsub('a', 'a', 'b')\n"
+    "  return i, i + 1, i + 2\n"
+    "end\n"
+    "local function spawn_and_pos(ent, i)\n"
+    "  ent.Transform:SetPosition(get_xyz(i))\n"
+    "end\n"
+    "local ent = { Transform = NewTransform3C() }\n"
+    "SetDeopt3C(0)\n"
+    "for i = 1, 150 do spawn_and_pos(ent, i) end\n"
+    "SetDeopt3C(1)\n"
+    "for i = 151, 300 do spawn_and_pos(ent, i) end\n"
+    "local x, y, z, calls = ent.Transform:GetStats()\n"
+    "assert(x == 300 and y == 301 and z == 302 and calls == 300,\n"
+    "       string.format('6a stats mismatch: %s %s %s %s', tostring(x), tostring(y), tostring(z), tostring(calls)))\n"
+    "\n"
+    "-- 6b: Multiple unmodified non-inherited SLOAD args + blacklisted recff_c -> recff_stitch path\n"
+    "local function get_xy(i)\n"
+    "  local _ = string.gsub('a', 'a', 'b')\n"
+    "  return i, i + 10\n"
+    "end\n"
+    "local function call_multi(ent2, lbl, i)\n"
+    "  ent2.Transform:SetPosMulti(lbl, get_xy(i))\n"
+    "end\n"
+    "local ent2 = { Transform = NewTransform3C() }\n"
+    "SetDeopt3C(0)\n"
+    "for i = 1, 120 do call_multi(ent2, 'ok_lbl', i) end\n"
+    "SetDeopt3C(2)\n"
+    "for i = 121, 240 do call_multi(ent2, 'ok_lbl', i) end\n"
+    "local x2, y2, _z2, calls2 = ent2.Transform:GetStats()\n"
+    "assert(x2 == 240 and y2 == 250 and calls2 == 240,\n"
+    "       string.format('6b stats mismatch: %s %s %s', tostring(x2), tostring(y2), tostring(calls2)))\n"
+    "\n"
+    "-- 6c: BC_FUNCF MJIT bridge sibling (lj_ffrecord_mjitcall) with stitched CALLM args\n"
+    "local fa, fb\n"
+    "function fa(self, a, b, c)\n"
+    "  assert(self ~= nil and type(self) == 'table', '6c MJIT self became nil')\n"
+    "  if a < 0 then return fb(self, a + 1, b, c) + 1 end\n"
+    "  return self.v + a + b + c\n"
+    "end\n"
+    "function fb(self, a, b, c) return fa(self, a, b, c) + 1 end\n"
+    "local obj = setmetatable({ v = 10 }, { __index = { calc = fa } })\n"
+    "for i = 1, 150 do fa(obj, -12, 1, 2) end\n"
+    "local function mjit_loop(o, n)\n"
+    "  local acc = 0\n"
+    "  for i = 1, n do acc = acc + o:calc(get_xyz(i)) end\n"
+    "  return acc\n"
+    "end\n"
+    "local sum1 = mjit_loop(obj, 120)\n"
+    "assert(sum1 > 0)\n"
+    "for co_i = 1, 50 do\n"
+    "  local co = coroutine.create(function() return mjit_loop(obj, 2) end)\n"
+    "  local ok, res = coroutine.resume(co)\n"
+    "  assert(ok and res == 35, '6c coroutine mismatch: ' .. tostring(res))\n"
+    "end\n";
+
+  if (luaL_dostring(L, script) != 0) {
+    fprintf(stderr, "FAIL test_side_trace_unloaded_call_args_3c: %s\n", lua_tostring(L, -1));
+    abort();
+  }
+  lua_close(L);
+  printf("  [PASS] test_side_trace_unloaded_call_args_3c (BC_FUNCC Direct-Bridge/recff_stitch + BC_FUNCF MJIT)\n");
+}
+
 int main(void)
 {
   printf("Running StarveJIT VM Direct-Reentry & luaSJ_in_jit tests...\n");
@@ -508,6 +730,7 @@ int main(void)
   test_gc_collect_in_direct_reentry();
   test_deferred_flush_on_vm_exit_interp();
   test_unwind_depth_no_leak();
+  test_side_trace_unloaded_call_args_3c();
   printf("VM_DIRECT_REENTRY_OK\n");
   return 0;
 }

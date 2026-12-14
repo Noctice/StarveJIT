@@ -8,7 +8,7 @@ This document defines required behavior and how to evaluate it. Performance targ
 
 ## 1. Supported platforms and delivery
 
-The current release baseline is **StarveJIT 1.1.6 for DST build 765779, 64-bit**. Each release must identify its supported game build and process roles.
+The current release baseline is **StarveJIT 1.1.7 for DST build 765779, 64-bit**. Each release must identify its supported game build and process roles.
 
 | ID | Platform | Required coverage |
 | --- | --- | --- |

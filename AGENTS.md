@@ -1,6 +1,6 @@
 # StarveJIT Agent & Contributor Guide
 
-**StarveJIT** (`v1.1.6`, targeting **Don't Starve Together Build `765779` 64-bit**) is a LuaJIT 2.1–based Lua 5.1 runtime, native DST C++ engine optimizer, and out-of-process crash reporter for Linux x86-64 Dedicated Servers and Windows x86-64 / Proton Clients & Servers.
+**StarveJIT** (`v1.1.7`, targeting **Don't Starve Together Build `765779` 64-bit**) is a LuaJIT 2.1–based Lua 5.1 runtime, native DST C++ engine optimizer, and out-of-process crash reporter for Linux x86-64 Dedicated Servers and Windows x86-64 / Proton Clients & Servers.
 
 For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQUIREMENTS.md).
 
@@ -8,7 +8,7 @@ For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQ
 
 | Path | Role | Size / Notes |
 |---|---|---|
-| `vm/src/` | Customized LuaJIT 2.1 VM (`-DLUAJIT_DISABLE_FFI -DSTARVEJIT=1`). Key additions: `sj_luac51.c` (Lua 5.1 `\x1bLuaQ` transpiler/dumper), `lj_mjit.c` (9.4k LOC, Linux x86-64 SysV Tier-1 Method JIT), `sj_profiler.c` (5.6k LOC native profiler). | 75 touched files, 768 `#if* STARVEJIT` guards. |
+| `vm/src/` | Customized LuaJIT 2.1 VM (`-DLUAJIT_DISABLE_FFI -DSTARVEJIT=1`). Key additions: `sj_luac51.c` (Lua 5.1 `\x1bLuaQ` transpiler/dumper), `lj_mjit.c` (9.4k LOC, Linux x86-64 SysV Tier-1 Method JIT), `sj_profiler.c` (5.6k LOC native profiler), `sj_mcode_verify.h` (`#ifdef SJ_VERIFIER` post-assembly x86-64 MCode verifier). | 75+ touched files, zero verifier overhead in release builds. |
 | `dst/sj_dst_inject.c` | Linux `LD_PRELOAD` injector (`libstarvejit_dst.so`): GNU Build-ID check + 115 Lua C-API detours. | 859 LOC |
 | `dst/sj_dst_opt_linux.c` | Linux Dedicated Server C++ engine optimizations (Opts 1–75D, 271 Direct-Bridge leaves). | **43.3k LOC monolith** (search by `Opt <N>` or symbol name). |
 | `dst/sj_dst_inject_win64.c` | Win64 `dbghelp.dll` lazy-forwarding proxy (`dbghelp_proxy.S`, `dbghelp.def`) + PE header check + 111 Lua C-API detours for **both** Client and Server EXEs. | 964 LOC |
@@ -17,9 +17,9 @@ For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQ
 | `dst/sj_dst_bindings.c`, `sj_dst_guid.h` | Shared DST C bindings & fast GUID lookup helper. | Clean shared helpers. |
 | `dst/reporter/`, `dst/sj_reporter_*.h`, `dst/sj_*_crash.h` | Out-of-process C++17 Sentry crash reporter (`starvejit-reporter` / `StarveJITReporter.exe`), signal/VEH recorders, and shared telemetry (`sj_telemetry.h`). | 3.1k LOC across 10 modular files. |
 | `dst/starvejit-dst-win64-{install,uninstall,diagnose}.bat` | Native Windows installers and 2.2k LOC polyglot `.bat` + PowerShell diagnostic tool (`diagnose_windows.bat`). | Strict encoding rules (see §2.7). |
-| `tools/` | `verify_win64_rvas.py`, `check_repo_invariants.py`, `publish_workshop.py`, `stage_reporter.sh`, `package_release.sh`, `package_workshop.sh`, `build_pgo.sh`, `install.{sh,ps1}`, `sjprof.py`, `sjcode.py`. | Release, Workshop, RVA & profiler tooling. |
+| `tools/` | `verify_win64_rvas.py`, `verify_bin_cfg.py`, `check_repo_invariants.py`, `publish_workshop.py`, `stage_reporter.sh`, `package_release.sh`, `package_workshop.sh`, `build_pgo.sh`, `install.{sh,ps1}`, `sjprof.py`, `sjcode.py`. | Release, Workshop, RVA, binary CFG & profiler tooling. |
 | `workshop/` | Client-only Steam Workshop companion mod (`modinfo.lua` is the single source of truth for version). | Never edits Klei Lua scripts. |
-| `tests/` | `conformance/`, `c_api/`, `dst/`, `reporter/`, `upstream/luajit/`, `dst_gameplay/` (live DST suite). | See §3 Test Matrix. |
+| `tests/` | `conformance/`, `c_api/`, `dst/`, `fuzz/` (`diff_fuzz.py`), `reporter/`, `upstream/luajit/`, `dst_gameplay/` (live DST suite). | See §3 Test Matrix. |
 
 ---
 
@@ -67,10 +67,10 @@ For mandatory compatibility and performance contracts, see [REQUIREMENTS.md](REQ
 | Subsystem Changed | Build Command(s) | Exact Verification Command(s) |
 |---|---|---|
 | **Repo invariants (versions, `.bat` CRLF/ASCII, `.ps1` BOM)** | — | `make test-invariants` (or `python3 tools/check_repo_invariants.py`) |
-| **VM core / Lua 5.1 parity / JIT / MJIT / Profiler** | `make vm` | `make test` · `make diff-test` · `make test-upstream` |
+| **VM core / Lua 5.1 parity / JIT / MJIT / Profiler** | `make vm` | `make test` · `make diff-test` · `make test-upstream` · `make verify-vm` (isolated `build/verifier/starvejit` w/ MCode verifier, 4-region `>2 GiB` High-VA, `0xCC` poison, asserts) · `make fuzz-diff` (`FUZZ_COUNT=500`, differential Lua 5.1 fuzzer vs `lua5.1`) |
 | **Win64 VM & SEH unwind (`lj_err.c`, `lj_asm_x86.h`)** | `make vm-win64` | `make test-win64` (Wine smoke) + native Win64 compile/run of `tests/c_api/test_win64_seh_av.c` against `lib/libstarvejit_win64.a` |
-| **Linux DST injector & engine opts (`sj_dst_opt_linux.c`)** | `make dst` | `make test` · `make test-dst-opt` (compiles `tests/c_api/test_dst_opt_linux_r*.c` with `-DSTARVEJIT_OPT_UNIT_TEST`) |
-| **Win64 Unified Engine (`sj_dst_opt_win64_server.c`, `sj_dst_win64_rvas.h`)** | `make dst-win64` | `make verify-rvas` (`python3 tests/dst/test_win64_rvas.py` + `tools/verify_win64_rvas.py`) · compile/run `tests/c_api/test_dst_opt_win64_server.c` (`-DSTARVEJIT_WIN64_SRV_UNIT_TEST`) on Win64 |
+| **Linux DST injector & engine opts (`sj_dst_opt_linux.c`)** | `make dst` | `make test` · `make test-dst-opt` (compiles `tests/c_api/test_dst_opt_linux_r*.c` with `-DSTARVEJIT_OPT_UNIT_TEST`) · `make verify-bin-cfg` |
+| **Win64 Unified Engine (`sj_dst_opt_win64_server.c`, `sj_dst_win64_rvas.h`)** | `make dst-win64` | `make verify-rvas` (`python3 tests/dst/test_win64_rvas.py` + `tools/verify_win64_rvas.py`) · `make verify-bin-cfg` (ABI, `NOFPRCLOBBER` XMM purity & `lua_pcall` re-entry CFG verifier; auto-skips if DST binaries absent) · compile/run `tests/c_api/test_dst_opt_win64_server.c` (`-DSTARVEJIT_WIN64_SRV_UNIT_TEST`) on Win64 |
 | **Win64 Client Opts (`sj_dst_opt_win64.c`: NetPace, Bloom, GLES2)** | `make dst-win64` | Host: `gcc -O2 -Ivm/src -Idst tests/c_api/test_dst_opt_win64_r12.c -lm` · Win64 native: `x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -DSTARVEJIT=1 -DSTARVEJIT_WIN64_CLI_UNIT_TEST -Ivm/src -Idst tests/c_api/test_dst_opt_win64_client.c lib/libstarvejit_win64.a -static-libgcc -lm` |
 | **Crash Reporter (`dst/reporter/*`, `sj_*_crash.h`, `diagnose.bat`)** | `make reporter-linux` / `make reporter-win64` | `make test-reporter` (CMake `-DSJ_REPORTER_TESTS=ON` + `python3 tests/reporter/test_reporter.py`, Linux + native Windows; loopback `127.0.0.1` only!) |
 | **Linux / Proton / Win64 Installers (`tools/install.*`, `dst/*.bat`)** | `make dst-win64` | `python3 tests/dst/test_linux_setup.py` · Windows PS 5.1: `tests/dst/test_win64_setup.ps1 -Package <dir>` |

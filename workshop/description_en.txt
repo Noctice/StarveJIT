@@ -1,6 +1,6 @@
 [h1]StarveJIT[/h1]
 
-[b]v1.1.6 fixes Follower:StopFollowing Win64 crashes, Direct-Bridge Lua re-entry crashes across Win64 & Linux, encrypted-mod tail-call depth parity (e.g. workshop-3783735406), Win64 pcall recursion safety, and APP:Klei/ crash-reporter log attachment. Quit DST and run the updated install_windows.bat / install_proton.sh — no need to uninstall first.[/b]
+[b]v1.1.7 fixes polymorphic SJPIC side-trace crashes, BC_FUNCC/BC_FUNCF side-trace silent nil-argument bugs (e.g. dychealthbar Transform:SetPosition), Win64 AnimState:SetHaunted float ABI, and Transform:SetRotation / Set*Faced / FlushLocalDirtyNetVars Lua re-entry guards (zero hot-path overhead). Quit DST and run the updated install_windows.bat / install_proton.sh — no need to uninstall first.[/b]
 
 Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, mods, hardware, telemetry and Windows/Proton minidumps or Linux stacks on faults. These may include chat, personal data and memory fragments. Set STARVEJIT_REPORTS=0 to disable. On Proton use STARVEJIT_REPORTS=0 %command% in Steam Launch Options.
 https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md

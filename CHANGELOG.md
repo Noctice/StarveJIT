@@ -2,6 +2,21 @@
 
 All notable changes to **StarveJIT** will be documented in this file.
 
+## [1.1.7] - 2026-12-14
+
+VM SJPIC & side-trace argument-preservation fixes, Win64/Linux Direct-Bridge ABI & Lua re-entry hardening, and permanent adoption of 4 automated VM/binary verifiers for **Don't Starve Together Build `765779` (64-bit)**.
+
+- **Upgrade note**: Strongly recommended for all `v1.1.6` users. Quit DST and run the updated `install_windows.bat` (or `bash install_proton.sh` / `bash install_linux.sh --server`) to overwrite in place; no need to uninstall first.
+- **VM Stability & Codegen Fixes (`vm/src/`)**:
+  - **SJPIC side-trace `sj_pic_reg` clobber (`STARVEJIT-3B`):** Excluded `parent->snap[E].sj_pic_reg` from `pallow` in `asm_head_side` so pre-vmstate `asm_stack_check` never overwrites the parent PIC dispatch register before exiting to `exitstub(E)` (fixing `0xC0000005` crashes in `sj_pic_closure_capped` when wide polymorphic children run on fresh stacks), gated `asm_stack_check`/`asm_calldepth_check` PIC disqualification properly, added `!irref_isk(lref)` on `pk == 1`, preserved active PIC hubs on stack-check exits (`sj_pic_has_key`), and added cold-path pointer/tag validation in `lj_trace_exit` (zero hot-path overhead).
+  - **`BC_FUNCC`/`BC_FUNCF` side-trace unloaded-slot fix (`STARVEJIT-3C`):** Materialized unloaded `J->base[0..maxslot-1]` slots via `lj_record_sload` (`getslot`) in `lj_ffrecord_func`, `lj_ffrecord_mjitcall`, and `rec_func_vararg`, and added `arg != 0` assertions/runtime guards in `lj_ffrecord_post_ccall` and `sj_record_direct_ccall` so omitted unmodified `IR_SLOAD` arguments on side traces never silently degrade to `nil` (fixing mod errors such as `dychealthbar` `bad argument #1 to '?' (Transform expected, got nil)`).
+- **Win64 & Linux Engine Direct-Bridge Fixes — Zero Performance Compromise (`dst/`)**:
+  - Fixed Win64 Client & Server `AnimState:SetHaunted` (`sj_srv_dir_anim_set_haunted`) calling convention from `void (*)(void *, uint8_t)` to `void (*)(void *, float)` passing `1.0f`/`0.0f` in `xmm1` (matching Build `765779` `ucomiss`/`movss`).
+  - Guarded `Transform:SetRotation` and `Transform:SetNoFaced`/`SetTwoFaced`/`SetFourFaced`/`SetSixFaced`/`SetEightFaced` on Win64 & Linux against `mPlatformChildren` and active `cPhysicsWaker` Lua re-entry paths (with fast zero-call no-op when facing mode is unchanged).
+  - Guarded Linux `Entity:FlushLocalDirtyNetVars` (`sj_dir_ent_flush_local_dirty_nv_r30`) so clean entities return in O(1) while dirty local netvars (`ent[0x1b3] != 0`) cleanly fall back to Lua for `cSimulation::PushEntityEvent`.
+- **Permanent Automated Verification & CI Guardrails**:
+  - Adopted all 4 zero-production-overhead verifiers into the repository and GitHub Actions CI: `#ifdef SJ_VERIFIER` post-assembly x86-64 MCode verifier (`vm/src/sj_mcode_verify.h`) & 4-region `>2 GiB` High-VA / `0xCC` poison / contract assertions (`make verify-vm`), Build `765779` binary ABI / `NOFPRCLOBBER` XMM purity / transitive `lua_pcall` CFG verifier (`tools/verify_bin_cfg.py`, `make verify-bin-cfg`), and 22-generator differential Lua 5.1 fuzzer (`tests/fuzz/diff_fuzz.py`, `make fuzz-diff`).
+
 ## [1.1.6] - 2026-12-14
 
 Win64/Linux Direct-Bridge re-entry safety, `Follower:StopFollowing` ABI fix, encrypted-mod tail-call depth parity, and crash-reporter accuracy release for **Don't Starve Together Build `765779` (64-bit)**.

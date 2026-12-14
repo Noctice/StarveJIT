@@ -16,10 +16,16 @@ STARVEJIT_WIN64_A := $(LIB_DIR)/libstarvejit_win64.a
 STARVEJIT_WIN64_DLL := $(LIB_DIR)/win64/dbghelp.dll
 
 VM_XCFLAGS ?= -DLUAJIT_DISABLE_FFI -DSTARVEJIT=1
+VERIFIER_DIR := $(ROOT)/build/verifier
+VERIFIER_BIN := $(VERIFIER_DIR)/starvejit
+VERIFIER_A := $(VERIFIER_DIR)/libstarvejit.a
+VERIFIER_XCFLAGS ?= -DLUAJIT_USE_SYSMALLOC -DLUAJIT_DISABLE_FFI -DSTARVEJIT=1 -DLUA_USE_ASSERT -DSJ_VERIFIER=1 -g
+FUZZ_COUNT ?= 500
+FUZZ_SEED ?= 1
 WIN64_CROSS ?= x86_64-w64-mingw32-
 MAKE_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 
-.PHONY: all vm dst vm-win64 dst-win64 clean test test-win64 diff-test test-upstream bench package-release package-workshop verify-rvas test-reporter test-invariants test-dst-opt
+.PHONY: all vm dst vm-win64 dst-win64 clean test test-win64 diff-test test-upstream bench package-release package-workshop verify-rvas test-reporter test-invariants test-dst-opt verify-vm-build verify-vm fuzz-diff verify-bin-cfg
 
 define atomic_install
 	@cp -f $(1) $(2).tmp.$$$$ && mv -f $(2).tmp.$$$$ $(2) || { rm -f $(2).tmp.$$$$; exit 1; }
@@ -90,6 +96,67 @@ verify-rvas:
 	@python3 $(ROOT)/tools/verify_win64_rvas.py
 	@python3 $(ROOT)/tests/dst/test_win64_rvas.py
 
+verify-vm-build:
+	@bash -euo pipefail -c ' \
+		need=0; \
+		if [ ! -x "$(VERIFIER_BIN)" ] || [ ! -f "$(VERIFIER_A)" ]; then \
+			need=1; \
+		elif [ -n "$$(find "$(VM_DIR)" -maxdepth 2 \( -name "*.c" -o -name "*.h" -o -name "*.dasc" -o -name "Makefile" \) -newer "$(VERIFIER_BIN)" -print -quit)" ]; then \
+			need=1; \
+		fi; \
+		if [ "$$need" -eq 0 ]; then exit 0; fi; \
+		rm -rf "$(VERIFIER_DIR)/vm"; \
+		mkdir -p "$(VERIFIER_DIR)/vm/src"; \
+		ln -sfn "$(ROOT)/vm/dynasm" "$(VERIFIER_DIR)/vm/dynasm"; \
+		tar -C "$(VM_DIR)" \
+			--exclude="*.o" --exclude="*.a" --exclude="*.so" --exclude="*.so.*" \
+			--exclude="luajit" --exclude="luajit.exe" --exclude=".target" \
+			--exclude="host/buildvm" --exclude="host/minilua" --exclude="host/buildvm_arch.h" \
+			--exclude="lj_bcdef.h" --exclude="lj_ffdef.h" --exclude="lj_libdef.h" \
+			--exclude="lj_recdef.h" --exclude="lj_folddef.h" --exclude="lj_vm.S" --exclude="lj_vm.s" \
+			--exclude="luajit.h" --exclude="luajit_relver.txt" \
+			-cf - . | tar -C "$(VERIFIER_DIR)/vm/src" -xf -; \
+		if git -C "$(ROOT)" rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
+			git -C "$(ROOT)" log -1 --format=%ct > "$(VERIFIER_DIR)/vm/src/luajit_relver.txt" 2>/dev/null || true; \
+		fi; \
+		$(MAKE) -C "$(VERIFIER_DIR)/vm/src" -j"$(MAKE_JOBS)" \
+			HOST_CC=gcc BUILDMODE=static TARGET_STRIP="@:" \
+			XCFLAGS="$(VERIFIER_XCFLAGS)" libluajit.a luajit; \
+		cp -f "$(VERIFIER_DIR)/vm/src/luajit" "$(VERIFIER_BIN).tmp.$$$$" && chmod +x "$(VERIFIER_BIN).tmp.$$$$" && mv -f "$(VERIFIER_BIN).tmp.$$$$" "$(VERIFIER_BIN)"; \
+		cp -f "$(VERIFIER_DIR)/vm/src/libluajit.a" "$(VERIFIER_A).tmp.$$$$" && mv -f "$(VERIFIER_A).tmp.$$$$" "$(VERIFIER_A)"; \
+		echo "Built isolated verifier VM: $(VERIFIER_BIN), $(VERIFIER_A)"; \
+	'
+
+verify-vm: verify-vm-build
+	@bash -euo pipefail -c ' \
+		export STARVEJIT_REPORTS=0 SJ_MCODE_VERIFY=1 SJ_FORCE_HIGH_VA=1; \
+		cnt1=0; \
+		for f in "$(ROOT)"/tests/conformance/*.lua; do \
+			STARVEJIT_MJIT=1 "$(VERIFIER_BIN)" "$$f" >/dev/null; \
+			cnt1=$$((cnt1+1)); \
+		done; \
+		cnt0=0; \
+		for f in "$(ROOT)"/tests/conformance/*.lua; do \
+			case "$$(basename "$$f")" in test_mjit_rearm.lua) continue ;; esac; \
+			STARVEJIT_MJIT=0 "$(VERIFIER_BIN)" "$$f" >/dev/null; \
+			cnt0=$$((cnt0+1)); \
+		done; \
+		echo "[OK] verify-vm conformance: MJIT=1 ($$cnt1/$$cnt1) + MJIT=0 ($$cnt0/$$cnt0) passed"; \
+		td=$$(mktemp -d "$${TMPDIR:-/tmp}/sj_ver_reentry_XXXXXX"); \
+		trap "rm -rf \"$$td\"" EXIT; \
+		gcc -O2 -g -I"$(VM_DIR)" "$(ROOT)/tests/c_api/test_vm_direct_reentry.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_vm_direct_reentry"; \
+		STARVEJIT_MJIT=1 "$$td/test_vm_direct_reentry" >/dev/null; \
+		STARVEJIT_MJIT=0 "$$td/test_vm_direct_reentry" >/dev/null; \
+		echo "[OK] verify-vm test_vm_direct_reentry (MJIT=1,0) passed"; \
+	'
+
+fuzz-diff: verify-vm-build
+	@STARVEJIT_REPORTS=0 python3 $(ROOT)/tests/fuzz/diff_fuzz.py \
+		--sj "$(VERIFIER_BIN)" --count "$(FUZZ_COUNT)" --seed-start "$(FUZZ_SEED)"
+
+verify-bin-cfg:
+	@python3 $(ROOT)/tools/verify_bin_cfg.py --strict
+
 test-reporter:
 	cmake -S $(DST_DIR)/reporter -B $(ROOT)/build/reporter-tests -DSJ_REPORTER_TESTS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
 	cmake --build $(ROOT)/build/reporter-tests --parallel $(MAKE_JOBS)
@@ -146,4 +213,5 @@ clean:
 		$(BIN_DIR)/starvejit-prof \
 		$(STARVEJIT_WIN64_EXE) $(STARVEJIT_WIN64_A) $(STARVEJIT_WIN64_DLL) \
 		$(BIN_DIR)/install_linux.sh $(BIN_DIR)/starvejit-dst-win64-install $(BIN_DIR)/starvejit-dst-win64-uninstall
+	@rm -rf $(VERIFIER_DIR)
 	@rmdir $(LIB_DIR)/win64 2>/dev/null || true

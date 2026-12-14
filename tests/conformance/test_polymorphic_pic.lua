@@ -229,4 +229,164 @@ do
   end
 end
 
+-- 7. Regression for STARVEJIT-3B + siblings:
+--    Wide child traces (topslot > parent->topslot) attached to SJPIC hubs
+--    (kind=2 PROTO_CLC_POLY & kind=1 monomorphic) failing asm_stack_check in
+--    fresh coroutines must NEVER clobber parent->snap[exitno].sj_pic_reg, and
+--    bimorphic hubs must NOT close prematurely when an already-installed child
+--    exits via its head stack check. Also exercises root asm_calldepth_check.
+do
+  local box = { k = 1 }
+
+  local function make_wide_pic_fn(k, poly)
+    local lines = {}
+    if poly then
+      lines[#lines+1] = "return function(bias)"
+      lines[#lines+1] = "  return function(x, a1, a2)"
+    else
+      lines[#lines+1] = "return function(x, a1, a2)"
+    end
+    -- 90 locals + string.gsub stitch -> final snapshot topslot ~118 >> parent_top (~19)
+    for i = 1, 90 do
+      lines[#lines+1] = string.format("    local v%d = %s + %d",
+        i, (i == 1) and "(x + a1[1] + a2[1])" or "v1", i + k)
+    end
+    lines[#lines+1] = "    local kk = string.gsub('a', 'a', 'b')"
+    if poly then
+      lines[#lines+1] = "    return v1 + v90 + bias + (kk and 1 or 0)"
+      lines[#lines+1] = "  end"
+      lines[#lines+1] = "end"
+      local fac = assert(loadstring(table.concat(lines, "\n")))()
+      -- Create 4 closures so pt->flags >= PROTO_CLC_POLY (sj_pic_kind == 2)
+      local fa, _b, _c, _d = fac(k), fac(k + 10), fac(k + 20), fac(k + 30)
+      return fa
+    else
+      lines[#lines+1] = string.format("    return v1 + v90 + %d + (kk and 1 or 0)", k)
+      lines[#lines+1] = "end"
+      return assert(loadstring(table.concat(lines, "\n")))()
+    end
+  end
+
+  local function run_3b_case(poly)
+    local c1a, c1b, c1c, c1d
+    if poly then
+      local fac1 = assert(loadstring(
+        "return function(b) return function(x, a1, a2) return x + a1[1] + a2[1] + b end end"))()
+      c1a, c1b, c1c, c1d = fac1(1), fac1(2), fac1(3), fac1(4)
+    else
+      c1a = function(x, a1, a2) return x + a1[1] + a2[1] + 1 end
+      c1b, c1c, c1d = c1a, c1a, c1a
+    end
+
+    local funcs = { c1a, c1b }
+    for k = 2, 6 do
+      funcs[#funcs + 1] = make_wide_pic_fn(k, poly)
+    end
+
+    local driver = assert(loadstring([[
+      local box = ...
+      return function(list, n, t1, t2)
+        local s = 0
+        for it = 1, n do
+          for i = 1, #list do
+            local x = (box.k == 2) and -it or (it + 0.5)
+            s = s + list[i](x, t1, t2)
+          end
+        end
+        return s
+      end
+    ]]))(box)
+
+    local t1, t2 = { 1 }, { 2 }
+    -- Warm up root trace on tiny c1a..c1d (small parent_top)
+    driver({ c1a, c1b, c1c, c1d }, 60, t1, t2)
+    -- Warm up active SJPIC hub on main stack (both prologue & loop body exits)
+    local rotated = { funcs[3], funcs[4], funcs[5], funcs[6], funcs[7], c1a, c1b }
+    local exp_rot2 = driver(rotated, 2, t1, t2)
+    driver(funcs, 120, t1, t2)
+    driver(rotated, 120, t1, t2)
+
+    -- Run in 60 fresh coroutines so rotated[1] hits prologue SJPIC exit -> wide
+    -- child asm_stack_check fails repeatedly (> hotexit) without corrupting sj_pic_reg!
+    for co_i = 1, 60 do
+      local co = coroutine.create(function()
+        local p1, p2, p3, p4, p5, p6, p7, p8 = 1, 2, 3, 4, 5, 6, 7, 8
+        return driver(rotated, 2, t1, t2) + p1 + p8
+      end)
+      local ok, res = coroutine.resume(co)
+      assert(ok, "3B coroutine failed: " .. tostring(res))
+      assert(res == exp_rot2 + 9,
+        string.format("3B mismatch (poly=%s, co=%d): got=%s exp=%s",
+          tostring(poly), co_i, tostring(res), tostring(exp_rot2 + 9)))
+    end
+  end
+
+  -- 7a: kind=2 (PROTO_CLC_POLY, exact STARVEJIT-3B crash path)
+  run_3b_case(true)
+  -- 7b: kind=1 (monomorphic closures)
+  run_3b_case(false)
+
+  -- 7c: Bimorphic hub (curPic->stub == NULL) survival after repeated child stack-check exits
+  do
+    local fac1 = assert(loadstring(
+      "return function(b) return function(x, a1, a2) return x + a1[1] + a2[1] + b end end"))()
+    local c1a, c1b, c1c, c1d = fac1(1), fac1(2), fac1(3), fac1(4)
+    local w2 = make_wide_pic_fn(2, true)
+    local w3 = make_wide_pic_fn(3, true)
+    local w4 = make_wide_pic_fn(4, true)
+    local driver = assert(loadstring([[
+      local box = ...
+      return function(list, n, t1, t2)
+        local s = 0
+        for it = 1, n do
+          for i = 1, #list do
+            local x = (box.k == 2) and -it or (it + 0.5)
+            s = s + list[i](x, t1, t2)
+          end
+        end
+        return s
+      end
+    ]]))(box)
+    local t1, t2 = { 1 }, { 2 }
+    driver({ c1a, c1b, c1c, c1d }, 60, t1, t2)
+    -- Only 1 side class (w2) -> bimorphic SJPIC (stub == NULL)
+    local bi_list = { w2, c1a }
+    local exp_bi = driver(bi_list, 2, t1, t2)
+    driver(bi_list, 100, t1, t2)
+    for co_i = 1, 50 do
+      local co = coroutine.create(function() return driver(bi_list, 2, t1, t2) end)
+      local ok, res = coroutine.resume(co)
+      assert(ok and res == exp_bi, "bimorphic coroutine mismatch: " .. tostring(res))
+    end
+    -- Now promote bimorphic -> active PIC hub with w3, w4
+    local poly_list = { w2, w3, w4, c1a }
+    local exp_poly = driver(poly_list, 2, t1, t2)
+    local got_poly = driver(poly_list, 100, t1, t2)
+    assert(got_poly > exp_poly)
+  end
+
+  -- 7d: Root-trace asm_calldepth_check on snap[0] under deep call stack (sj_deep_active > 0)
+  do
+    local fns = {}
+    for k = 1, 6 do
+      fns[k] = assert(loadstring(string.format(
+        "return function(x) return x + %d end", k)))()
+    end
+    local function poly_loop(n)
+      local s = 0
+      for i = 1, n do
+        s = s + fns[((i - 1) % 6) + 1](i)
+      end
+      return s
+    end
+    -- Warm up at shallow depth first, then run at depth > 1200 (sj_deep_active > 0)
+    local exp = poly_loop(120)
+    local function descend(d)
+      if d > 0 then return descend(d - 1) + 0 end
+      return poly_loop(120)
+    end
+    assert(descend(1500) == exp, "deep calldepth PIC mismatch")
+  end
+end
+
 print("CONFORMANCE_POLYMORPHIC_PIC_OK")

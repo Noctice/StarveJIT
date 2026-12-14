@@ -3706,6 +3706,15 @@ extern int32_t sj_srv_ut_dir_ent_retire(void *proxy);
 extern int32_t sj_srv_ut_dir_ent_set_parent(void *self_proxy, void *parent_proxy);
 extern int     sj_srv_ut_ent_has_phys_waker(const uint8_t *ent);
 extern int     sj_srv_ut_pw_ro_is_inited(const lua_State *L);
+extern int     sj_srv_dir_setrot_is_leaf_safe(int has_platform_children,
+                                              int has_phys,
+                                              int phys_vel_safe);
+extern void    sj_srv_ut_set_v117_mocks(void *fn_anim_set_haunted,
+                                        void *fn_tr_set_rot,
+                                        void *fn_tr_set_facingmodel);
+extern int32_t sj_srv_ut_dir_anim_set_haunted(void *proxy, int32_t b);
+extern int32_t sj_srv_ut_dir_tr_set_rot(void *proxy, double deg);
+extern int32_t sj_srv_ut_dir_tr_set_facing_model(void *proxy, int32_t mode);
 
 /* --- Mock callbacks for STARVEJIT-N & STARVEJIT-31 --- */
 static int      g_s31_fol_stop_calls = 0;
@@ -4157,6 +4166,178 @@ static void test_starvejit_n_fol_stop_and_starvejit_31_guards(void)
   sj_srv_ut_setup_phys_mocks(NULL);
 }
 
+/* --- [38] v1.1.7 Verifier #3 fixes: SetHaunted float ABI + SetRotation/SetFacingModel guards --- */
+static int     g_v117_haunted_calls = 0;
+static void   *g_v117_haunted_comp  = NULL;
+static float   g_v117_haunted_val   = -99.0f;
+
+static void v117_mock_anim_set_haunted(void *comp, float v)
+{
+  g_v117_haunted_calls++;
+  g_v117_haunted_comp = comp;
+  g_v117_haunted_val  = v;
+}
+
+static int     g_v117_setrot_calls = 0;
+static void   *g_v117_setrot_comp  = NULL;
+static float   g_v117_setrot_deg   = -999.0f;
+static uint8_t g_v117_setrot_u1    = 0xffu;
+static uint8_t g_v117_setrot_u2    = 0xffu;
+
+static void v117_mock_tr_set_rot(void *comp, float deg, uint8_t u1, uint8_t u2)
+{
+  g_v117_setrot_calls++;
+  g_v117_setrot_comp = comp;
+  g_v117_setrot_deg  = deg;
+  g_v117_setrot_u1   = u1;
+  g_v117_setrot_u2   = u2;
+}
+
+static int     g_v117_setfacing_calls = 0;
+static void   *g_v117_setfacing_comp  = NULL;
+static int32_t g_v117_setfacing_mode  = -1;
+static uint8_t g_v117_setfacing_ovr   = 0xffu;
+
+static void v117_mock_tr_set_facingmodel(void *comp, int32_t mode, uint8_t is_ovr)
+{
+  g_v117_setfacing_calls++;
+  g_v117_setfacing_comp = comp;
+  g_v117_setfacing_mode = mode;
+  g_v117_setfacing_ovr  = is_ovr;
+}
+
+static void test_v117_verifier3_abi_and_reentry_fixes(void)
+{
+  SjSrvUtPhysMockFns mf;
+  uint8_t proxy[0x30], comp[0x200], tr[0x200], phys[0x100], waker[0x80];
+  uint8_t ent[0x240], child_ent[0x240];
+  void *plat_kids[2];
+  uint32_t fbits = 0;
+
+  printf("[38] Testing v1.1.7 Verifier #3 fixes (AnimState:SetHaunted xmm1 float ABI, SetRotation & SetFacingModel guards)...\n");
+
+  memset(&mf, 0, sizeof(mf));
+  sj_srv_ut_setup_phys_mocks(&mf);
+  sj_srv_ut_set_v117_mocks((void *)v117_mock_anim_set_haunted,
+                           (void *)v117_mock_tr_set_rot,
+                           (void *)v117_mock_tr_set_facingmodel);
+
+  /* --- 38A: AnimState:SetHaunted float xmm1 ABI (srv 0x091820 / cli 0x09cbd0) --- */
+  memset(proxy, 0, sizeof(proxy));
+  memset(comp, 0, sizeof(comp));
+  *(void **)(proxy + 0x08) = comp;
+
+  g_v117_haunted_calls = 0;
+  g_v117_haunted_val = -99.0f;
+  CHECK(sj_srv_ut_dir_anim_set_haunted(proxy, 1) == 0 && g_v117_haunted_calls == 1,
+        "SetHaunted(true) calls mock once");
+  memcpy(&fbits, &g_v117_haunted_val, 4);
+  CHECK(g_v117_haunted_comp == (void *)comp && fbits == 0x3f800000u,
+        "SetHaunted(1) passes exact float 1.0f in xmm1");
+
+  g_v117_haunted_val = -99.0f;
+  CHECK(sj_srv_ut_dir_anim_set_haunted(proxy, 0) == 0 && g_v117_haunted_calls == 2,
+        "SetHaunted(false) calls mock once");
+  memcpy(&fbits, &g_v117_haunted_val, 4);
+  CHECK(g_v117_haunted_comp == (void *)comp && fbits == 0x00000000u,
+        "SetHaunted(0) passes exact float 0.0f in xmm1");
+
+  g_v117_haunted_val = -99.0f;
+  CHECK(sj_srv_ut_dir_anim_set_haunted(proxy, 7) == 0 && g_v117_haunted_calls == 3,
+        "SetHaunted(nonzero) calls mock once");
+  memcpy(&fbits, &g_v117_haunted_val, 4);
+  CHECK(fbits == 0x3f800000u, "SetHaunted(7) normalizes to exact float 1.0f");
+
+  *(void **)(proxy + 0x08) = NULL;
+  CHECK(sj_srv_ut_dir_anim_set_haunted(proxy, 1) == -1 && g_v117_haunted_calls == 3,
+        "SetHaunted NULL comp bails out (-1) without calling engine");
+
+  /* --- 38B: Transform:SetRotation leaf-safety kernel & Win64 struct offsets --- */
+  CHECK(sj_srv_dir_setrot_is_leaf_safe(0, 0, 1) == 1, "setrot kernel: safe no-phys -> 1");
+  CHECK(sj_srv_dir_setrot_is_leaf_safe(0, 1, 1) == 1, "setrot kernel: safe phys -> 1");
+  CHECK(sj_srv_dir_setrot_is_leaf_safe(1, 0, 1) == 0, "setrot kernel: platform children -> 0");
+  CHECK(sj_srv_dir_setrot_is_leaf_safe(0, 1, 0) == 0, "setrot kernel: enabled phys waker -> 0");
+  CHECK(sj_srv_dir_setrot_is_leaf_safe(1, 1, 0) == 0, "setrot kernel: both hazards -> 0");
+
+  memset(proxy, 0, sizeof(proxy));
+  memset(tr, 0, sizeof(tr));
+  memset(phys, 0, sizeof(phys));
+  memset(waker, 0, sizeof(waker));
+  memset(ent, 0, sizeof(ent));
+  memset(child_ent, 0, sizeof(child_ent));
+  *(void **)(proxy + 0x08) = tr;
+  *(void **)(tr + 0x18) = ent;
+
+  /* Safe entity without physics */
+  g_v117_setrot_calls = 0;
+  CHECK(sj_srv_ut_dir_tr_set_rot(proxy, 90.0) == 0 && g_v117_setrot_calls == 1 &&
+        g_v117_setrot_comp == (void *)tr && g_v117_setrot_deg == 90.0f &&
+        g_v117_setrot_u1 == 1u && g_v117_setrot_u2 == 1u,
+        "SetRotation safe entity (no phys) succeeds");
+
+  /* Safe entity with physics & NULL waker */
+  *(void **)(tr + 0x28) = phys;
+  CHECK(sj_srv_ut_dir_tr_set_rot(proxy, 45.0) == 0 && g_v117_setrot_calls == 2,
+        "SetRotation safe entity (phys, no waker) succeeds");
+
+  /* Safe entity with physics & disabled waker (waker[0x50] == 0) */
+  *(void **)(phys + 0x20) = waker;
+  waker[0x50] = 0u;
+  CHECK(sj_srv_ut_dir_tr_set_rot(proxy, 180.0) == 0 && g_v117_setrot_calls == 3,
+        "SetRotation safe entity (phys, disabled waker) succeeds");
+
+  /* Enabled cPhysicsWaker (waker[0x50] == 1) -> MUST bail (-1)! */
+  waker[0x50] = 1u;
+  CHECK(sj_srv_ut_dir_tr_set_rot(proxy, 270.0) == -1 && g_v117_setrot_calls == 3,
+        "SetRotation with enabled cPhysicsWaker (waker+0x50!=0) bails out (-1)");
+  waker[0x50] = 0u;
+
+  /* Platform children non-empty (ent+0xb0 != ent+0xb8) -> MUST bail (-1)! */
+  plat_kids[0] = child_ent;
+  *(void **)(ent + 0xb0) = &plat_kids[0];
+  *(void **)(ent + 0xb8) = &plat_kids[1];
+  CHECK(sj_srv_ut_dir_tr_set_rot(proxy, 15.0) == -1 && g_v117_setrot_calls == 3,
+        "SetRotation with mPlatformChildren (ent+0xb0!=ent+0xb8) bails out (-1)");
+  *(void **)(ent + 0xb8) = *(void **)(ent + 0xb0);
+
+  /* NULL ent (tr+0x18 == NULL) -> MUST bail (-1)! */
+  *(void **)(tr + 0x18) = NULL;
+  CHECK(sj_srv_ut_dir_tr_set_rot(proxy, 15.0) == -1 && g_v117_setrot_calls == 3,
+        "SetRotation with NULL ent bails out (-1)");
+  *(void **)(tr + 0x18) = ent;
+
+  /* --- 38C: Transform:SetFacingModel fast unchanged no-op + SetRotation guards --- */
+  *(int32_t *)(tr + 0x194) = 1; /* FourFaced */
+  g_v117_setfacing_calls = 0;
+
+  /* Unchanged facing model -> fast no-op (0) WITHOUT calling engine, even on a boat/waker! */
+  *(void **)(ent + 0xb0) = &plat_kids[0];
+  *(void **)(ent + 0xb8) = &plat_kids[1];
+  waker[0x50] = 1u;
+  CHECK(sj_srv_ut_dir_tr_set_facing_model(proxy, 1) == 0 && g_v117_setfacing_calls == 0,
+        "SetFacingModel unchanged mode (+0x194 == mode) is fast no-op even with hazards");
+
+  /* Changed facing model with mPlatformChildren -> MUST bail (-1)! */
+  waker[0x50] = 0u;
+  CHECK(sj_srv_ut_dir_tr_set_facing_model(proxy, 3) == -1 && g_v117_setfacing_calls == 0,
+        "SetFacingModel changed mode with mPlatformChildren bails out (-1)");
+  *(void **)(ent + 0xb8) = *(void **)(ent + 0xb0);
+
+  /* Changed facing model with enabled cPhysicsWaker -> MUST bail (-1)! */
+  waker[0x50] = 1u;
+  CHECK(sj_srv_ut_dir_tr_set_facing_model(proxy, 3) == -1 && g_v117_setfacing_calls == 0,
+        "SetFacingModel changed mode with enabled cPhysicsWaker bails out (-1)");
+  waker[0x50] = 0u;
+
+  /* Changed facing model on safe entity -> succeeds (0), calls engine with (tr, 3, 0) */
+  CHECK(sj_srv_ut_dir_tr_set_facing_model(proxy, 3) == 0 && g_v117_setfacing_calls == 1 &&
+        g_v117_setfacing_comp == (void *)tr && g_v117_setfacing_mode == 3 &&
+        g_v117_setfacing_ovr == 0u,
+        "SetFacingModel changed mode on safe entity succeeds");
+
+  sj_srv_ut_setup_phys_mocks(NULL);
+}
+
 int main(void)
 {
   printf("=== StarveJIT Win64 Dedicated Server Opt Wave 1–8 Unit Tests ===\n");
@@ -4197,6 +4378,7 @@ int main(void)
   test_stream_b_follower_abi_and_phys_opt64a();
   test_sjshape_opt64a_and_table_helpers();
   test_starvejit_n_fol_stop_and_starvejit_31_guards();
+  test_v117_verifier3_abi_and_reentry_fixes();
 
   printf("\n=== Summary: %d/%d assertions passed (%d failed) ===\n",
          g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);

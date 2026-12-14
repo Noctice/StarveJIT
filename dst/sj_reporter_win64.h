@@ -17,7 +17,7 @@
 #include "sj_telemetry.h"
 
 #ifndef SJ_ENGINE_VERSION
-#define SJ_ENGINE_VERSION "1.1.6"
+#define SJ_ENGINE_VERSION "1.1.7"
 #endif
 
 #include "sj_win_crash.h"

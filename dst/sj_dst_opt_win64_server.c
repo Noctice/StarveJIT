@@ -5211,6 +5211,43 @@ static inline int sj_srv_setpos_safe(const uint8_t *tr, const uint8_t *phys,
                                            has_phys, in_bullet, want_active, body_flag0);
 }
 
+/* v1.1.7 (Verifier #3): Mandatory leaf-C zero-Lua-reentry guard for
+   Transform:SetRotation (srv 0x089930 / cli 0x094de0) and SetFacingModel
+   (srv 0x08a140 / cli 0x095590 -> SetRotation).
+   Three Lua re-entry paths exist inside cTransformComponent::SetRotation:
+     1. ent->mPlatformChildren [ent+0xb0..ent+0xb8] non-empty ->
+        cPhysicsComponent::OffsetPosition -> UpdateActiveState -> OnPhysicsSleep
+     2. ent->mPlatformChildren [ent+0xb0..ent+0xb8] non-empty ->
+        cTransformComponent::OffsetPosition -> UpdateEntityPosition -> OnEntityWake/Sleep
+     3. ent's cPhysicsComponent (cached at tr+0x28) -> cPhysicsComponent::SetRotation ->
+        WakePhysicsWaker (srv 0x09acb0 / cli 0x0a65d0) -> cPhysicsWaker -> OnPhysicsWake
+        (only when phys->mWaker [phys+0x20] != NULL && waker->mEnabled [waker+0x50] != 0).
+   Safe entities (empty mPlatformChildren and no enabled cPhysicsWaker) stay on
+   the fast Direct-Bridge leaf path with zero FP overhead. */
+SJ_SRV_API int sj_srv_dir_setrot_is_leaf_safe(int has_platform_children,
+                                              int has_phys,
+                                              int phys_vel_safe)
+{
+  if (has_platform_children)
+    return 0;
+  if (has_phys && !phys_vel_safe)
+    return 0;
+  return 1;
+}
+
+static inline int sj_srv_setrot_safe(const uint8_t *tr)
+{
+  const uint8_t *ent = tr ? *(const uint8_t *const *)(tr + 0x18) : NULL;
+  const uint8_t *phys;
+  int has_plat_children, has_phys, vel_safe;
+  if (!ent) return 0;
+  has_plat_children = (*(void *const *)(ent + 0xb0) != *(void *const *)(ent + 0xb8)) ? 1 : 0;
+  phys = *(const uint8_t *const *)(tr + 0x28);
+  has_phys = (phys != NULL) ? 1 : 0;
+  vel_safe = phys ? sj_srv_phys_vel_safe(phys) : 1;
+  return sj_srv_dir_setrot_is_leaf_safe(has_plat_children, has_phys, vel_safe);
+}
+
 /* --- Opt 16 shared scalar NetVar apply kernels --- */
 SJ_SRV_API int sj_srv_nv_apply_f32(uint8_t *nv, float v, int is_local)
 {
@@ -5391,6 +5428,8 @@ static int32_t sj_srv_dir_tr_set_rot(void *proxy, double deg)
   typedef void (*fn_t)(void *, float, uint8_t, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
+  if (!sj_srv_setrot_safe(comp))
+    return -1; /* v1.1.7: platform children or enabled cPhysicsWaker -> deopt */
   ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_tr_set_rot))(comp, (float)deg, 1, 1);
   return 0;
 }
@@ -5428,6 +5467,12 @@ static int32_t sj_srv_dir_tr_set_facing_model(void *proxy, int32_t mode)
   typedef void (*fn_t)(void *, int32_t, uint8_t);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
+  /* Exact match to cTransformComponent::SetFacingModel (srv 0x08a140 / cli 0x095590):
+     when is_override == 0 and mFacingModel (+0x194) == mode, it returns immediately. */
+  if (*(const int32_t *)(comp + 0x194) == mode)
+    return 0;
+  if (!sj_srv_setrot_safe(comp))
+    return -1; /* SetFacingModel calls SetRotation -> platform children / cPhysicsWaker */
   ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_tr_set_facingmodel))(comp, mode, 0);
   return 0;
 }
@@ -6075,10 +6120,12 @@ static int32_t sj_srv_dir_anim_set_bloom(void *proxy, const char *s)
 
 static int32_t sj_srv_dir_anim_set_haunted(void *proxy, int32_t b)
 {
-  typedef void (*fn_t)(void *, uint8_t);
+  /* Build 765779 cAnimStateComponent::SetHaunted (srv 0x091820 / cli 0x09cbd0)
+     takes float in xmm1 (1.0f / 0.0f), NOT uint8_t in edx (Verifier #3 Check A). */
+  typedef void (*fn_t)(void *, float);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
   if (!comp) return -1;
-  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_haunted))(comp, b ? 1 : 0);
+  ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_anim_set_haunted))(comp, b ? 1.0f : 0.0f);
   return 0;
 }
 
@@ -13504,6 +13551,30 @@ SJ_SRV_API int sj_srv_ut_ent_has_phys_waker(const uint8_t *ent)
 SJ_SRV_API int sj_srv_ut_pw_ro_is_inited(const lua_State *L)
 {
   return (g_srv_pw_ro_L == L && g_srv_pw_ro_ents != NULL) ? 1 : 0;
+}
+
+SJ_SRV_API void sj_srv_ut_set_v117_mocks(void *fn_anim_set_haunted,
+                                         void *fn_tr_set_rot,
+                                         void *fn_tr_set_facingmodel)
+{
+  g_srv_ut_mock_rvas.direct.fn_anim_set_haunted   = (uintptr_t)fn_anim_set_haunted;
+  g_srv_ut_mock_rvas.direct.fn_tr_set_rot         = (uintptr_t)fn_tr_set_rot;
+  g_srv_ut_mock_rvas.direct.fn_tr_set_facingmodel = (uintptr_t)fn_tr_set_facingmodel;
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_anim_set_haunted(void *proxy, int32_t b)
+{
+  return sj_srv_dir_anim_set_haunted(proxy, b);
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_tr_set_rot(void *proxy, double deg)
+{
+  return sj_srv_dir_tr_set_rot(proxy, deg);
+}
+
+SJ_SRV_API int32_t sj_srv_ut_dir_tr_set_facing_model(void *proxy, int32_t mode)
+{
+  return sj_srv_dir_tr_set_facing_model(proxy, mode);
 }
 #endif /* STARVEJIT_WIN64_SRV_UNIT_TEST */
 
