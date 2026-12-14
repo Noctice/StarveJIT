@@ -2,6 +2,21 @@
 
 All notable changes to **StarveJIT** will be documented in this file.
 
+## [1.1.5] - 2026-12-14
+
+Win64 JIT codegen hotfix, engine `SJShape` parity, and crash-reporter grouping release for **Don't Starve Together Build `765779` (64-bit)**.
+
+- **Upgrade note**: Strongly recommended for all `v1.1.4` users. Quit DST and run the updated `install_windows.bat` (or `bash install_proton.sh` / `bash install_linux.sh --server`) to overwrite in place; no need to uninstall first.
+- **VM & Win64 `>2 GiB` JIT Codegen Fixes (`vm/src/`)**:
+  - Fixed Win64 `asm_fuseloadk64` (`vm/src/lj_asm_x86.h`) using `as->mctop` instead of `as->mctoporig` (matching `emit_loadk64`), resolving all 12/12 `v1.1.4` high-VA JIT crashes and silent 64-bit constant-pool corruption (including encrypted mod decryption errors such as *Harvest Mysterious Realm* `poly_block` nil arithmetic).
+  - Fixed Win64 `>2 GiB` traced `table.remove` register clobber (`vm_tab_remove_shift_fast` / `asm_tab_remove_shift_stub`) by passing `len` in `r8d` instead of `eax`, keeping the fast shift stub active across `>2 GiB` MCode slabs with zero stack traffic.
+  - Hardened `asm_href` (`lj_vm_href_str_nil_{fast,probe}`, `lj_vm_href_str_shape_fast`) `jmprel_ok` boundary checks against `as->mcp - 64` / `-32`, updated `luaSJ_find_trace_by_pc` and `sj_prof_mcode` to span `T->sj_mcode_alloc_sz` (covering per-trace cold stubs), preserved `SJ_DCALL_NO_TAB_MUT` in `starvejit_register_direct_cfunc`, and saved `PC` before `sj_tailcall_record` in `BC_CALLT_Z`.
+- **Win64 & Linux Engine `SJShape` Parity — Zero Performance Compromise (`dst/`)**:
+  - Added O(1) `SJShape` lookup/iteration support across `sj_srv_lj_tab_getstr_fast` / `sj_lj_tab_getstr_fast`, `sj_lj_tab_is_empty_fast`, Opt 64A read-only `OnPhysicsWake` proofs, `Pathfinder:IsClear` options parsing, `Entity:HasAnyTag`/`HasAllTags`, and Linux `EntitySleep`/`EntityWake` component scans so callbacks and flags on shaped tables are never missed.
+- **Crash Reporter (`dst/sj_win_crash.h`, `dst/reporter/`)**:
+  - Switched dynamic JIT crash fingerprints (`jit_trace_mcode`, `jit_mjit`, `jit_estub`) from volatile `+0x<slab_offset>` to stable `<region>:<crash_trace_loc>` grouping (preserving exact `crash_code_range` in context) and added `tags["crash.trace"]`.
+  - Added `>8 MiB` (>64 slabs) MCode range-table overflow fallback so `g_sj_trace_lookup` still classifies `jit_trace_mcode`, records the slab range, and triggers the out-of-process JIT minidump handshake.
+
 ## [1.1.4] - 2026-12-14
 
 Stability, Lua 5.1 mod compatibility, crash-reporter accuracy, and installer/CI guardrail release for **Don't Starve Together Build `765779` (64-bit)**.

@@ -275,6 +275,183 @@ do
 end
 
 -- =========================================================================
+-- STARVEJIT-1W/1X/1Z/20..28: asm_fuseloadk64 vs emit_loadk64 mctoporig parity
+-- When a trace has per-trace cold stubs (sj_cold_base != NULL via inlined call
+-- or IR_RETF) AND high FPR pressure (<=1 free XMM reg), an out-of-2GB IR_KNUM
+-- interned at as->mcbot (Win64 high-VA MCode slabs) must use as->mctoporig in
+-- BOTH emit_loadk64 and asm_fuseloadk64; mismatching as->mctop reads either
+-- below the MCode slab (0xC0000005) or garbage constants above mcbot.
+-- =========================================================================
+do
+  local sj = package.loaded.starvejit or package.loaded.jit
+  -- Case A: Inlined Lua call (sj_max_fdepth > 0 -> 32B cold stub) + 16 live FPRs
+  -- sharing non-zero IR_KNUM constants across both fused ops and unfused loads.
+  local function step_call(x)
+    return x * 1.25 - 0.375
+  end
+  local function run_k64_call(n)
+    local a1, a2, a3, a4 = 1.5, 2.5, 3.5, 4.5
+    local a5, a6, a7, a8 = 5.5, 6.5, 7.5, 8.5
+    local a9, a10, a11, a12 = 9.5, 10.5, 11.5, 12.5
+    local a13, a14, a15, a16 = 13.5, 14.5, 15.5, 16.5
+    local out = {}
+    for i = 1, n do
+      local v = step_call(i)
+      a1  = a1  + v - 0.125
+      a2  = a2  + v * 1.25
+      a3  = a3  + v / 2.5
+      a4  = a4  - 0.375 + a1 * 0.125
+      a5  = a5  + a2 * 0.25 - 0.125
+      a6  = a6  + a3 / 2.5 + 1.25
+      a7  = a7  + a4 - 0.375
+      a8  = a8  + a5 * 0.125
+      a9  = a9  + a6 / 2.5
+      a10 = a10 + a7 - 1.25
+      a11 = a11 + a8 + 0.375
+      a12 = a12 + a9 * 0.25
+      a13 = a13 + a10 - 0.125
+      a14 = a14 + a11 / 2.5
+      a15 = a15 + a12 * 1.25
+      a16 = a16 + a13 - 0.375
+      out[1] = 0.125
+      out[2] = 1.25
+      out[3] = 2.5
+      out[4] = 0.375
+      out[5] = 0.25
+    end
+    return a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 +
+           a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 +
+           out[1] + out[2] + out[3] + out[4] + out[5]
+  end
+
+  -- Case B: Down-recursion (IR_RETF + calldepth cold stubs -> 52B+ cold_res)
+  -- with 16 live FPRs sharing IR_KNUM across fused ops and unfused loads.
+  local function run_k64_retf(depth, x)
+    if depth <= 0 then
+      return x * 1.25 - 0.375
+    end
+    local r = run_k64_retf(depth - 1, x + 0.125)
+    local b1, b2, b3, b4 = r + 0.125, r * 1.25, r / 2.5, r - 0.375
+    local b5, b6, b7, b8 = b1 + 0.25, b2 - 0.125, b3 + 1.25, b4 / 2.5
+    local b9, b10, b11, b12 = b5 * 0.125, b6 + 0.375, b7 - 0.25, b8 * 1.25
+    local b13, b14, b15, b16 = b9 / 2.5, b10 - 0.125, b11 + 1.25, b12 - 0.375
+    return (b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 +
+            b9 + b10 + b11 + b12 + b13 + b14 + b15 + b16) * 0.0625
+  end
+
+  -- Exact PUC-Rio Lua 5.1 reference values (catches both Win64 AV & silent k64 skew).
+  local expected_call = 13877066915.051016
+  local ref_retf = run_k64_retf(6, 1.0)
+  for iter = 1, 3 do
+    if sj and sj.flush then sj.flush() end
+    local v_call = run_k64_call(120)
+    assert(v_call == v_call and math.abs(v_call - expected_call) < 1e-3,
+           "k64_call mismatch: got=" .. tostring(v_call) .. " exp=" .. tostring(expected_call))
+    if sj and sj.flush then sj.flush() end
+    local acc = 0
+    for j = 1, 150 do
+      local vr = run_k64_retf(6, 1.0)
+      assert(vr == vr and math.abs(vr - ref_retf) < 1e-9,
+             "k64_retf mismatch at j=" .. j .. ": got=" .. tostring(vr) .. " exp=" .. tostring(ref_retf))
+      acc = acc + vr
+    end
+    assert(acc == acc)
+  end
+end
+
+-- =========================================================================
+-- v1.1.5: Traced table.remove(t, pos) -> vm_tab_remove_shift_fast (r8d len)
+-- Guards against >2 GiB Win64 emit_call_() RAX clobber + loop r8d modset.
+-- =========================================================================
+do
+  local sj = rawget(_G, "starvejit")
+
+  -- Case 1: Front removal (const pos=1, dynamic len) under high GPR pressure.
+  local function drain_front(n)
+    local t = {}
+    for i = 1, n do t[i] = i * 3 + 1 end
+    local sum = 0
+    local g1, g2, g3, g4, g5 = 1, 2, 3, 4, 5
+    local g6, g7, g8, g9, g10 = 6, 7, 8, 9, 10
+    for step = 1, n do
+      local v = table.remove(t, 1)
+      sum = sum + v * step
+      -- Keep all 10 integer GPRs live across the traced remove_shift stub.
+      g1 = g1 + 1; g2 = g2 + 2; g3 = g3 + 3; g4 = g4 + 4; g5 = g5 + 5
+      g6 = g6 + 6; g7 = g7 + 7; g8 = g8 + 8; g9 = g9 + 9; g10 = g10 + 10
+    end
+    assert(#t == 0 and rawget(t, 1) == nil, "drain_front leftover")
+    local gsum = g1 + g2 + g3 + g4 + g5 + g6 + g7 + g8 + g9 + g10
+    return sum, gsum
+  end
+
+  -- Case 2: Dynamic middle & near-end removal + exact element & nil-tail verification.
+  local function remove_middle_and_tail(iters)
+    local t = {}
+    for i = 1, 32 do t[i] = i end
+    local acc = 0
+    for k = 1, iters do
+      -- Refill up to 32 items, then remove at pos=1, mid, n-1, and n (tail).
+      for i = #t + 1, 32 do t[i] = k * 100 + i end
+      local v1 = table.remove(t, 1)
+      local mid = math.floor(#t / 2)
+      local v2 = table.remove(t, mid)
+      local near = #t - 1
+      local v3 = table.remove(t, near)
+      local tail_pos = #t
+      local v4 = table.remove(t, tail_pos)
+      assert(#t == 28, "unexpected len after 4 removals: " .. tostring(#t))
+      assert(rawget(t, 29) == nil and rawget(t, 30) == nil and
+             rawget(t, 31) == nil and rawget(t, 32) == nil,
+             "nil tail corruption after traced table.remove")
+      acc = acc + v1 + v2 + v3 + v4
+    end
+    return acc, #t, t[1], t[#t]
+  end
+
+  -- Case 3: Repeated in-place shift on fixed-length array (insert at end, remove at pos).
+  local function sliding_window(n, pos)
+    local t = {}
+    for i = 1, 16 do t[i] = i end
+    local acc = 0
+    for i = 1, n do
+      t[#t + 1] = i + 100
+      local v = table.remove(t, pos)
+      acc = acc + v
+    end
+    assert(#t == 16 and rawget(t, 17) == nil, "sliding_window len/tail mismatch")
+    local rem = 0
+    for i = 1, 16 do rem = rem + t[i] end
+    return acc, rem
+  end
+
+  local exp_sum1, exp_gsum1 = 0, 55 + 55 * 120
+  for step = 1, 120 do exp_sum1 = exp_sum1 + (step * 3 + 1) * step end
+
+  for round = 1, 3 do
+    if sj and sj.flush then sj.flush() end
+    local s1, g1 = drain_front(120)
+    assert(s1 == exp_sum1 and g1 == exp_gsum1,
+           "drain_front mismatch: s1=" .. tostring(s1) .. " g1=" .. tostring(g1))
+
+    if sj and sj.flush then sj.flush() end
+    local acc2, len2, first2, last2 = remove_middle_and_tail(150)
+    assert(len2 == 28 and first2 > 0 and last2 > 0 and acc2 > 0,
+           "remove_middle_and_tail mismatch")
+
+    -- Verify sliding_window at pos=1, pos=8, pos=16, pos=17 (pos==len).
+    for _, pos in ipairs({1, 8, 16, 17}) do
+      if sj and sj.flush then sj.flush() end
+      local acc3, rem3 = sliding_window(200, pos)
+      local total_in = (16 * 17) / 2 + 200 * 100 + (200 * 201) / 2
+      assert(acc3 + rem3 == total_in,
+             "sliding_window conservation failed at pos=" .. pos ..
+             " got=" .. tostring(acc3 + rem3) .. " exp=" .. tostring(total_in))
+    end
+  end
+end
+
+-- =========================================================================
 -- PR-3: DST strict.lua pattern (at end so _G metatable doesn't affect earlier tests)
 -- =========================================================================
 do

@@ -170,8 +170,13 @@ static string exit_fingerprint_token(uint32_t code)
     return out;
 }
 
-static string native_key(const NativeSite &site, const string &role, uint32_t code, const string &fallback)
+static string native_key(const NativeSite &site, const TelemetrySnapshot &t,
+                         const string &role, uint32_t code, const string &fallback)
 {
+    if (site.region == "jit_trace_mcode" || site.region == "jit_mjit" || site.region == "jit_estub") {
+        if (!t.crash_trace_loc.empty()) return site.region + ":" + t.crash_trace_loc;
+        return site.region + ":" + role;
+    }
     if (!site.region.empty() && site.region != "unknown" &&
         (site.dump.empty() || site.region != "external_module"))
         return site.region + ":" + site.image + "+" + hexadecimal(site.offset);
@@ -263,7 +268,7 @@ static int monitor(Process &process, const fs::path &telemetry)
             } else if (!site.reason.empty() || s.dump_written || s.telemetry.crash_recorded ||
                        ((code & 0xc0000000u)==0xc0000000u && code!=0xc000013au && code!=0xcfffffffu)) {
                 string msg = !site.reason.empty() ? site.reason : code ? s.exit_code : "DST crash dump";
-                emit("NativeCrash",msg,native_key(site,s.role,code,msg));
+                emit("NativeCrash",msg,native_key(site,s.telemetry,s.role,code,msg));
             } else if (!s.pending.empty() && s.sent_lua_keys.size()<6) flush_lua();
             else if (!s.shutting_down && !(s.teardown_done && code == 1u) && code && code!=0xc000013au) {
                 bool active = s.ready ||

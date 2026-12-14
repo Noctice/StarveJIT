@@ -98,6 +98,8 @@
 #include "lauxlib.h"
 #include "lj_tab.h"
 #include "lj_gc.h"
+#else
+#include "lj_tab.h"
 #endif
 
 #ifdef STARVEJIT_OPT_UNIT_TEST
@@ -5523,9 +5525,27 @@ SJ_OPT_API int sj_rm3_send_serialize_decide(int is_netcomp_vtbl, int has_net_id,
   return 0;
 }
 
-#ifndef STARVEJIT_OPT_UNIT_TEST
 /* Round 16 (Opts 59A + 59B-2): Zero-interning direct GCtab* read/clear helpers
-   matching StarveJIT's exact LJ_GC64 + sj_str_bloom + hashnum ABI. */
+   matching StarveJIT's exact LJ_GC64 + sj_str_bloom + SJShape + hashnum ABI. */
+#if defined(STARVEJIT) && LJ_GC64
+static inline int32_t sj_opt_shape_find_slot(const SJShape *sh, const GCstr *key)
+{
+  uint32_t mask, idx;
+  uint8_t ent;
+  if (!sh || sh->nkeys == 0)
+    return -1;
+  mask = (uint32_t)sh->hash_mask;
+  idx = key->sid & mask;
+  while ((ent = sh->slot_hash[idx]) != 0) {
+    uint32_t slot = (uint32_t)ent - 1u;
+    if (sh->keys[slot] == key)
+      return (int32_t)slot;
+    idx = (idx + 1u) & mask;
+  }
+  return -1;
+}
+#endif
+
 static inline cTValue *sj_lj_tab_getstr_fast(const GCtab *t, const GCstr *key)
 {
   const Node *n;
@@ -5534,6 +5554,10 @@ static inline cTValue *sj_lj_tab_getstr_fast(const GCtab *t, const GCstr *key)
 #if defined(STARVEJIT) && LJ_GC64
   if (!(t->sj_str_bloom & (1u << (key->sid & 31u))))
     return NULL;
+  if (sj_tab_is_shaped(t)) {
+    int32_t slot = sj_opt_shape_find_slot(sj_tab_shape(t), key);
+    return (slot >= 0) ? &tvref(t->array)[slot] : NULL;
+  }
 #endif
   n = hashstr(t, key);
   ktv = ((uint64_t)LJ_TSTR << 47) | (uint64_t)(uintptr_t)key;
@@ -5546,23 +5570,48 @@ static inline cTValue *sj_lj_tab_getstr_fast(const GCtab *t, const GCstr *key)
 
 static inline int sj_lj_tab_is_empty_fast(const GCtab *t)
 {
-  uint32_t i, asz = t->asize, hm = t->hmask;
-  if (asz > 0) {
-    const TValue *arr = tvref(t->array);
-    for (i = 0; i < asz; i++) {
-      if (!tvisnil(&arr[i])) return 0;
+  uint32_t i;
+#if defined(STARVEJIT) && LJ_GC64
+  if (sj_tab_is_shaped(t)) {
+    const SJShape *sh = sj_tab_shape(t);
+    const TValue *slots = tvref(t->array);
+    uint32_t nk = (uint32_t)sh->nkeys;
+    for (i = 0; i < nk; i++) {
+      if (!tvisnil(&slots[i])) return 0;
     }
+    return 1;
   }
-  if (hm > 0) {
-    const Node *nd = noderef(t->node);
-    for (i = 0; i <= hm; i++) {
-      if (!tvisnil(&nd[i].val)) return 0;
+#endif
+  {
+    uint32_t asz = t->asize, hm = t->hmask;
+    if (asz > 0) {
+      const TValue *arr = tvref(t->array);
+      for (i = 0; i < asz; i++) {
+        if (!tvisnil(&arr[i])) return 0;
+      }
     }
-  } else {
-    const Node *nd = noderef(t->node);
-    if (!tvisnil(&nd[0].val)) return 0;
+    if (hm > 0) {
+      const Node *nd = noderef(t->node);
+      for (i = 0; i <= hm; i++) {
+        if (!tvisnil(&nd[i].val)) return 0;
+      }
+    } else {
+      const Node *nd = noderef(t->node);
+      if (!tvisnil(&nd[0].val)) return 0;
+    }
   }
   return 1;
+}
+
+#ifdef STARVEJIT_OPT_UNIT_TEST
+SJ_OPT_API cTValue *sj_opt_ut_tab_getstr_fast(const GCtab *t, const GCstr *key)
+{
+  return sj_lj_tab_getstr_fast(t, key);
+}
+
+SJ_OPT_API int sj_opt_ut_tab_is_empty_fast(const GCtab *t)
+{
+  return sj_lj_tab_is_empty_fast(t);
 }
 #endif
 
@@ -17664,46 +17713,68 @@ static int sj_phys_can_skip_cb_readonly(const uint8_t *comp,
 
   /* Single-pass scan over inst.components (no redundant sj_lj_tab_is_empty_fast). */
   {
-    uint32_t i, asz = comps->asize, hm = comps->hmask;
-    if (asz > 0) {
-      const TValue *arr = tvref(comps->array);
-      for (i = 0; i < asz; i++) {
-        if (!tvisnil(&arr[i])) {
-          if (empty_only || !tvistab(&arr[i]))
+    uint32_t i;
+#if defined(STARVEJIT) && LJ_GC64
+    if (sj_tab_is_shaped(comps)) {
+      const SJShape *sh = sj_tab_shape(comps);
+      const TValue *slots = tvref(comps->array);
+      uint32_t nk = (uint32_t)sh->nkeys;
+      for (i = 0; i < nk; i++) {
+        if (!tvisnil(&slots[i])) {
+          if (empty_only || !tvistab(&slots[i]))
             return 0;
           if (mt_ptrs && mt_states) {
-            if (!sj_pw_ro_comp_safe_cached(tabV(&arr[i]), cb_key, mt_ptrs, mt_states))
+            if (!sj_pw_ro_comp_safe_cached(tabV(&slots[i]), cb_key, mt_ptrs, mt_states))
               return 0;
-          } else if (!sj_pw_ro_comp_safe_key(tabV(&arr[i]), cb_key)) {
+          } else if (!sj_pw_ro_comp_safe_key(tabV(&slots[i]), cb_key)) {
             return 0;
           }
         }
       }
-    }
-    if (hm > 0) {
-      const Node *nd = noderef(comps->node);
-      for (i = 0; i <= hm; i++) {
-        if (!tvisnil(&nd[i].val)) {
-          if (empty_only || !tvistab(&nd[i].val))
-            return 0;
-          if (mt_ptrs && mt_states) {
-            if (!sj_pw_ro_comp_safe_cached(tabV(&nd[i].val), cb_key, mt_ptrs, mt_states))
+    } else
+#endif
+    {
+      uint32_t asz = comps->asize, hm = comps->hmask;
+      if (asz > 0) {
+        const TValue *arr = tvref(comps->array);
+        for (i = 0; i < asz; i++) {
+          if (!tvisnil(&arr[i])) {
+            if (empty_only || !tvistab(&arr[i]))
               return 0;
-          } else if (!sj_pw_ro_comp_safe_key(tabV(&nd[i].val), cb_key)) {
-            return 0;
+            if (mt_ptrs && mt_states) {
+              if (!sj_pw_ro_comp_safe_cached(tabV(&arr[i]), cb_key, mt_ptrs, mt_states))
+                return 0;
+            } else if (!sj_pw_ro_comp_safe_key(tabV(&arr[i]), cb_key)) {
+              return 0;
+            }
           }
         }
       }
-    } else {
-      const Node *nd = noderef(comps->node);
-      if (!tvisnil(&nd[0].val)) {
-        if (empty_only || !tvistab(&nd[0].val))
-          return 0;
-        if (mt_ptrs && mt_states) {
-          if (!sj_pw_ro_comp_safe_cached(tabV(&nd[0].val), cb_key, mt_ptrs, mt_states))
+      if (hm > 0) {
+        const Node *nd = noderef(comps->node);
+        for (i = 0; i <= hm; i++) {
+          if (!tvisnil(&nd[i].val)) {
+            if (empty_only || !tvistab(&nd[i].val))
+              return 0;
+            if (mt_ptrs && mt_states) {
+              if (!sj_pw_ro_comp_safe_cached(tabV(&nd[i].val), cb_key, mt_ptrs, mt_states))
+                return 0;
+            } else if (!sj_pw_ro_comp_safe_key(tabV(&nd[i].val), cb_key)) {
+              return 0;
+            }
+          }
+        }
+      } else {
+        const Node *nd = noderef(comps->node);
+        if (!tvisnil(&nd[0].val)) {
+          if (empty_only || !tvistab(&nd[0].val))
             return 0;
-        } else if (!sj_pw_ro_comp_safe_key(tabV(&nd[0].val), cb_key)) {
-          return 0;
+          if (mt_ptrs && mt_states) {
+            if (!sj_pw_ro_comp_safe_cached(tabV(&nd[0].val), cb_key, mt_ptrs, mt_states))
+              return 0;
+          } else if (!sj_pw_ro_comp_safe_key(tabV(&nd[0].val), cb_key)) {
+            return 0;
+          }
         }
       }
     }
@@ -24560,6 +24631,21 @@ static int sj_fe_parse_tag_arg(const TValue *tv, uint32_t *out_tags,
         return 0;
     }
   }
+#if defined(STARVEJIT) && LJ_GC64
+  if (sj_tab_is_shaped(t)) {
+    const SJShape *sh = sj_tab_shape(t);
+    const TValue *slots = tvref(t->array);
+    uint32_t nk = (uint32_t)sh->nkeys;
+    for (i = 0; i < nk; i++) {
+      if (!tvisnil(&slots[i]) && tvisstr(&slots[i])) {
+        const GCstr *s = strV(&slots[i]);
+        uint32_t h = sj_fe_resolve_gcstr_tag(s);
+        if (!sj_find_ent_add_tag_unique(out_tags, out_cnt, max_tags, h))
+          return 0;
+      }
+    }
+  } else
+#endif
   if (t->hmask > 0) {
     const Node *nodes = noderef(t->node);
     uint32_t hmask = t->hmask;
@@ -26786,6 +26872,69 @@ static int install_opt_findents_reg_fast(void) { return 0; }
 **          Direct TValue coord & plain option-table parse -> 0x1398e0 + 0x13afd0
 ** ========================================================================= */
 
+static inline int sj_pf_parse_flags_tab_linux(const GCtab *ot, uint8_t flags[6],
+                                              uint32_t (*hash_fn)(const GCstr *))
+{
+  uint32_t i;
+  if (!ot || tabref(ot->metatable) != NULL)
+    return 0;
+#if defined(STARVEJIT) && LJ_GC64
+  if (sj_tab_is_shaped(ot)) {
+    const SJShape *sh = sj_tab_shape(ot);
+    const TValue *slots = tvref(ot->array);
+    uint32_t nk = (uint32_t)sh->nkeys;
+    for (i = 0u; i < nk; i++) {
+      uint32_t h;
+      int slot;
+      if (tvisnil(&slots[i]))
+        continue;
+      h = hash_fn(sh->keys[i]);
+      slot = sj_pathfinder_opt_hash_to_slot(h);
+      if (slot >= 0) {
+        if (!tvisbool(&slots[i]))
+          return 0;
+        flags[slot] = boolV(&slots[i]) ? 1u : 0u;
+      }
+    }
+    return 1;
+  }
+#endif
+  if (ot->asize > 0u || ot->hmask > 31u)
+    return 0;
+  {
+    const Node *nd = noderef(ot->node);
+    uint32_t hm = ot->hmask;
+    for (i = 0u; i <= hm; i++) {
+      uint32_t h;
+      int slot;
+      if (tvisnil(&nd[i].val))
+        continue;
+      if (!tvisstr(&nd[i].key))
+        return 0;
+      h = hash_fn(strV(&nd[i].key));
+      slot = sj_pathfinder_opt_hash_to_slot(h);
+      if (slot >= 0) {
+        if (!tvisbool(&nd[i].val))
+          return 0;
+        flags[slot] = boolV(&nd[i].val) ? 1u : 0u;
+      }
+    }
+  }
+  return 1;
+}
+
+#ifdef STARVEJIT_OPT_UNIT_TEST
+static uint32_t sj_ut_gcstr_hash_linux(const GCstr *s)
+{
+  return sj_string_hash_fast(strdata(s));
+}
+
+SJ_OPT_API int sj_opt_ut_pf_parse_flags_tab(const GCtab *ot, uint8_t flags[6])
+{
+  return sj_pf_parse_flags_tab_linux(ot, flags, sj_ut_gcstr_hash_linux);
+}
+#endif
+
 #if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_DIRECT_CFUNC)
 typedef int (*pf_isclear_lua_fn)(void *pf_proxy, lua_State *L);
 static pf_isclear_lua_fn g_orig_pf_isclear = NULL;
@@ -26825,31 +26974,9 @@ static int sj_pf_isclear_hook(void *pf_proxy, lua_State *L)
 
   memset(flags, 0, sizeof(flags));
   if (top >= 7 && !tvisnil(&base[6])) {
-    const GCtab *ot;
-    const Node *nd;
-    uint32_t i, hm;
-    if (!tvistab(&base[6]))
+    if (!tvistab(&base[6]) ||
+        !sj_pf_parse_flags_tab_linux(tabV(&base[6]), flags, sj_fe_resolve_gcstr_tag))
       return g_orig_pf_isclear(pf_proxy, L);
-    ot = tabV(&base[6]);
-    if (tabref(ot->metatable) != NULL || ot->asize > 0u || ot->hmask > 31u)
-      return g_orig_pf_isclear(pf_proxy, L);
-    nd = noderef(ot->node);
-    hm = ot->hmask;
-    for (i = 0u; i <= hm; i++) {
-      uint32_t h;
-      int slot;
-      if (tvisnil(&nd[i].val))
-        continue;
-      if (!tvisstr(&nd[i].key))
-        return g_orig_pf_isclear(pf_proxy, L);
-      h = sj_fe_resolve_gcstr_tag(strV(&nd[i].key));
-      slot = sj_pathfinder_opt_hash_to_slot(h);
-      if (slot >= 0) {
-        if (!tvisbool(&nd[i].val))
-          return g_orig_pf_isclear(pf_proxy, L);
-        flags[slot] = boolV(&nd[i].val) ? 1u : 0u;
-      }
-    }
   }
 
   p1[0] = (float)numberVnum(&base[0]);
@@ -27256,7 +27383,11 @@ static int sj_luna_thunk_dispatch(lua_State *L, int idx)
           const uint32_t *tags = (n > 0u) ? *(const uint32_t *const *)(ent + 0x150) : NULL;
           if (nargs == 1 && tvistab(&base[1])) {
             const GCtab *t = tabV(&base[1]);
+#if defined(STARVEJIT) && LJ_GC64
+            if (tabref(t->metatable) == NULL && t->hmask == 0u && !sj_tab_is_shaped(t)) {
+#else
             if (tabref(t->metatable) == NULL && t->hmask == 0u) {
+#endif
               uint32_t asz = t->asize;
               uint32_t ti;
               int ok_tbl = 1;
@@ -29230,6 +29361,21 @@ static int sj_wk_check_components_table_gctab(const GCtab *comps,
     return 1;
   if (tabref(comps->metatable) != NULL)
     return 0;
+#if defined(STARVEJIT) && LJ_GC64
+  if (sj_tab_is_shaped(comps)) {
+    const SJShape *sh = sj_tab_shape(comps);
+    const TValue *slots = tvref(comps->array);
+    uint32_t nk = (uint32_t)sh->nkeys;
+    for (i = 0; i < nk; i++) {
+      if (tvisnil(&slots[i])) continue;
+      if (!tvistab(&slots[i])) return 0;
+      if (!sj_wk_check_comp_no_method_gctab(tabV(&slots[i]), s_method,
+                                            class_idx_ptr, mt_ptrs, mt_states))
+        return 0;
+    }
+    return 1;
+  }
+#endif
   asz = comps->asize;
   if (asz > 0) {
     const TValue *arr = tvref(comps->array);

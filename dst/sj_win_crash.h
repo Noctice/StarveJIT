@@ -144,10 +144,26 @@ static LONG CALLBACK sj_observe_exception(EXCEPTION_POINTERS *ep)
       t->crash_mcode_off = 0;
     }
     rkind = sj_telemetry_range_kind(t, t->crash_rip);
-    if ((rkind == SJ_RANGE_TRACE_MCODE || rkind == SJ_RANGE_ESTUB) &&
+    if ((rkind == 0 || rkind == SJ_RANGE_TRACE_MCODE || rkind == SJ_RANGE_ESTUB) &&
         g_sj_trace_lookup && code != EXCEPTION_STACK_OVERFLOW) {
       t->crash_trace_no = g_sj_trace_lookup(t->crash_rip, t->crash_trace_loc,
                                             sizeof(t->crash_trace_loc));
+      if (rkind == 0 && t->crash_trace_no != 0) {
+        /* Sessions >8 MiB (>64 slabs) can overflow SJ_TELEMETRY_MAX_RANGES.
+         * Promote matched trace PCs so out-of-proc minidump + region work. */
+        MEMORY_BASIC_INFORMATION mbi;
+        rkind = SJ_RANGE_TRACE_MCODE;
+        if (VirtualQuery((LPCVOID)(uintptr_t)t->crash_rip, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+            mbi.State == MEM_COMMIT && mbi.RegionSize) {
+          uint32_t slot = t->num_ranges;
+          if (slot >= SJ_TELEMETRY_MAX_RANGES) slot = SJ_TELEMETRY_MAX_RANGES - 1u;
+          else t->num_ranges = slot + 1u;
+          t->ranges[slot].base = (uint64_t)(uintptr_t)mbi.BaseAddress;
+          t->ranges[slot].size = (uint64_t)mbi.RegionSize;
+          t->ranges[slot].kind = SJ_RANGE_TRACE_MCODE;
+          t->ranges[slot].pad = 0;
+        }
+      }
     }
     t->crash_bt[0] = t->crash_rip;
     t->crash_bt_len = 1;

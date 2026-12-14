@@ -748,7 +748,26 @@ LUA ERROR stack traceback:
                 e,_=self.single("NativeCrash","jit"+str(i))
                 self.assertEqual(e["tags"]["crash.region"],region)
                 self.assertIn("+0x42",e["contexts"]["starvejit"]["crash_code_range"])
-                self.assertIn("+0x42",e["fingerprint"][1])
+                if region=="trampoline":
+                    self.assertIn("+0x42",e["fingerprint"][1])
+                else:
+                    # Dynamic JIT slabs must not embed volatile +0x<slab_offset> in fingerprint.
+                    self.assertEqual(e["fingerprint"],["NativeCrash",f"{region}:{ROLE}"])
+                    self.assertNotIn("+0x42",e["fingerprint"][1])
+
+    def test_jit_slab_overflow_and_trace_grouping(self):
+        # >8 MiB (>64 slabs) mcode overflow must still resolve jit_trace_mcode,
+        # group by crash_trace_loc (not volatile slab offset), and tag crash.trace.
+        e, files = self.single("NativeCrash", "jit_overflow")
+        self.assertEqual(e["tags"]["crash.region"], "jit_trace_mcode")
+        expected_loc = "scripts/jit_crash.lua:99" if WINDOWS else "../mods/workshop-2886753796/modinfo.lua:71"
+        self.assertEqual(e["tags"]["crash.trace"], expected_loc)
+        self.assertEqual(e["fingerprint"], ["NativeCrash", f"jit_trace_mcode:{expected_loc}"])
+        self.assertEqual(e["contexts"]["starvejit"]["crash_trace"]["location"], expected_loc)
+        if WINDOWS:
+            self.assertEqual(e["tags"]["minidump"], "captured")
+            self.assertTrue(files["dst.dmp"].startswith(b"MDMP"))
+            self.assertIn("+0x", e["contexts"]["starvejit"]["crash_code_range"])
 
     @unittest.skipUnless(WINDOWS,"Windows dump handling")
     def test_own_dump_priority_and_limits(self):
@@ -787,6 +806,8 @@ LUA ERROR stack traceback:
         self.assertEqual(e["tags"]["minidump"], "captured")
         self.assertTrue(files["dst.dmp"].startswith(b"MDMP"))
         self.assertEqual(e["tags"]["crash.region"], "jit_trace_mcode")
+        self.assertEqual(e["tags"]["crash.trace"], "scripts/jit_crash.lua:99")
+        self.assertEqual(e["fingerprint"], ["NativeCrash", "jit_trace_mcode:scripts/jit_crash.lua:99"])
         sj = e["contexts"]["starvejit"]
         self.assertEqual(sj["crash_fault_addr"], "0x1234")
         self.assertEqual(sj["crash_access_type"], "read")

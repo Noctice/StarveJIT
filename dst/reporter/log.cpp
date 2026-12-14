@@ -78,6 +78,13 @@ bool TelemetrySnapshot::classify_code_addr(uint64_t addr, string &region,
             }
         }
     }
+    if (crash_recorded && addr == crash_rip && (crash_trace_no || !crash_trace_loc.empty())) {
+        region = "jit_trace_mcode";
+        label = "JIT:trace_mcode";
+        rel_off = 0;
+        range_desc = crash_trace_no ? ("trace#" + to_string(crash_trace_no)) : "JIT:trace_mcode";
+        return true;
+    }
     return false;
 }
 

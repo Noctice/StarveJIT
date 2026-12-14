@@ -3371,6 +3371,301 @@ static void test_stream_b_follower_abi_and_phys_opt64a(void)
   sj_srv_ut_setup_phys_mocks(NULL);
 }
 
+/* Extra SJShape unit-test shims exported by sj_dst_opt_win64_server.c under STARVEJIT_WIN64_SRV_UNIT_TEST */
+cTValue *sj_srv_ut_tab_getstr_fast(const GCtab *t, const GCstr *key);
+int      sj_srv_ut_fe_parse_tag_tv(const TValue *tv, uint32_t *out, int max_n);
+int      sj_srv_ut_pf_parse_flags_tab(const GCtab *t, uint8_t flags[6]);
+
+static void test_sjshape_opt64a_and_table_helpers(void)
+{
+  printf("[36] Testing real SJShape tables in Opt 64A, getstr_fast, PF flags & FindEntities...\n");
+  uint8_t sim[0x200], ent[0x200], comp[0x100], body[0x120];
+  uint8_t proxy[0x30];
+  SjSrvUtPhysMockFns mf;
+  lua_State *L;
+
+  memset(sim, 0, sizeof(sim));
+  memset(ent, 0, sizeof(ent));
+  memset(comp, 0, sizeof(comp));
+  memset(body, 0, sizeof(body));
+  memset(proxy, 0, sizeof(proxy));
+  *(void **)(proxy + 0x08) = comp;
+
+  memset(&mf, 0, sizeof(mf));
+  mf.fol_set_offset          = sb_mock_fol_set_offset;
+  mf.phys_set_pos            = sb_mock_phys_set_pos;
+  mf.phys_clr_hist           = sb_mock_phys_clr_hist;
+  mf.phys_set_active         = sb_mock_phys_set_active;
+  mf.phys_set_dontrem        = sb_mock_phys_set_dontrem;
+  mf.phys_set_shape          = sb_mock_phys_set_shape;
+  mf.phys_orig_update_active = sb_mock_orig_update_active;
+  mf.update_active_hooked    = 1;
+  sj_srv_ut_setup_phys_mocks(&mf);
+
+  _putenv("STARVEJIT_TNEW_PRESIZE=1");
+  _putenv("STARVEJIT_SHAPE=1");
+  _putenv("STARVEJIT_NO_SHAPE=0");
+  L = luaL_newstate();
+  _putenv("STARVEJIT_TNEW_PRESIZE=");
+  _putenv("STARVEJIT_SHAPE=");
+  _putenv("STARVEJIT_NO_SHAPE=");
+  CHECK(L != NULL, "luaL_newstate succeeded for SJShape test");
+  luaL_openlibs(L);
+
+  {
+    const char *mf_src =
+      "Ents = {}\n"
+      "function OnPhysicsWake(guid)\n"
+      "  local inst = Ents[guid]\n"
+      "  if inst then\n"
+      "    if inst.OnPhysicsWake then inst:OnPhysicsWake() end\n"
+      "    for k, v in pairs(inst.components) do\n"
+      "      if v.OnPhysicsWake then v:OnPhysicsWake() end\n"
+      "    end\n"
+      "  end\n"
+      "end\n";
+    const char *cls_src =
+      "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+      "local function __index(t, k)\n"
+      "  local p = rawget(t, '_')[k]\n"
+      "  if p ~= nil then return p[1] end\n"
+      "  return getmetatable(t)[k]\n"
+      "end\n"
+      "function MakePropCompShaped(base_methods, has_wake)\n"
+      "  local mt = base_methods or {}\n"
+      "  mt.__index = __index\n"
+      "  local u = {}\n"
+      "  u.bar = { 42 }\n"
+      "  if has_wake then u.OnPhysicsWake = { function() end } end\n"
+      "  local c = {}\n"
+      "  c._ = u\n"
+      "  return setmetatable(c, mt)\n"
+      "end\n";
+    int rc;
+
+    rc = luaL_loadbuffer(L, mf_src, strlen(mf_src), "@scripts/mainfunctions.lua");
+    CHECK(rc == 0 && lua_pcall(L, 0, 0, 0) == 0, "loaded mainfunctions.lua");
+    rc = luaL_loadbuffer(L, cls_src, strlen(cls_src), "@scripts/class.lua");
+    CHECK(rc == 0 && lua_pcall(L, 0, 0, 0) == 0, "loaded class.lua");
+
+    /* Build genuine SJShape tables for inst, inst.components, component instances,
+       Class(props) "_" backing tables, Pathfinder flags, and string-key tag tables! */
+    CHECK(luaL_dostring(L,
+      "local SafeMT = { dummy = 1 }; SafeMT.__index = SafeMT\n"
+      "local WakeMT = { OnPhysicsWake = function() end }; WakeMT.__index = WakeMT\n"
+      "local function mk_safe_comp()\n"
+      "  local t = {}; t.a = 1; t.b = 2\n"
+      "  return setmetatable(t, SafeMT)\n"
+      "end\n"
+      "local function mk_mt_wake_comp()\n"
+      "  local t = {}; t.a = 1; t.b = 2\n"
+      "  return setmetatable(t, WakeMT)\n"
+      "end\n"
+      "local function mk_own_wake_comp()\n"
+      "  local t = {}; t.a = 1; t.OnPhysicsWake = function() end\n"
+      "  return setmetatable(t, SafeMT)\n"
+      "end\n"
+      "local function mk_comps(c1, c2)\n"
+      "  local t = {}; t.locomotor = c1; t.combat = c2; return t\n"
+      "end\n"
+      "local function mk_inst(cs, wake_fn)\n"
+      "  local t = {}; t.components = cs; t.prefab = 'beefalo'\n"
+      "  if wake_fn then t.OnPhysicsWake = wake_fn end\n"
+      "  return t\n"
+      "end\n"
+      "local function mk_pf_flags(iw, ao, ic)\n"
+      "  local t = {}; t.ignorewalls = iw; t.allowocean = ao; t.ignorecreep = ic; return t\n"
+      "end\n"
+      "local function mk_pf_bad()\n"
+      "  local t = {}; t.ignorewalls = 123; return t\n"
+      "end\n"
+      "local function mk_str_tags()\n"
+      "  local t = {}; t.tag1 = 'FX'; t.tag2 = 'INLIMBO'; return t\n"
+      "end\n"
+      "for i = 1, 16 do\n"
+      "  mk_safe_comp(); mk_mt_wake_comp(); mk_own_wake_comp()\n"
+      "  MakePropCompShaped({ foo = 1 }, false)\n"
+      "  MakePropCompShaped({ foo = 1 }, true)\n"
+      "  mk_comps(mk_safe_comp(), mk_safe_comp())\n"
+      "  mk_inst(mk_comps(mk_safe_comp(), mk_safe_comp()), nil)\n"
+      "  mk_pf_flags(true, true, false)\n"
+      "  mk_pf_bad()\n"
+      "  mk_str_tags()\n"
+      "end\n"
+      "-- Entity 2001: shaped inst + shaped inst.components + shaped safe plain & prop comps\n"
+      "SH_SAFE_COMP = mk_safe_comp()\n"
+      "SH_PROP_SAFE = MakePropCompShaped({ foo = 1 }, false)\n"
+      "SH_COMPS_SAFE = mk_comps(SH_SAFE_COMP, SH_PROP_SAFE)\n"
+      "Ents[2001] = mk_inst(SH_COMPS_SAFE, nil)\n"
+      "-- Entity 2002: shaped inst.components containing a component whose MT has OnPhysicsWake\n"
+      "SH_COMPS_MT_WAKE = mk_comps(mk_safe_comp(), mk_mt_wake_comp())\n"
+      "Ents[2002] = mk_inst(SH_COMPS_MT_WAKE, nil)\n"
+      "-- Entity 2003: shaped component instance with OWN OnPhysicsWake field\n"
+      "SH_OWN_WAKE_COMP = mk_own_wake_comp()\n"
+      "Ents[2003] = mk_inst(mk_comps(mk_safe_comp(), SH_OWN_WAKE_COMP), nil)\n"
+      "-- Entity 2004: shaped Class(props) '_' backing table defining OnPhysicsWake\n"
+      "SH_PROP_WAKE = MakePropCompShaped({ foo = 1 }, true)\n"
+      "SH_UNDER_WAKE = rawget(SH_PROP_WAKE, '_')\n"
+      "Ents[2004] = mk_inst(mk_comps(mk_safe_comp(), SH_PROP_WAKE), nil)\n"
+      "-- Entity 2005: shaped inst with OWN inst.OnPhysicsWake\n"
+      "Ents[2005] = mk_inst(mk_comps(mk_safe_comp(), mk_safe_comp()), function() end)\n"
+      "-- Shaped Pathfinder flags & shaped tag table\n"
+      "SH_PF_FLAGS = mk_pf_flags(true, true, false)\n"
+      "SH_PF_FLAGS_DEL = mk_pf_flags(true, true, true)\n"
+      "SH_PF_FLAGS_DEL.allowocean = nil\n"
+      "SH_PF_BAD = mk_pf_bad()\n"
+      "SH_STR_TAGS = mk_str_tags()\n"
+      "SH_GETSTR_TAB = mk_pf_flags(true, false, true)\n"
+      "SH_GETSTR_TAB.allowocean = nil\n") == 0,
+      "created real SJShape test entities and tables");
+
+#if defined(STARVEJIT) && LJ_GC64
+    /* Explicitly assert the tables really ARE SJShape tables! */
+    {
+      const char *shaped_globals[] = {
+        "SH_SAFE_COMP", "SH_COMPS_SAFE", "SH_COMPS_MT_WAKE",
+        "SH_OWN_WAKE_COMP", "SH_UNDER_WAKE", "SH_PF_FLAGS",
+        "SH_PF_BAD", "SH_STR_TAGS", "SH_GETSTR_TAB"
+      };
+      size_t gi;
+      for (gi = 0; gi < sizeof(shaped_globals) / sizeof(shaped_globals[0]); gi++) {
+        lua_getglobal(L, shaped_globals[gi]);
+        CHECK(tvistab(L->top - 1) && sj_tab_is_shaped(tabV(L->top - 1)),
+              "test table is genuinely SJShape-backed");
+        lua_pop(L, 1);
+      }
+      lua_getglobal(L, "Ents");
+      lua_rawgeti(L, -1, 2001);
+      CHECK(tvistab(L->top - 1) && sj_tab_is_shaped(tabV(L->top - 1)),
+            "Ents[2001] inst is genuinely SJShape-backed");
+      lua_pop(L, 2);
+    }
+
+    /* 1) Direct sj_srv_lj_tab_getstr_fast on real SJShape table */
+    {
+      const GCtab *st;
+      const GCstr *k_iw, *k_ao, *k_miss;
+      cTValue *v;
+      lua_getglobal(L, "SH_GETSTR_TAB");
+      st = tabV(L->top - 1);
+      lua_pushliteral(L, "ignorewalls"); k_iw = strV(L->top - 1);
+      lua_pushliteral(L, "allowocean");  k_ao = strV(L->top - 1);
+      lua_pushliteral(L, "nonexistent"); k_miss = strV(L->top - 1);
+
+      v = sj_srv_ut_tab_getstr_fast(st, k_iw);
+      CHECK(v != NULL && tvistrue(v), "getstr_fast finds existing key on SJShape table");
+      v = sj_srv_ut_tab_getstr_fast(st, k_ao);
+      CHECK(v != NULL && tvisnil(v), "getstr_fast sees nil-deleted slot on SJShape table");
+      v = sj_srv_ut_tab_getstr_fast(st, k_miss);
+      CHECK(v == NULL, "getstr_fast returns NULL for absent key on SJShape table");
+      lua_pop(L, 4);
+    }
+
+    /* 2) Opt 64A / UpdateActiveState on shaped inst, shaped inst.components,
+          shaped component instances & shaped Class(props) "_" tables! */
+    *(void **)(ent + 0xf0) = sim;
+    *(void **)(sim + 0xb0) = L;
+    *(void **)(comp + 0x18) = ent;
+    *(void **)(comp + 0x78) = body;
+    *(void **)(body + 0xc8) = NULL;
+    comp[0xa4] = 1;
+    comp[0xa5] = 0;
+    *(uint16_t *)(comp + 0xa6) = 0;
+    ent[0x1c4] = 0;
+    *(void **)(ent + 0xa0) = NULL;
+
+    /* Trigger initial normal wake on entity 2001 (shaped inst + shaped comps + shaped prop comp):
+       pins L + discovers class.lua:28 __index INSIDE shaped comps, and skips no-op wake! */
+    *(uint32_t *)(ent + 0x08) = 2001u;
+    g_sb_orig_upd_calls = 0;
+    g_sb_orig_upd_lua_wakes = 0;
+    sj_srv_ut_call_phys_update_active_hook(comp, 1u);
+    CHECK(g_sb_orig_upd_calls == 1 && g_sb_orig_upd_last_notify == 0u && g_sb_orig_upd_lua_wakes == 0,
+          "Shaped safe entity 2001 pins class_idx and suppresses no-op OnPhysicsWake");
+    CHECK(sj_srv_ut_phys_can_skip_wake_readonly(comp) == 1,
+          "Read-only proof succeeds for shaped safe entity 2001");
+    *(void **)(comp + 0x78) = NULL; /* notify_lua = 1 on SetSphere */
+    g_sb_set_shape_calls = 0;
+    g_sb_orig_upd_lua_wakes = 0;
+    CHECK(sj_srv_ut_dir_phys_set_sphere(proxy, 0.5) == 0 && g_sb_set_shape_calls == 1 &&
+          g_sb_orig_upd_lua_wakes == 0,
+          "SetSphere stays fast on shaped safe entity 2001 with zero Lua re-entry");
+
+    /* Entities 2002..2005 MUST ALL block skip and deopt (-1) cleanly! */
+    *(void **)(comp + 0x78) = body;
+    *(void **)(body + 0xc8) = NULL;
+    *(uint32_t *)(ent + 0x08) = 2002u; /* shaped inst.components -> WakeMT component */
+    CHECK(sj_srv_ut_phys_can_skip_wake_readonly(comp) == 0,
+          "Shaped inst.components with WakeMT component MUST NOT skip OnPhysicsWake");
+    g_sb_orig_upd_lua_wakes = 0;
+    sj_srv_ut_call_phys_update_active_hook(comp, 1u);
+    CHECK(g_sb_orig_upd_lua_wakes == 1,
+          "UpdateActiveState forwards notify_lua=1 for shaped inst.components WakeMT");
+    *(void **)(comp + 0x78) = NULL;
+    CHECK(sj_srv_ut_dir_phys_set_sphere(proxy, 1.0) == -1 && g_sb_set_shape_calls == 1,
+          "SetSphere deopts (-1) for shaped inst.components WakeMT");
+
+    *(uint32_t *)(ent + 0x08) = 2003u; /* shaped component instance with OWN OnPhysicsWake */
+    CHECK(sj_srv_ut_phys_can_skip_wake_readonly(comp) == 0,
+          "Shaped component instance with own OnPhysicsWake MUST NOT skip");
+    CHECK(sj_srv_ut_dir_phys_set_sphere(proxy, 1.0) == -1 && g_sb_set_shape_calls == 1,
+          "SetSphere deopts (-1) for shaped component own OnPhysicsWake");
+
+    *(uint32_t *)(ent + 0x08) = 2004u; /* shaped Class(props) "_" table with OnPhysicsWake */
+    CHECK(sj_srv_ut_phys_can_skip_wake_readonly(comp) == 0,
+          "Shaped Class(props) '_' table with OnPhysicsWake MUST NOT skip");
+    CHECK(sj_srv_ut_dir_phys_set_sphere(proxy, 1.0) == -1 && g_sb_set_shape_calls == 1,
+          "SetSphere deopts (-1) for shaped Class(props) '_' OnPhysicsWake");
+
+    *(uint32_t *)(ent + 0x08) = 2005u; /* shaped inst with OWN inst.OnPhysicsWake */
+    CHECK(sj_srv_ut_phys_can_skip_wake_readonly(comp) == 0,
+          "Shaped inst with own OnPhysicsWake MUST NOT skip");
+    CHECK(sj_srv_ut_dir_phys_set_sphere(proxy, 1.0) == -1 && g_sb_set_shape_calls == 1,
+          "SetSphere deopts (-1) for shaped inst own OnPhysicsWake");
+
+    /* 3) Pathfinder:IsClear flags table parser on real SJShape tables */
+    {
+      uint8_t flags[6];
+      memset(flags, 0, sizeof(flags));
+      lua_getglobal(L, "SH_PF_FLAGS");
+      CHECK(sj_srv_ut_pf_parse_flags_tab(tabV(L->top - 1), flags) == 1,
+            "pf_parse_flags_tab parses shaped flags table");
+      CHECK(flags[0] == 0 && flags[1] == 1 && flags[2] == 1 &&
+            flags[3] == 0 && flags[4] == 0 && flags[5] == 0,
+            "pf_parse_flags_tab extracts exact ignorewalls=1, allowocean=1, ignorecreep=0 from SJShape");
+      lua_pop(L, 1);
+
+      memset(flags, 0, sizeof(flags));
+      lua_getglobal(L, "SH_PF_FLAGS_DEL");
+      CHECK(sj_srv_ut_pf_parse_flags_tab(tabV(L->top - 1), flags) == 1,
+            "pf_parse_flags_tab handles nil-deleted slot in shaped flags table");
+      CHECK(flags[0] == 1 && flags[1] == 1 && flags[2] == 0,
+            "nil-deleted allowocean stays 0 while ignorecreep=1, ignorewalls=1");
+      lua_pop(L, 1);
+
+      memset(flags, 0, sizeof(flags));
+      lua_getglobal(L, "SH_PF_BAD");
+      CHECK(sj_srv_ut_pf_parse_flags_tab(tabV(L->top - 1), flags) == 0,
+            "pf_parse_flags_tab rejects non-bool value in shaped flags table (falls back to stock)");
+      lua_pop(L, 1);
+    }
+
+    /* 4) FindEntities tag table parser refuses shaped string-keyed table (safe stock fallback) */
+    {
+      uint32_t out[8];
+      lua_getglobal(L, "SH_STR_TAGS");
+      CHECK(sj_srv_ut_fe_parse_tag_tv(L->top - 1, out, 8) == -1,
+            "fe_parse_tag_tv returns -1 (stock fallback) for shaped string-keyed table");
+      lua_pop(L, 1);
+    }
+#endif
+
+    sj_dst_opt_win64_server_on_lua_close(L);
+  }
+  lua_close(L);
+  sj_srv_ut_setup_phys_mocks(NULL);
+}
+
 int main(void)
 {
   printf("=== StarveJIT Win64 Dedicated Server Opt Wave 1–8 Unit Tests ===\n");
@@ -3409,6 +3704,7 @@ int main(void)
   test_opt31_rm3_preser_dirty_reset();
   test_opt32_wave12_hash_rgba_and_jit();
   test_stream_b_follower_abi_and_phys_opt64a();
+  test_sjshape_opt64a_and_table_helpers();
 
   printf("\n=== Summary: %d/%d assertions passed (%d failed) ===\n",
          g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);

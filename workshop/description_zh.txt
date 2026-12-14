@@ -1,6 +1,6 @@
 [h1]StarveJIT[/h1]
 
-[b]v1.1.4 修复多项 Win64 崩溃（客户端批量容器加载、Physics/Follower 调用、SEH 异常展开）及 Lua 5.1 模组字符串转义兼容问题。已安装旧版的玩家请退出游戏，再运行一次新版 install_windows.bat（或 install_proton.sh），无需先卸载。[/b]
+[b]v1.1.5 紧急修复 v1.1.4 引入的 Win64 高地址 JIT 常量池偏移崩溃及加密模组（如丰耘秘境）解密报错、Win64 下 table.remove 跨 2GB 内存异常与 SJShape 物理/寻路回调兼容问题。强烈建议所有玩家退出游戏并运行新版 install_windows.bat（或 install_proton.sh）覆盖更新，无需先卸载。[/b]
 
 故障上报默认开启。游戏或专服发生故障时，向 Sentry 发送未经隐私过滤的日志、Lua 局部变量、模组、硬件、运行数据，以及 Windows / Proton 小型转储或 Linux 调用栈。可能包含聊天、个人信息和内存片段。关闭可设置 STARVEJIT_REPORTS=0，Proton 启动选项使用 STARVEJIT_REPORTS=0 %command%。
 https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
@@ -93,6 +93,12 @@ https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md
 项目源码与问题反馈：[url=https://github.com/f1sherb0y/StarveJIT]https://github.com/f1sherb0y/StarveJIT[/url]
 
 [h2]更新日志[/h2]
+[b]v1.1.5[/b]　2026-12-14
+[list]
+[*]修复 Win64 高地址 JIT 常量池偏移缺陷（[code]asm_fuseloadk64[/code]），彻底消除 v1.1.4 中的随机 JIT 闪退以及加密模组（如《丰耘秘境》）解密时偶发 [code]poly_block[/code] 空值报错。
+[*]修复 Win64 下 [code]table.remove[/code] 在跨 2GB 地址空间时的寄存器破坏风险，以及 [code]SJShape[/code] 表结构下 [code]OnPhysicsWake[/code] / [code]Pathfinder:IsClear[/code] / [code]EntitySleep[/code] 等引擎快路径漏触发回调的问题（零性能损失）。
+[*]改进崩溃上报的 JIT 追踪聚类与大代码区（>8 MiB）小型转储回退，提升线上问题定位准确度。
+[/list]
 [b]v1.1.4[/b]　2026-12-14
 [list]
 [*]修复客户端短时间加载大量箱子/背包等容器时偶发 [code]container_classified.lua:10[/code] 断言报错的问题（保留延迟物理注册以维持流畅度）。

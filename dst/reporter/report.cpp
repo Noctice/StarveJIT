@@ -158,6 +158,8 @@ void context(Json &event, const Diagnostics &s, const string &kind, unsigned upt
     tags.str("shard", s.shard);
     tags.str("minidump", s.native.status.empty() ? "none" : s.native.status);
     tags.str("crash.region", s.native.region.empty() ? "unknown" : s.native.region);
+    if (t.valid && t.crash_recorded && !t.crash_trace_loc.empty())
+        tags.str("crash.trace", t.crash_trace_loc);
     tags.str("log_attached", s.log.empty() ? "false" : "true");
     if (!s.third_party_dlls.empty()) tags.str("third_party_dlls", s.third_party_dlls);
     if (kind == "DSTAssertion" && !s.assertion_site.empty() && s.assertion_site != "unknown")

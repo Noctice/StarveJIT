@@ -208,7 +208,7 @@ int main(int argc, char **argv)
         sj_observe_exception(&ep2);
         ExitProcess(EXCEPTION_ACCESS_VIOLATION);
     }
-    if (mode=="jit_live") {
+    if (mode=="jit_live" || mode=="jit_overflow") {
         no_dump=true;
         g_sj_trace_lookup=mock_trace_lookup;
         unsigned char *code=static_cast<unsigned char *>(
@@ -221,7 +221,15 @@ int main(int argc, char **argv)
             0xc3
         };
         memcpy(code+0x40, insns, sizeof(insns));
-        sj_telemetry_add_range(page,reinterpret_cast<uintptr_t>(code),4096,SJ_RANGE_TRACE_MCODE);
+        if (mode=="jit_overflow") {
+            /* Fill all 64 range slots with dummy ranges (none covering code),
+             * simulating >8 MiB (>64 slabs) mcode overflow like STARVEJIT-1Z. */
+            page->num_ranges=0;
+            for (unsigned i=0; i<SJ_TELEMETRY_MAX_RANGES; ++i)
+                sj_telemetry_add_range(page, 0x20000000ULL + i*0x20000ULL, 4096, SJ_RANGE_TRACE_MCODE);
+        } else {
+            sj_telemetry_add_range(page,reinterpret_cast<uintptr_t>(code),4096,SJ_RANGE_TRACE_MCODE);
+        }
         auto fn=reinterpret_cast<int(*)()>(code+0x40);
         return fn();
     }
@@ -237,7 +245,20 @@ int main(int argc, char **argv)
     }
     if (mode=="divide") RaiseException(EXCEPTION_INT_DIVIDE_BY_ZERO,EXCEPTION_NONCONTINUABLE,0,nullptr);
 #else
-    if (mode.rfind("jit",0)==0) {
+    if (mode=="jit_overflow") {
+        page->num_ranges=0;
+        for (unsigned i=0; i<SJ_TELEMETRY_MAX_RANGES; ++i)
+            sj_telemetry_add_range(page, 0x20000000ULL + i*0x20000ULL, 4096, SJ_RANGE_TRACE_MCODE);
+        page->crash_signal=SIGSEGV;
+        page->crash_rip=0x19000042;
+        page->crash_trace_no=5681;
+        sj_telemetry_copy_str(page->crash_trace_loc,sizeof(page->crash_trace_loc),
+                              "../mods/workshop-2886753796/modinfo.lua:71");
+        page->crash_bt[0]=page->crash_rip;
+        page->crash_bt[1]=reinterpret_cast<uintptr_t>(&test_native_caller);
+        page->crash_bt_len=2;
+        page->crash_recorded=1;
+    } else if (mode.rfind("jit",0)==0) {
         unsigned index=unsigned(mode.back()-'0');
         page->crash_signal=SIGSEGV;
         page->crash_rip=0x10000042+index*0x1000000;
