@@ -2995,6 +2995,51 @@ do
   -- Hot promotion across >56 iters
   assert(all_loops(lt, 500) == 125250 + 125250 + 60 + 60)
 
+  -- 44g. starvejit.profile (SIGPROF / HOOK_PROFILE) sampling visibility inside
+  --      a blacklisted BC_IFORL MJIT loop (OFS_DISP_ACTIVE check in cold_not_orig)!
+  do
+    local ok_p, prof = pcall(require, "starvejit.profile")
+    if ok_p and prof and prof.start and mjit_on and ok_u and jutil and jutil.funcbc then
+      local function blk_prof_h() return 1 end
+      sj.off(blk_prof_h)
+      local function spin_iforl(n, blk)
+        local s = 0
+        for i = 1, n do
+          if blk then
+            s = s + blk_prof_h()
+          else
+            s = s + i
+          end
+        end
+        return s
+      end
+      local forl_pc, op0
+      for p = 1, 30 do
+        local b = jutil.funcbc(spin_iforl, p)
+        if b and (b % 256 == 87) then forl_pc = p; op0 = b % 256 end
+      end
+      for k = 1, 6 do spin_iforl(2, false) end
+      spin_iforl(200000, true)
+      if forl_pc then
+        local op1 = jutil.funcbc(spin_iforl, forl_pc) % 256
+        assert(op1 == op0 + 1, "expected spin_iforl loop to blacklist to BC_IFORL")
+      end
+      local cbs, in_spin = 0, 0
+      prof.start("i1", function(th, samples)
+        cbs = cbs + 1
+        local st = prof.dumpstack(th, "f", 4)
+        if st and st:find("spin_iforl", 1, true) then
+          in_spin = in_spin + samples
+        end
+      end)
+      local r = spin_iforl(10000000, false)
+      prof.stop()
+      assert(r == 10000000 * 10000001 / 2)
+      assert(cbs >= 2 and in_spin > 0,
+             string.format("expected profiler samples inside blacklisted BC_IFORL (cbs=%d in_spin=%d)", cbs, in_spin))
+    end
+  end
+
   -- Verify flush cleanly resets SJ_MJIT_F_NO_T2_FUNC without crash
   if jit_on and sj.flush then
     sj.flush()
