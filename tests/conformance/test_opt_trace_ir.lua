@@ -82,7 +82,7 @@ do
   local clean1 = setmetatable({ tag = 1 }, TombCls)
   local clean2 = setmetatable({ tag = 2 }, TombCls)
 
-  -- Warm up traces on clean instances first so tomb_meth gets SJ_STR_OOP_GUARDED
+  -- Warm up traces on clean instances first so tomb_meth is guarded via SJ_STR_IN_OOP_INST
   local wsum = 0
   for _ = 1, 150 do
     wsum = wsum + clean1:tomb_meth() + clean2:tomb_meth() + clean1:other_meth()
@@ -169,7 +169,7 @@ do
   assert(s5 == 79 * (51 + 71) + 71 * (51 + 901), "Item #4 (e) prop-proxy override mismatch: " .. tostring(s5))
 
   -- (f) Mid-trace same-iteration write + read of a guarded OOP method key
-  --     (tests lj_opt_fwd_xload IR_NEWREF barrier on &g->sj_oop_key_gen!)
+  --     (tests lj_opt_fwd_fload IR_NEWREF barrier on IRFL_STR_HASHALG!)
   local SameCls = {}
   SameCls.__index = SameCls
   function SameCls:same_iter_key() return 5 end
@@ -218,6 +218,47 @@ if jit_on and util then
     end
   end
   assert(checked, "Expected compiled loop trace for Item #4 IR verification")
+
+  -- (g) Per-key isolation: writing an unrelated absent optional OOP field
+  --     must NOT invalidate compiled traces guarding other OOP method keys!
+  sj.flush()
+  local IsoCls = {}
+  IsoCls.__index = IsoCls
+  function IsoCls:iso_keep(x) return x + 7 end
+  local iso_arr = {}
+  for i = 1, 10 do iso_arr[i] = setmetatable({}, IsoCls) end
+  local function run_iso_loop()
+    local s = 0
+    for _ = 1, 120 do
+      for i = 1, 10 do s = s + iso_arr[i]:iso_keep(i) end
+    end
+    return s
+  end
+  assert(run_iso_loop() == 120 * 125)
+  assert(run_iso_loop() == 120 * 125)
+  -- Also trace reading absent optional fields on an OOP instance (the exact DST pattern!)
+  local opt_inst = setmetatable({}, IsoCls)
+  local opt_nil_cnt = 0
+  for _ = 1, 80 do
+    if opt_inst.iso_opt_a == nil and opt_inst.iso_opt_b == nil then
+      opt_nil_cnt = opt_nil_cnt + 1
+    end
+  end
+  assert(opt_nil_cnt == 80)
+  local traces_before = 0
+  for tr = 1, 32 do if util.traceinfo(tr) then traces_before = traces_before + 1 end end
+
+  -- Now write those previously-absent optional fields for the first time
+  opt_inst.iso_opt_a = 1
+  opt_inst.iso_opt_b = 2
+
+  -- Re-run the exact same hot loop: must stay on the same traces (0 extra traces!)
+  assert(run_iso_loop() == 120 * 125)
+  local traces_after = 0
+  for tr = 1, 32 do if util.traceinfo(tr) then traces_after = traces_after + 1 end end
+  assert(traces_after == traces_before,
+         string.format("Cross-key OOP invalidation regression: traces %d -> %d",
+                       traces_before, traces_after))
 end
 
 print("CONFORMANCE_OPT_TRACE_IR_OK")
