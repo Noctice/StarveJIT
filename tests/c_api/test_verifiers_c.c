@@ -8,7 +8,9 @@
 **     and aborts deterministically on GC cycle 1 in a forked child.
 **   - Verifier #6 (sj_ir_verify.h): catches missing IR_OBAR on guarded IR_UREFC,
 **     missing IR_TBAR, escaping RID_SINK allocation, sunk closure crossing
-**     IR_CALLXS, and gcstep_barrier mismatch on looped IR_CALLXS(IRT_UDATA).
+**     IR_CALLXS, gcstep_barrier mismatch on looped IR_CALLXS(IRT_UDATA), and
+**     operand-type confusion on IR_FLOAD / IR_FREF / IR_UREFO / IR_UREFC /
+**     IR_HREF / IR_HREFK / IR_NEWREF (STARVEJIT-31 / STARVEJIT-5S hardening).
 **   - Verifier #7 (sj_bc_verify.h): catches unpaired BC_FORI/BC_FORL, split
 **     IS*+JMP target, non-negative BC_ITERL jump, and OOB register operand.
 */
@@ -293,13 +295,85 @@ static void test_v6_ir_sink_recall(void)
   hits = sj_ir_verify_trace_check(J, 1);
   assert(hits >= 1);
 
+  /* Case F: Type-confused IR_FLOAD(<IRT_STR>, IRFL_FUNC_ENV) (exact STARVEJIT-31/5S IR). */
+  RESET_IR(REF_BASE + 3);
+  J->cur.ir[REF_BASE + 1].o = IR_SLOAD;  J->cur.ir[REF_BASE + 1].t.irt = IRT_STR;
+  J->cur.ir[REF_BASE + 2].o = IR_FLOAD;  J->cur.ir[REF_BASE + 2].t.irt = IRT_TAB;
+  J->cur.ir[REF_BASE + 2].op1 = REF_BASE + 1;
+  J->cur.ir[REF_BASE + 2].op2 = IRFL_FUNC_ENV;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits >= 1);
+  /* Correcting op1 to IRT_FUNC must pass with 0 hits. */
+  J->cur.ir[REF_BASE + 1].t.irt = IRT_FUNC;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits == 0);
+
+  /* Case G: Type-confused IR_FLOAD(<IRT_STR>, IRFL_TAB_HMASK). */
+  RESET_IR(REF_BASE + 3);
+  J->cur.ir[REF_BASE + 1].o = IR_SLOAD;  J->cur.ir[REF_BASE + 1].t.irt = IRT_STR;
+  J->cur.ir[REF_BASE + 2].o = IR_FLOAD;  J->cur.ir[REF_BASE + 2].t.irt = IRT_INT;
+  J->cur.ir[REF_BASE + 2].op1 = REF_BASE + 1;
+  J->cur.ir[REF_BASE + 2].op2 = IRFL_TAB_HMASK;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits >= 1);
+  J->cur.ir[REF_BASE + 1].t.irt = IRT_TAB;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits == 0);
+
+  /* Case H: Type-confused IR_FREF(<IRT_NUM>, IRFL_TAB_META). */
+  RESET_IR(REF_BASE + 3);
+  J->cur.ir[REF_BASE + 1].o = IR_SLOAD;  J->cur.ir[REF_BASE + 1].t.irt = IRT_NUM;
+  J->cur.ir[REF_BASE + 2].o = IR_FREF;   J->cur.ir[REF_BASE + 2].t.irt = IRT_PGC;
+  J->cur.ir[REF_BASE + 2].op1 = REF_BASE + 1;
+  J->cur.ir[REF_BASE + 2].op2 = IRFL_TAB_META;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits >= 1);
+  J->cur.ir[REF_BASE + 1].t.irt = IRT_TAB;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits == 0);
+
+  /* Case I: Type-confused IR_UREFO(<IRT_TAB>, 0) and IR_UREFC(<IRT_STR>, 0). */
+  RESET_IR(REF_BASE + 3);
+  J->cur.ir[REF_BASE + 1].o = IR_SLOAD;  J->cur.ir[REF_BASE + 1].t.irt = IRT_TAB;
+  J->cur.ir[REF_BASE + 2].o = IR_UREFO;  J->cur.ir[REF_BASE + 2].t.irt = IRT_PGC;
+  J->cur.ir[REF_BASE + 2].op1 = REF_BASE + 1;
+  J->cur.ir[REF_BASE + 2].op2 = 0;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits >= 1);
+  J->cur.ir[REF_BASE + 1].t.irt = IRT_STR;
+  J->cur.ir[REF_BASE + 2].o = IR_UREFC;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits >= 1);
+  J->cur.ir[REF_BASE + 1].t.irt = IRT_FUNC;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits == 0);
+
+  /* Case J: Type-confused IR_HREF(<IRT_STR>), IR_NEWREF(<IRT_STR>), IR_HREFK(<IRT_STR>). */
+  RESET_IR(REF_BASE + 3);
+  J->cur.ir[REF_BASE + 1].o = IR_SLOAD;  J->cur.ir[REF_BASE + 1].t.irt = IRT_STR;
+  J->cur.ir[REF_BASE + 2].o = IR_HREF;   J->cur.ir[REF_BASE + 2].t.irt = IRT_PGC;
+  J->cur.ir[REF_BASE + 2].op1 = REF_BASE + 1;
+  J->cur.ir[REF_BASE + 2].op2 = REF_BIAS - 2;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits >= 1);
+  J->cur.ir[REF_BASE + 2].o = IR_NEWREF;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits >= 1);
+  J->cur.ir[REF_BASE + 2].o = IR_HREFK;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits >= 1);
+  J->cur.ir[REF_BASE + 1].t.irt = IRT_TAB;
+  J->cur.ir[REF_BASE + 2].o = IR_HREF;
+  hits = sj_ir_verify_trace_check(J, 1);
+  assert(hits == 0);
+
   #undef RESET_IR
   J->cur = saved_cur;
   J->loopref = saved_loopref;
   memcpy(J->chain, saved_chain, sizeof(saved_chain));
   free(buf);
   lua_close(L);
-  printf("  [PASS] Verifier #6 (sj_ir_verify): 0 FP + 100%% recall (OBAR/TBAR/SINK/closure/CALLXS)\n");
+  printf("  [PASS] Verifier #6 (sj_ir_verify): 0 FP + 100%% recall (OBAR/TBAR/SINK/closure/CALLXS/FLOAD/FREF/UREF/HREF)\n");
 #endif
 }
 

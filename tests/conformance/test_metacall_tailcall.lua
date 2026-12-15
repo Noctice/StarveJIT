@@ -274,4 +274,61 @@ do
   end
 end
 
+-- 8. STARVEJIT-31 / STARVEJIT-5S exact JIT-mcode BC_GGET side-trace reproducer:
+--    Loop side-trace enters callee with 10-byte GCstr in slot[0], executes
+--    recff_metacall (tostring with fast/C/callable __tostring), then HLOAD + BC_GGET.
+--    In v1.2.1 the phantom +2 baseslot shift made getcurrf(J) return slot[0] (IRT_STR)
+--    into IR_FLOAD(IRT_STR, IRFL_FUNC_ENV), crashing at [GCstr+0x10]+0x34.
+--    Also exercises BC_CALLT + __call (fast/C/Lua metamethods) + HLOAD + BC_GGET.
+do
+  _G.__SJ_31_5S_GVAL = 42
+  local obj_fast = setmetatable({ k = 1 }, { __tostring = type })
+  local obj_c = setmetatable({ k = 1 }, { __tostring = io.type })
+  local callable_fast = setmetatable({ x = 1 }, { __call = type })
+  local callable_c = setmetatable({ x = 1 }, { __call = io.type })
+  local callable_lua = setmetatable({ x = 1 }, { __call = function(_, a) return a end })
+  local obj_call = setmetatable({ k = 1 }, { __tostring = callable_fast })
+  local tab = { sub = { marker = 7 } }
+  local s10 = "targettime"
+
+  local function inner_gget(s, u, t1, t2, t3)
+    local r = tostring(u)
+    local sub = t1.sub
+    local g = __SJ_31_5S_GVAL
+    return r, sub, g
+  end
+
+  local function tc_call(s, c, x)
+    return c(x)
+  end
+
+  local function outer_tc_gget(s, c, t1, x)
+    local r = tc_call(s, c, x)
+    local sub = t1.sub
+    local g = __SJ_31_5S_GVAL
+    return r, sub, g
+  end
+
+  local acc = 0
+  for i = 1, 200 do
+    if i > 100 then
+      local r1, sub1, g1 = inner_gget(s10, obj_fast, tab, tab, tab)
+      local r2, sub2, g2 = inner_gget(s10, obj_c, tab, tab, tab)
+      local r3, sub3, g3 = inner_gget(s10, obj_call, tab, tab, tab)
+      local r4, sub4, g4 = outer_tc_gget(s10, callable_fast, tab, s10)
+      local r5, sub5, g5 = outer_tc_gget(s10, callable_c, tab, s10)
+      local r6, sub6, g6 = outer_tc_gget(s10, callable_lua, tab, s10)
+      assert(r1 == "table" and sub1.marker == 7 and g1 == 42)
+      assert(r2 == nil and sub2.marker == 7 and g2 == 42)
+      assert(r3 == "table" and sub3.marker == 7 and g3 == 42)
+      assert(r4 == "table" and sub4.marker == 7 and g4 == 42)
+      assert(r5 == nil and sub5.marker == 7 and g5 == 42)
+      assert(r6 == s10 and sub6.marker == 7 and g6 == 42)
+      acc = acc + g1
+    end
+  end
+  assert(acc == 4200)
+  _G.__SJ_31_5S_GVAL = nil
+end
+
 print("CONFORMANCE_METACALL_TAILCALL_OK")
