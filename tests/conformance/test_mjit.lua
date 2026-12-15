@@ -2775,17 +2775,20 @@ do
 
   -- 44b. Item #1b: Thrashing short BC_JFUNCF LJ_TRLINK_RETURN root trace auto-demotes
   --      back to BC_FUNCF (SJ_MJIT_F_NO_T2_FUNC) while staying inlineable by callers!
-  local huge_src = { "return function(x) local s = x" }
-  for k = 1, 1500 do
-    huge_src[#huge_src + 1] = "s = s + 1"
+  --      Use a 20-step distinct tail-call chain on slow==1 so the side trace
+  --      deterministically hits LUNROLL -> SNAPCOUNT_DONE (even with #7a soft-cuts).
+  local tc_chain = {}
+  tc_chain[21] = function(x) return x end
+  for k = 20, 1, -1 do
+    local nxt = tc_chain[k + 1]
+    tc_chain[k] = function(x) return nxt(x + 1) end
   end
-  huge_src[#huge_src + 1] = "return s end"
-  local huge_fn = assert(loadstring(table.concat(huge_src, "\n")))()
+  local tc_entry = tc_chain[1]
   local function thrash_jfuncf(x, slow)
     if slow == 0 then
       return x + 1
     end
-    return huge_fn(x)
+    return tc_entry(x)
   end
   local th_op0 = (ok_u and jutil and jutil.funcbc) and (jutil.funcbc(thrash_jfuncf, 0) % 256) or nil
   local ts = 0
@@ -2796,7 +2799,7 @@ do
       ts = ts + thrash_jfuncf(i, 0)
     end
     if th_op0 then th_op1 = jutil.funcbc(thrash_jfuncf, 0) % 256 end
-    -- Hammer slow==1 >= 400 times: side trace hits TRACEOV -> SNAPCOUNT_DONE -> auto-demotes!
+    -- Hammer slow==1 >= 400 times: side trace hits LUNROLL -> SNAPCOUNT_DONE -> auto-demotes!
     for i = 1, 400 do
       ts = ts + thrash_jfuncf(i, 1)
     end
@@ -2814,7 +2817,7 @@ do
   for i = 1, 300 do
     inline_sum = inline_sum + thrash_jfuncf(i, 0)
   end
-  assert(ts == (200 * 201 / 2 + 200) + (400 * 401 / 2 + 400 * 1500))
+  assert(ts == (200 * 201 / 2 + 200) + (400 * 401 / 2 + 400 * 20))
   assert(inline_sum == 300 * 301 / 2 + 300)
 
   -- 44c. Item #8: STUB_TAILCALL_REC fast-path count++, nested push, >16 realloc,

@@ -574,6 +574,69 @@ static void test_dst_gc_pacing_and_gates(void)
          base_kb, grown_kb, post_budget_kb);
 }
 
+/* 10. Item #5a: Incremental GCStrmark across 90 live traces + 180 dead-helper
+**     roots/side traces evicted cleanly on 1st GC cycle (0 zombie trace leak). */
+static void test_opt5a_gc_trmark(void)
+{
+  lua_State *L = luaL_newstate();
+  int major_frames = 0, major_done = 0;
+  int kb1, kb2;
+  CHECK(L != NULL, "luaL_newstate opt5a");
+  luaL_openlibs(L);
+  starvejit_gc_set_auto(L, 0);
+
+  /* Build 90 live JIT traces + moderate heap baseline */
+  CHECK(luaL_dostring(L,
+    "live = {}\n"
+    "for i = 1, 50000 do live[i] = { a = i, b = i + 1 } end\n"
+    "fns = {}\n"
+    "for i = 1, 90 do\n"
+    "  local k = i\n"
+    "  fns[i] = function(x) local s = 0; for j = 1, 60 do s = s + x + j + k end; return s end\n"
+    "  assert(fns[i](1) == 60 * (1 + i) + 1830)\n"
+    "end\n") == 0, "opt5a live traces");
+  lua_gc(L, LUA_GCCOLLECT, 0);
+
+  /* Drive incremental budgeted major GC exercising GCStrmark across 90 traces */
+  CHECK(luaL_dostring(L,
+    "dead = {}\n"
+    "for i = 1, 30000 do dead[i] = { x = i, y = i + 1 } end\n"
+    "dead = nil\n") == 0, "opt5a trigger major");
+  for (int f = 0; f < 600; f++) {
+    if (starvejit_gc_step_budget(L, 0.002f)) {
+      major_done = 1;
+      major_frames = f + 1;
+      break;
+    }
+  }
+  CHECK(major_done == 1, "opt5a budgeted major GC with GCStrmark did not complete");
+  CHECK(luaL_dostring(L,
+    "for i = 1, 90 do assert(fns[i](3) == 60 * (3 + i) + 1830) end") == 0,
+    "opt5a live traces corrupted after GCStrmark");
+
+  /* Verify 180 dead-helper roots + side traces are whitened & freed on 1st collect
+  ** (no old-gen zombie GCtrace leak after GCStrmark blackening!). */
+  CHECK(luaL_dostring(L,
+    "do\n"
+    "  local dead_fns = {}\n"
+    "  for i = 1, 180 do\n"
+    "    local f = assert(loadstring('return function(n) local s=0 for j=1,n do if j%3==0 then s=s+2 else s=s+1 end end return s end'))()\n"
+    "    assert(f(80) > 0)\n"
+    "    dead_fns[i] = f\n"
+    "  end\n"
+    "  dead_fns = nil\n"
+    "end\n") == 0, "opt5a dead-helper traces");
+  lua_gc(L, LUA_GCCOLLECT, 0);
+  kb1 = lua_gc(L, LUA_GCCOUNT, 0);
+  lua_gc(L, LUA_GCCOLLECT, 0);
+  kb2 = lua_gc(L, LUA_GCCOUNT, 0);
+  CHECK(kb1 - kb2 < 32, "opt5a evicted blackened traces leaked past 1st collect");
+
+  lua_close(L);
+  printf("  [OK] 10. Item #5a GCStrmark (90 live traces, %d frames; 180 dead traces 1st-GC delta=%d KB)\n",
+         major_frames, kb1 - kb2);
+}
+
 int main(void)
 {
   test_c_api_write_barriers();
@@ -581,6 +644,7 @@ int main(void)
   test_c_finalizer_resurrection_vectors();
   test_weakkey_and_peer_mmudata();
   test_dst_gc_pacing_and_gates();
+  test_opt5a_gc_trmark();
   printf("GC_TRACK_A_C_STRESS_OK\n");
   return 0;
 }

@@ -84,6 +84,30 @@ def test_recff_c():
     print("  [PASS] Stage B recff_c direct leaf C-call stress suite (25 adversarial cases)")
 
 
+def test_opt_trace_ir_c():
+    src = os.path.join(ROOT, "tests", "c_api", "test_opt_trace_ir_c.c")
+    inc = os.path.join(ROOT, "vm", "src")
+    lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
+    lib_dir = os.path.join(ROOT, "lib")
+    with tempfile.TemporaryDirectory() as td:
+        bin_st = os.path.join(td, "test_opt_trace_ir_static")
+        run(["gcc", "-O2", "-Wall", "-Wextra", f"-I{inc}", src, lib_a, "-lm", "-ldl", "-o", bin_st])
+        for mjit in ("1", "0"):
+            env = dict(os.environ, STARVEJIT_MJIT=mjit)
+            out = run([bin_st], env=env, timeout=60)
+            assert "OPT_TRACE_IR_C_OK" in out, f"Unexpected static output (MJIT={mjit}): {out!r}"
+        so_path = os.path.join(lib_dir, "libstarvejit.so")
+        if os.path.exists(so_path):
+            bin_dyn = os.path.join(td, "test_opt_trace_ir_dyn")
+            run(["gcc", "-O2", "-Wall", "-Wextra", f"-I{inc}", src, f"-L{lib_dir}", "-lstarvejit",
+                 f"-Wl,-rpath,{lib_dir}", "-lm", "-ldl", "-o", bin_dyn])
+            for mjit in ("1", "0"):
+                env = dict(os.environ, STARVEJIT_MJIT=mjit)
+                out_dyn = run([bin_dyn], env=env, timeout=60)
+                assert "OPT_TRACE_IR_C_OK" in out_dyn, f"Unexpected dyn output (MJIT={mjit}): {out_dyn!r}"
+    print("  [PASS] VM Opt #3 Direct-Bridge NOFPRCLOBBER, fused TEST & IR_CALLXS aliasing (static + dyn, MJIT=1/0)")
+
+
 def test_r3_direct_bridge_c():
     src = os.path.join(ROOT, "tests", "c_api", "test_r3_direct_bridge_c.c")
     inc = os.path.join(ROOT, "vm", "src")
@@ -990,6 +1014,10 @@ def main():
     assert "CONFORMANCE_R34_VM_OPT_OK" in run([SJ, "-joff", r34_path], env=env_r34_sh, timeout=60)
     assert "CONFORMANCE_R34_VM_OPT_OK" in run([SJ, r34_path], env=env_r34_sh_m0, timeout=60)
     print("  [PASS] test_r34_vm_opt.lua (PRESIZE=1 + SHAPE=0/1 + MJIT=0/1 + SLAB_RESERVE_MB=4)")
+    opt_trace_ir_path = os.path.join(ROOT, "tests", "conformance", "test_opt_trace_ir.lua")
+    test_lua_file(opt_trace_ir_path, "CONFORMANCE_OPT_TRACE_IR_OK")
+    assert "CONFORMANCE_OPT_TRACE_IR_OK" in run([SJ, opt_trace_ir_path], env=env_r25_m0, timeout=60)
+    print("  [PASS] test_opt_trace_ir.lua (VM Opt #4 Slim OOP dispatch, JIT/interp/.luac/MJIT=0)")
     mjit_path = os.path.join(ROOT, "tests", "conformance", "test_mjit.lua")
     test_lua_file(mjit_path, "CONFORMANCE_MJIT_OK")
     if sys.platform.startswith("linux") and os.uname().machine == "x86_64":
@@ -1028,6 +1056,7 @@ def main():
     if jit_compiled:
         test_recff_c()
         test_vm_direct_reentry_c()
+        test_opt_trace_ir_c()
     else:
         print("  [SKIP] Stage B recff_c + VM direct-reentry (interpreter-only build: LUAJIT_DISABLE_JIT)")
     test_r3_direct_bridge_c()
