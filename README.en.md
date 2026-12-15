@@ -112,4 +112,4 @@ Contributor & agent docs: [AGENTS.md](AGENTS.md) (architecture map, footguns & t
 
 ## License & Acknowledgements
 
-Released under the [MIT License](LICENSE) and built upon [LuaJIT 2.1](https://luajit.org/) (see [vm/COPYRIGHT](vm/COPYRIGHT)); live DST verification is powered by [dst-debugger](https://github.com/f1sherb0y/dst-debugger). Special thanks to **DontStarveLuaJIT2**, **HyperCore / HyperSmooth**, and other DST optimization mods & plugin authors, as well as every player who shared feedback. Have a great time playing DST!
+Released under the [MIT License](LICENSE) and built upon [LuaJIT 2.1](https://luajit.org/) (see [vm/COPYRIGHT](vm/COPYRIGHT)); live DST verification is powered by [dst-debugger](https://github.com/f1sherb0y/dst-debugger). Special thanks to [DontStarveLuaJIT2](https://github.com/fesily/DontStarveLuaJIT2), [HyperCore / HyperSmooth](https://github.com/wangxu1428/DST-HyperSmooth-240FPS), and other DST optimization mods & plugin authors, as well as every player who shared feedback. Have a great time playing DST!

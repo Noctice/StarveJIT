@@ -112,4 +112,4 @@ make test       # 运行自动化测试套件
 
 ## 开源协议与致谢
 
-本项目基于 [MIT License](LICENSE) 开源，基于 [LuaJIT 2.1](https://luajit.org/) 构建（上游版权见 [vm/COPYRIGHT](vm/COPYRIGHT)），自动化实机测试由 [dst-debugger](https://github.com/f1sherb0y/dst-debugger) 驱动。致敬 **DontStarveLuaJIT2**、**HyperCore / HyperSmooth** 等《饥荒联机版》性能优化模组与社区插件作者，也感谢每一位测试与反馈的玩家。祝大家在饥荒玩得开心！
+本项目基于 [MIT License](LICENSE) 开源，基于 [LuaJIT 2.1](https://luajit.org/) 构建（上游版权见 [vm/COPYRIGHT](vm/COPYRIGHT)），自动化实机测试由 [dst-debugger](https://github.com/f1sherb0y/dst-debugger) 驱动。致敬 [DontStarveLuaJIT2](https://github.com/fesily/DontStarveLuaJIT2)、[HyperCore / HyperSmooth](https://github.com/wangxu1428/DST-HyperSmooth-240FPS) 等《饥荒联机版》性能优化模组与社区插件作者，也感谢每一位测试与反馈的玩家。祝大家在饥荒玩得开心！
