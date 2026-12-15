@@ -3237,6 +3237,145 @@ static int sj_srv_sim_find_entities_fast(void *sim_proxy, lua_State *L)
   return sj_srv_sim_find_entities_impl(sim_proxy, L, 0);
 }
 
+#ifdef STARVEJIT_HAS_DIRECT_TAB_RET
+/* Item #9b: Direct-Bridge SJ_DRET_TAB leaf for Win64 Sim:FindEntities. */
+static void *sj_srv_dir_sim_find_entities(void *sim_proxy, lua_State *L,
+                                          double x, double y, double z, double rad_d,
+                                          void *must_tab, void *cant_tab, void *oneof_tab)
+{
+  void *sim, *em;
+  const uint8_t *sh;
+  const GCtab *et;
+  float qx, qy, qz, rad, cell_sz;
+  uint32_t must_b[32], cant_b[33], oneof_b[32];
+  int n_must = 0, n_cant = 0, n_oneof = 0;
+  int has_cls = 0, k;
+  SjSrvFindEntItem stack_items[SJ_SRV_FE_CELL_SNAP_MAX_ENT];
+  SjSrvFindEntItem *items = stack_items;
+  size_t cap = sizeof(stack_items) / sizeof(stack_items[0]);
+  size_t n;
+  GCtab *out_t;
+
+  if (!sim_proxy || !L)
+    return NULL;
+  sim = *(void **)sim_proxy;
+  em  = sim ? *(void **)((uint8_t *)sim + 0x78) : NULL;
+  sh  = em  ? *(const uint8_t *const *)((const uint8_t *)em + 0x208) : NULL;
+  if (!sh)
+    return NULL;
+
+  qx  = (float)x;
+  qy  = (float)y;
+  qz  = (float)z;
+  rad = (float)rad_d;
+  cell_sz = *(const float *)(sh + 0x38);
+  if (!(cell_sz > 0.0f) || !(rad >= 0.0f) ||
+      !(fabsf(qx) < 1e20f && fabsf(qy) < 1e20f && fabsf(qz) < 1e20f && rad < 1e20f))
+    return NULL;
+
+  if (must_tab) {
+    TValue tv;
+    settabV(L, &tv, (GCtab *)must_tab);
+    n_must = sj_srv_fe_parse_tag_tv(&tv, must_b, 32);
+    if (n_must < 0)
+      return NULL;
+  }
+  if (cant_tab) {
+    TValue tv;
+    settabV(L, &tv, (GCtab *)cant_tab);
+    n_cant = sj_srv_fe_parse_tag_tv(&tv, cant_b, 32);
+    if (n_cant < 0)
+      return NULL;
+  }
+  if (oneof_tab) {
+    TValue tv;
+    settabV(L, &tv, (GCtab *)oneof_tab);
+    n_oneof = sj_srv_fe_parse_tag_tv(&tv, oneof_b, 32);
+    if (n_oneof < 0)
+      return NULL;
+  }
+
+  if (g_srv_lua_cache_g != G(L))
+    return NULL;
+  et = sj_current_plain_ents(L, g_srv_ents_key_ref);
+  if (!et)
+    return NULL;
+
+  for (k = 0; k < n_must; k++)
+    if (must_b[k] == 0x321a0c13u) { has_cls = 1; break; }
+  for (k = 0; !has_cls && k < n_oneof; k++)
+    if (oneof_b[k] == 0x321a0c13u) { has_cls = 1; break; }
+  if (!has_cls)
+    cant_b[n_cant++] = 0x321a0c13u;
+
+  {
+    const SjMsvcSpatialCell *cbeg = *(const SjMsvcSpatialCell *const *)(sh + 0x08);
+    const SjMsvcSpatialCell *cend = *(const SjMsvcSpatialCell *const *)(sh + 0x10);
+    n = sj_srv_fe_scan_cells_raw(cbeg, cend, cell_sz, qx, qy, qz, rad,
+                                 n_must  ? must_b  : NULL, (uint32_t)n_must,
+                                 n_cant  ? cant_b  : NULL, (uint32_t)n_cant,
+                                 n_oneof ? oneof_b : NULL, (uint32_t)n_oneof,
+                                 items, cap);
+    if (n > cap) {
+      items = (SjSrvFindEntItem *)malloc(n * sizeof(SjSrvFindEntItem));
+      if (!items)
+        return NULL;
+      cap = n;
+      n = sj_srv_fe_scan_cells_raw(cbeg, cend, cell_sz, qx, qy, qz, rad,
+                                   n_must  ? must_b  : NULL, (uint32_t)n_must,
+                                   n_cant  ? cant_b  : NULL, (uint32_t)n_cant,
+                                   n_oneof ? oneof_b : NULL, (uint32_t)n_oneof,
+                                   items, cap);
+      if (n > cap) {
+        free(items);
+        return NULL;
+      }
+    }
+  }
+
+  if (n == 0u) {
+    if (items != stack_items) free(items);
+    return starvejit_tab_new_array_nothrow(L, 0u);
+  }
+
+  if (n > 65536u) {
+    if (items != stack_items) free(items);
+    return NULL;
+  }
+
+  if (n > 1u)
+    sj_srv_find_ent_radix_sort(items, n);
+
+  out_t = (GCtab *)starvejit_tab_new_array_nothrow(L, (uint32_t)n);
+  if (!out_t || out_t->asize <= (uint32_t)n) {
+    if (items != stack_items) free(items);
+    return NULL;
+  }
+
+  {
+    TValue *arr = tvref(out_t->array);
+    size_t i;
+    for (i = 0u; i < n; i++) {
+      cTValue *value = sj_lj_tab_getu32_fast(et, items[i].guid);
+      if (value)
+        arr[i + 1u].u64 = value->u64;
+      else
+        setnilV(&arr[i + 1u]);
+    }
+  }
+
+  if (items != stack_items)
+    free(items);
+  return (void *)out_t;
+}
+
+static int g_srv_direct_findent_ok = 0;
+static int g_srv_direct_findent_reg_ok = 0;
+static void *sj_srv_dir_sim_find_entities_reg(void *sim_proxy, lua_State *L,
+                                              double x, double y, double z,
+                                              double rad_d, double reg_d);
+#endif
+
 /* Build 765779 has several QueryCircle template instantiations with the
  * same prologue. Only the FindEntities visitors use our tag/position context.
  * The client screen-picking version at 0x122040 calls a different visitor. */
@@ -7682,6 +7821,18 @@ static int sj_srv_verify_direct_bridge(void)
       sj_srv_verify_bytes(g_srv_rvas->direct.fn_nm_reference, sig_nm_ref, 8, "Spawn::cNM::Reference")) {
     g_srv_spawn_prefab_ok = 1;
   }
+#ifdef STARVEJIT_HAS_DIRECT_TAB_RET
+  {
+    static const uint8_t sig_emfer_db[8] = {
+      0x40, 0x57, 0x48, 0x83, 0xec, 0x60, 0x0f, 0xb7
+    };
+    g_srv_direct_findent_ok = (g_srv_entmgr_find != NULL) ? 1 : 0;
+    g_srv_direct_findent_reg_ok =
+      (g_srv_vec_reserve != NULL &&
+       sj_srv_verify_bytes(g_srv_rvas->proxies.em_find_ents_reg, sig_emfer_db, 8,
+                           "DB::cEM::FindEntsReg")) ? 1 : 0;
+  }
+#endif
   g_srv_direct_verified = 1;
   return 1;
 }
@@ -8506,6 +8657,74 @@ int sj_dst_opt_win64_server_register_direct(lua_State *L)
     if (starvejit_register_direct_cfunc(L, &d) == 0)
       count++;
   }
+#ifdef STARVEJIT_HAS_DIRECT_TAB_RET
+  if (g_srv_direct_findent_ok || g_srv_direct_findent_reg_ok) {
+    const SjWin64LunaClassRva *sim_lc = &g_srv_rvas->luna[SJ_WIN64_LUNA_SIM];
+    sj_srv_warm_lua_caches(L);
+    if (g_srv_direct_findent_ok && sim_lc->thunk_rva && sim_lc->reg_table_rva) {
+      uintptr_t reg_rva = sj_win64_find_luna_reg_rva(g_srv_base, sim_lc->reg_table_rva, "FindEntities");
+      if (reg_rva) {
+        SJDirectCFuncDesc d;
+        memset(&d, 0, sizeof(d));
+        d.lua_cfunc        = (lua_CFunction)(g_srv_base + sim_lc->thunk_rva);
+        d.match_uv0_lud    = 1;
+        d.expected_uv0_lud = (void *)(g_srv_base + reg_rva);
+        d.native_fn        = (void *)sj_srv_dir_sim_find_entities;
+        d.nlua_args        = 8;
+        d.min_lua_args     = 5;
+        d.nnative_args     = 9;
+        d.arg_kinds[0] = SJ_DARG_SELF_THIS;   d.arg_lua_pos[0] = 1;
+        d.arg_kinds[1] = SJ_DARG_LUA_STATE;   d.arg_lua_pos[1] = 0;
+        d.arg_kinds[2] = SJ_DARG_NUM;         d.arg_lua_pos[2] = 2;
+        d.arg_kinds[3] = SJ_DARG_NUM;         d.arg_lua_pos[3] = 3;
+        d.arg_kinds[4] = SJ_DARG_NUM;         d.arg_lua_pos[4] = 4;
+        d.arg_kinds[5] = SJ_DARG_NUM;         d.arg_lua_pos[5] = 5;
+        d.arg_kinds[6] = SJ_DARG_OPT_TAB_PTR; d.arg_lua_pos[6] = 6;
+        d.arg_kinds[7] = SJ_DARG_OPT_TAB_PTR; d.arg_lua_pos[7] = 7;
+        d.arg_kinds[8] = SJ_DARG_OPT_TAB_PTR; d.arg_lua_pos[8] = 8;
+        d.ret_kind         = SJ_DRET_TAB;
+        d.flags            = SJ_DCALL_NO_TAB_MUT;
+        d.ud_mt_name       = sim_lc->class_name;
+        d.min_ud_len       = 0x18;
+        d.tag_ofs          = 0x08;
+        d.this_ofs         = 0x00;
+        d.expected_tag     = (void *)(g_srv_base + sim_lc->tag_rva);
+        if (starvejit_register_direct_cfunc(L, &d) == 0)
+          count++;
+      }
+    }
+    if (g_srv_direct_findent_reg_ok && sim_lc->thunk_rva && sim_lc->reg_table_rva) {
+      uintptr_t reg_rva = sj_win64_find_luna_reg_rva(g_srv_base, sim_lc->reg_table_rva, "FindEntities_Registered");
+      if (reg_rva) {
+        SJDirectCFuncDesc d;
+        memset(&d, 0, sizeof(d));
+        d.lua_cfunc        = (lua_CFunction)(g_srv_base + sim_lc->thunk_rva);
+        d.match_uv0_lud    = 1;
+        d.expected_uv0_lud = (void *)(g_srv_base + reg_rva);
+        d.native_fn        = (void *)sj_srv_dir_sim_find_entities_reg;
+        d.nlua_args        = 6;
+        d.min_lua_args     = 6;
+        d.nnative_args     = 7;
+        d.arg_kinds[0] = SJ_DARG_SELF_THIS; d.arg_lua_pos[0] = 1;
+        d.arg_kinds[1] = SJ_DARG_LUA_STATE; d.arg_lua_pos[1] = 0;
+        d.arg_kinds[2] = SJ_DARG_NUM;       d.arg_lua_pos[2] = 2;
+        d.arg_kinds[3] = SJ_DARG_NUM;       d.arg_lua_pos[3] = 3;
+        d.arg_kinds[4] = SJ_DARG_NUM;       d.arg_lua_pos[4] = 4;
+        d.arg_kinds[5] = SJ_DARG_NUM;       d.arg_lua_pos[5] = 5;
+        d.arg_kinds[6] = SJ_DARG_NUM;       d.arg_lua_pos[6] = 6;
+        d.ret_kind         = SJ_DRET_TAB;
+        d.flags            = SJ_DCALL_NO_TAB_MUT;
+        d.ud_mt_name       = sim_lc->class_name;
+        d.min_ud_len       = 0x18;
+        d.tag_ofs          = 0x08;
+        d.this_ofs         = 0x00;
+        d.expected_tag     = (void *)(g_srv_base + sim_lc->tag_rva);
+        if (starvejit_register_direct_cfunc(L, &d) == 0)
+          count++;
+      }
+    }
+  }
+#endif
   if (count > 0 && !g_srv_direct_logged && g_srv_log) {
     g_srv_direct_logged = 1;
     g_srv_log("%s Direct-Bridge (Win64): registered %d/%zu verified C++ leaf intrinsics (Opt 64A guarded)",
@@ -9501,6 +9720,87 @@ static int sj_srv_pf_isclear_hook(void *proxy, lua_State *L)
 }
 
 static SjMsvcPtrVec g_srv_fereg_vec = { NULL, NULL, NULL, NULL };
+static int g_srv_fereg_in_use = 0;
+
+#ifdef STARVEJIT_HAS_DIRECT_TAB_RET
+/* Item #9b: Direct-Bridge SJ_DRET_TAB leaf for Win64 Sim:FindEntities_Registered. */
+static void *sj_srv_dir_sim_find_entities_reg(void *sim_proxy, lua_State *L,
+                                              double x, double y, double z,
+                                              double rad_d, double reg_d)
+{
+  typedef void (*em_fereg_fn)(void *em, const float pos[3], float radius,
+                              uint16_t reg_id, SjMsvcPtrVec *out_vec);
+  uint8_t *sim, *em;
+  const GCtab *et;
+  float pos[3], radius;
+  uint16_t reg_id;
+  size_t count, i;
+  GCtab *out_t;
+
+  if (!g_srv_direct_findent_reg_ok || !sim_proxy || !L || g_srv_fereg_in_use)
+    return NULL;
+  sim = *(uint8_t **)sim_proxy;
+  em  = sim ? *(uint8_t **)(sim + 0x78) : NULL;
+  if (!em)
+    return NULL;
+  if (g_srv_lua_cache_g != G(L))
+    return NULL;
+  et = sj_current_plain_ents(L, g_srv_ents_key_ref);
+  if (!et)
+    return NULL;
+
+  pos[0] = (float)x;
+  pos[1] = (float)y;
+  pos[2] = (float)z;
+  radius = (float)rad_d;
+  reg_id = (reg_d >= 0.0 && reg_d < 65536.0) ? (uint16_t)(int64_t)reg_d : 0xffffu;
+
+  g_srv_fereg_in_use = 1;
+  if (!g_srv_fereg_vec.begin && g_srv_vec_reserve)
+    g_srv_vec_reserve(&g_srv_fereg_vec, 64);
+  g_srv_fereg_vec.end = g_srv_fereg_vec.begin;
+
+  ((em_fereg_fn)(g_srv_base + g_srv_rvas->proxies.em_find_ents_reg))(
+      em, pos, radius, reg_id, &g_srv_fereg_vec);
+
+  count = (g_srv_fereg_vec.begin && g_srv_fereg_vec.end > g_srv_fereg_vec.begin)
+              ? (size_t)(g_srv_fereg_vec.end - g_srv_fereg_vec.begin)
+              : 0u;
+  if (count == 0u) {
+    g_srv_fereg_vec.end = g_srv_fereg_vec.begin;
+    g_srv_fereg_in_use = 0;
+    return starvejit_tab_new_array_nothrow(L, 0u);
+  }
+  if (count > 65536u) {
+    g_srv_fereg_vec.end = g_srv_fereg_vec.begin;
+    g_srv_fereg_in_use = 0;
+    return NULL;
+  }
+
+  out_t = (GCtab *)starvejit_tab_new_array_nothrow(L, (uint32_t)count);
+  if (!out_t || out_t->asize <= (uint32_t)count) {
+    g_srv_fereg_vec.end = g_srv_fereg_vec.begin;
+    g_srv_fereg_in_use = 0;
+    return NULL;
+  }
+
+  {
+    void **ents = g_srv_fereg_vec.begin;
+    TValue *arr = tvref(out_t->array);
+    uint32_t out_i = 1u;
+    for (i = 0u; i < count; i++) {
+      uint32_t guid = *(const uint32_t *)((const uint8_t *)ents[i] + 0x08);
+      cTValue *value = sj_lj_tab_getu32_fast(et, guid);
+      if (value && !tvisnil(value))
+        arr[out_i++].u64 = value->u64;
+    }
+  }
+
+  g_srv_fereg_vec.end = g_srv_fereg_vec.begin;
+  g_srv_fereg_in_use = 0;
+  return (void *)out_t;
+}
+#endif
 
 static int sj_srv_sim_find_ents_reg_hook(void *proxy, lua_State *L)
 {

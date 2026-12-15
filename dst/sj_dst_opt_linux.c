@@ -1624,6 +1624,7 @@
 
 /* Round 31 (Opts 74A, 74B, 74C, 74D, 74F) verified Build 765779 PIE RVAs */
 #define DST_OFF_DB_SIM_FINDENT           0x52bda0UL
+#define DST_OFF_DB_SIM_FINDENT_REG       0x52bd80UL
 #define DST_OFF_TAGSET_REM_FN            0x346230UL
 #define DST_OFF_ENT_UPD_CACHED_POS_FN    0x1aa4d0UL
 #define DST_OFF_EM_SETSLEEPING_COMP_LOOP 0x1bb440UL
@@ -17693,6 +17694,12 @@ static int sj_register_r12_nv_direct(struct lua_State *L);
 static int sj_verify_r28_71a_direct(void);
 static int sj_register_r28_71a_direct(struct lua_State *L);
 #endif
+#ifdef STARVEJIT_HAS_DIRECT_TAB_RET
+static int g_direct_bridge_findent_ok = 0;
+static int g_direct_bridge_findent_reg_ok = 0;
+static int sj_verify_findents_direct(void);
+static int sj_register_findents_direct(struct lua_State *L);
+#endif
 #endif
 
 /* Opt 61B + Opt 62A: Pinned read-only GC pointers populated outside Direct-Bridge
@@ -20524,6 +20531,9 @@ static int verify_opt_direct_bridge(int en_r8, int en_r9)
   if (g_opt_r28_71a)
     extra += sj_verify_r28_71a_direct();
 #endif
+#ifdef STARVEJIT_HAS_DIRECT_TAB_RET
+  extra += sj_verify_findents_direct();
+#endif
 
   /* Opt 73E: Independently verify Round 30 (+8 pure leaves: 257 -> 265). */
   g_direct_bridge_r30_ok = 0;
@@ -21068,6 +21078,10 @@ int sj_dst_opt_linux_register_direct(struct lua_State *L)
 #ifdef STARVEJIT_HAS_R28_BRIDGE_HELPERS
   if (g_opt_r28_71a && g_direct_bridge_r28_71a_ok)
     reg_ok += sj_register_r28_71a_direct(L);
+#endif
+#ifdef STARVEJIT_HAS_DIRECT_TAB_RET
+  if (g_direct_bridge_findent_ok || g_direct_bridge_findent_reg_ok)
+    reg_ok += sj_register_findents_direct(L);
 #endif
 
   /* Opt 73E: Register Round 30 (+8 pure leaves: 257 -> 265). */
@@ -41730,6 +41744,404 @@ static int sj_register_r28_71a_direct(struct lua_State *L)
 #elif defined(STARVEJIT_HAS_R28_BRIDGE_HELPERS)
 static int sj_verify_r28_71a_direct(void) { return 0; }
 static int sj_register_r28_71a_direct(struct lua_State *L) { (void)L; return 0; }
+#endif
+
+#if defined(STARVEJIT_HAS_DIRECT_TAB_RET) && defined(STARVEJIT_HAS_DIRECT_CFUNC_R12)
+/* Item #9b: Direct-Bridge SJ_DRET_TAB leaf for Sim:FindEntities(x,y,z,r[,must[,cant[,oneof]]]).
+   Bypasses C-call frame setup, Luna thunk, and lua_createtable/GC checks via
+   starvejit_tab_new_array_nothrow. Returns NULL to deopt cleanly pre-call. */
+static void *sj_dir_sim_find_entities(void *sim_proxy, lua_State *L,
+                                      double x, double y, double z, double r_d,
+                                      void *must_tab, void *cant_tab, void *oneof_tab)
+{
+  uint8_t *sim, *em, *sh;
+  float qx, qy, qz, r, cell_sz;
+  float f_x0, f_z0, f_x1, f_z1;
+  uint32_t must[SJ_FIND_ENT_MAX_TAGS], cant[SJ_FIND_ENT_MAX_TAGS], oneof[SJ_FIND_ENT_MAX_TAGS];
+  uint32_t n_must = 0, n_cant = 0, n_oneof = 0;
+  const GCtab *et;
+  SjFindEntItem stack_items[1024];
+  SjFindEntItem *items = stack_items;
+  int items_is_scratch = 0;
+  size_t total;
+  GCtab *res;
+
+  if (!g_opt_find_ent_v2 || !sim_proxy || !L)
+    return NULL;
+
+  sim = *(uint8_t **)sim_proxy;
+  em  = sim ? *(uint8_t **)(sim + 0xa0) : NULL;
+  sh  = em  ? *(uint8_t **)(em + 0x1b0) : NULL;
+  if (!sh)
+    return NULL;
+
+  qx = (float)x;
+  qy = (float)y;
+  qz = (float)z;
+  r  = (float)r_d;
+  cell_sz = *(const float *)(sh + 0x48);
+  if (!(cell_sz > 0.0f) || !(r >= 0.0f) ||
+      !(fabsf(qx) < 1e20f && fabsf(qy) < 1e20f && fabsf(qz) < 1e20f && r < 1e20f))
+    return NULL;
+
+  f_x0 = (qx - r) / cell_sz;
+  f_z0 = (qz - r) / cell_sz;
+  f_x1 = (qx + r) / cell_sz;
+  f_z1 = (qz + r) / cell_sz;
+  if (!(f_x0 >= -8388608.0f && f_x1 < 8388608.0f &&
+        f_z0 >= -8388608.0f && f_z1 < 8388608.0f))
+    return NULL;
+
+  if (must_tab) {
+    TValue tv;
+    settabV(L, &tv, (GCtab *)must_tab);
+    if (!sj_fe_parse_tag_arg(&tv, must, &n_must, SJ_FIND_ENT_MAX_TAGS))
+      return NULL;
+  }
+  if (cant_tab) {
+    TValue tv;
+    settabV(L, &tv, (GCtab *)cant_tab);
+    if (!sj_fe_parse_tag_arg(&tv, cant, &n_cant, SJ_FIND_ENT_MAX_TAGS - 1u))
+      return NULL;
+  }
+  if (oneof_tab) {
+    TValue tv;
+    settabV(L, &tv, (GCtab *)oneof_tab);
+    if (!sj_fe_parse_tag_arg(&tv, oneof, &n_oneof, SJ_FIND_ENT_MAX_TAGS))
+      return NULL;
+  }
+
+  sj_find_ent_apply_classified_rule(must, n_must, cant, &n_cant,
+                                    SJ_FIND_ENT_MAX_TAGS, oneof, n_oneof);
+
+  et = sj_current_plain_ents(L, g_ents_key_ref);
+  if (!et)
+    return NULL;
+
+  {
+    const SjSpatialCell *cells_beg = *(const SjSpatialCell *const *)(sh + 0x00);
+    const SjSpatialCell *cells_end = *(const SjSpatialCell *const *)(sh + 0x08);
+    SjFindEntBuffer local = { NULL, 0 };
+    SjFindEntBuffer *spill = (g_opt_misc_r28 && !g_fe_scratch_in_use)
+                               ? &g_fe_scratch : &local;
+    total = sj_find_ent_scan_cells_grow(cells_beg, cells_end, cell_sz,
+                                        qx, qy, qz, r,
+                                        must, n_must, cant, n_cant, oneof, n_oneof,
+                                        stack_items, sizeof(stack_items) / sizeof(stack_items[0]),
+                                        spill);
+    if (total == SIZE_MAX) {
+      free(local.items);
+      return NULL;
+    }
+    if (spill->items) {
+      items = spill->items;
+      if (spill == &g_fe_scratch)
+        g_fe_scratch_in_use = items_is_scratch = 1;
+    }
+  }
+
+  if (total == 0u) {
+    if (items_is_scratch) g_fe_scratch_in_use = 0;
+    else if (items != stack_items) free(items);
+    return starvejit_tab_new_array_nothrow(L, 0u);
+  }
+
+  if (total > (size_t)INT32_MAX) {
+    if (items_is_scratch) g_fe_scratch_in_use = 0;
+    else if (items != stack_items) free(items);
+    return NULL;
+  }
+
+  if (total > 1u)
+    sj_find_ent_sort_items(items, total);
+
+  res = (GCtab *)starvejit_tab_new_array_nothrow(L, (uint32_t)total);
+  if (!res || res->asize <= (uint32_t)total) {
+    if (items_is_scratch) g_fe_scratch_in_use = 0;
+    else if (items != stack_items) free(items);
+    return NULL;
+  }
+
+  {
+    TValue *res_arr = tvref(res->array);
+    uint32_t hm = et->hmask;
+    uint32_t hmod;
+    uint64_t inv;
+    size_t i;
+    if (hm != g_fe_ents_hmask || g_fe_ents_hmod == 0u) {
+      g_fe_ents_hmask = hm;
+      g_fe_ents_hmod  = hm | 1u;
+      g_fe_ents_inv   = sj_fastmod_u32_compute_inv(g_fe_ents_hmod);
+    }
+    hmod = g_fe_ents_hmod;
+    inv  = g_fe_ents_inv;
+    for (i = 0u; i < total; i++) {
+      if (i + 8u < total)
+        sj_lj_tab_prefetch_u32_fastmod(et, items[i + 8u].guid, inv, hmod);
+      {
+        cTValue *tv = sj_lj_tab_getu32_fastmod(et, items[i].guid, inv, hmod);
+        if (tv)
+          res_arr[i + 1u].u64 = tv->u64;
+        else
+          setnilV(&res_arr[i + 1u]);
+      }
+    }
+  }
+
+  if (items_is_scratch) g_fe_scratch_in_use = 0;
+  else if (items != stack_items) free(items);
+  return (void *)res;
+}
+
+/* Item #9b: Direct-Bridge SJ_DRET_TAB leaf for Sim:FindEntities_Registered(x,y,z,r,reg_id). */
+static void *sj_dir_sim_find_entities_reg(void *sim_proxy, lua_State *L,
+                                          double x, double y, double z,
+                                          double r_d, double reg_d)
+{
+  typedef void *(*op_new_fn)(size_t sz);
+  typedef void (*op_del_fn)(void *ptr);
+  typedef void (*em_find_reg_fn)(void *em, const float *pos3, uint32_t reg_id,
+                                 SjStdEntVec *out_vec, float radius);
+  uint8_t *sim, *em;
+  const GCtab *et;
+  float pos[3], r;
+  uint16_t reg_id;
+  SjStdEntVec local_vec;
+  SjStdEntVec *vec;
+  int use_persist = 0;
+  size_t total;
+  GCtab *res;
+
+  if (!g_opt_findents_reg_fast || !sim_proxy || !L)
+    return NULL;
+
+  sim = *(uint8_t **)sim_proxy;
+  em  = sim ? *(uint8_t **)(sim + 0xa0) : NULL;
+  if (!em)
+    return NULL;
+
+  et = sj_current_plain_ents(L, g_ents_key_ref);
+  if (!et)
+    return NULL;
+
+  pos[0] = (float)x;
+  pos[1] = (float)y;
+  pos[2] = (float)z;
+  r      = (float)r_d;
+  reg_id = sj_find_ent_reg_id_from_double(reg_d);
+
+  if (reg_id < *(const uint16_t *)(g_opt_pie + DST_OFF_FIND_TAG_REG_COUNT)) {
+    const uint8_t *sh = *(const uint8_t *const *)(em + 0x1b0);
+    const uint8_t *clock = *(const uint8_t *const *)(em + 0x10);
+    if (sh && clock) {
+      float seconds = (float)*(const uint32_t *)(clock + 0xb8) * SJ_FU_TICK_DT
+                      + *(const float *)(clock + 0xbc);
+      int minute = _mm_cvttss_si32(_mm_set_ss(seconds)) / 60;
+      if (sj_registered_query_empty(*(const SjSpatialCell *const *)(sh + 0x00),
+                                    *(const SjSpatialCell *const *)(sh + 0x08),
+                                    *(const float *)(sh + 0x48), pos, r,
+                                    reg_id, (uint8_t)minute)) {
+        return starvejit_tab_new_array_nothrow(L, 0u);
+      }
+    }
+  }
+
+  if (!g_fer_in_use) {
+    g_fer_in_use = 1;
+    use_persist = 1;
+    if (!g_fer_vec.beg) {
+      void **mem = (void **)((op_new_fn)(g_opt_pie + DST_OFF_OP_NEW))(64u * sizeof(void *));
+      if (mem) {
+        g_fer_vec.beg = mem;
+        g_fer_vec.end = mem;
+        g_fer_vec.cap = mem + 64u;
+      }
+    } else {
+      g_fer_vec.end = g_fer_vec.beg;
+    }
+    vec = &g_fer_vec;
+  } else {
+    local_vec.beg = local_vec.end = local_vec.cap = NULL;
+    vec = &local_vec;
+  }
+
+  ((em_find_reg_fn)(g_opt_pie + DST_OFF_EM_FIND_ENTS_REG_FN))(
+      em, pos, (uint32_t)reg_id, vec, r);
+
+  total = (vec->beg && vec->end >= vec->beg) ? (size_t)(vec->end - vec->beg) : 0u;
+  if (total == 0u) {
+    if (use_persist) {
+      g_fer_vec.end = g_fer_vec.beg;
+      g_fer_in_use = 0;
+    } else if (local_vec.beg) {
+      ((op_del_fn)(g_opt_pie + DST_OFF_OP_DELETE))(local_vec.beg);
+    }
+    return starvejit_tab_new_array_nothrow(L, 0u);
+  }
+
+  if (total > (size_t)INT32_MAX) {
+    if (use_persist) {
+      g_fer_vec.end = g_fer_vec.beg;
+      g_fer_in_use = 0;
+    } else if (local_vec.beg) {
+      ((op_del_fn)(g_opt_pie + DST_OFF_OP_DELETE))(local_vec.beg);
+    }
+    return NULL;
+  }
+
+  res = (GCtab *)starvejit_tab_new_array_nothrow(L, (uint32_t)total);
+  if (!res || res->asize <= (uint32_t)total) {
+    if (use_persist) {
+      g_fer_vec.end = g_fer_vec.beg;
+      g_fer_in_use = 0;
+    } else if (local_vec.beg) {
+      ((op_del_fn)(g_opt_pie + DST_OFF_OP_DELETE))(local_vec.beg);
+    }
+    return NULL;
+  }
+
+  {
+    TValue *res_arr = tvref(res->array);
+    uint32_t hm = et->hmask;
+    uint32_t hmod;
+    uint64_t inv;
+    size_t i;
+    if (hm != g_fe_ents_hmask || g_fe_ents_hmod == 0u) {
+      g_fe_ents_hmask = hm;
+      g_fe_ents_hmod  = hm | 1u;
+      g_fe_ents_inv   = sj_fastmod_u32_compute_inv(g_fe_ents_hmod);
+    }
+    hmod = g_fe_ents_hmod;
+    inv  = g_fe_ents_inv;
+    for (i = 0u; i < total; i++) {
+      uint32_t guid = *(const uint32_t *)((const uint8_t *)vec->beg[i] + 0x08);
+      cTValue *tv = sj_lj_tab_getu32_fastmod(et, guid, inv, hmod);
+      if (tv)
+        res_arr[i + 1u].u64 = tv->u64;
+      else
+        setnilV(&res_arr[i + 1u]);
+    }
+  }
+
+  if (use_persist) {
+    g_fer_vec.end = g_fer_vec.beg;
+    g_fer_in_use = 0;
+  } else if (local_vec.beg) {
+    ((op_del_fn)(g_opt_pie + DST_OFF_OP_DELETE))(local_vec.beg);
+  }
+  return (void *)res;
+}
+
+static int sj_verify_findents_direct(void)
+{
+  static const uint8_t endbr64[4] = { 0xf3, 0x0f, 0x1e, 0xfa };
+  int count = 0;
+  const char *sim_cn;
+  g_direct_bridge_findent_ok = 0;
+  g_direct_bridge_findent_reg_ok = 0;
+  if (!g_opt_pie)
+    return 0;
+  if (!opt_verify_bytes(DST_OFF_DB_SIM_THUNK, endbr64, 4, "sim_fe_thunk"))
+    return 0;
+  sim_cn = *(const char *const *)(g_opt_pie + DST_OFF_DB_SIM_CN);
+  if (!sim_cn || strcmp(sim_cn, "Sim") != 0)
+    return 0;
+
+  if (g_opt_find_ent_v2 && g_orig_sim_proxy_find_ent != NULL) {
+    const char *nm = *(const char *const *)(g_opt_pie + DST_OFF_DB_SIM_FINDENT);
+    uintptr_t fn   = *(const uintptr_t *)(g_opt_pie + DST_OFF_DB_SIM_FINDENT + 8);
+    intptr_t adj   = *(const intptr_t  *)(g_opt_pie + DST_OFF_DB_SIM_FINDENT + 16);
+    if (nm && strcmp(nm, "FindEntities") == 0 &&
+        fn == g_opt_pie + DST_OFF_SIM_PROXY_FIND_ENTITIES && adj == 0) {
+      g_direct_bridge_findent_ok = 1;
+      count++;
+    }
+  }
+
+  if (g_opt_findents_reg_fast && g_orig_sim_find_ents_reg != NULL) {
+    const char *nm = *(const char *const *)(g_opt_pie + DST_OFF_DB_SIM_FINDENT_REG);
+    uintptr_t fn   = *(const uintptr_t *)(g_opt_pie + DST_OFF_DB_SIM_FINDENT_REG + 8);
+    intptr_t adj   = *(const intptr_t  *)(g_opt_pie + DST_OFF_DB_SIM_FINDENT_REG + 16);
+    if (opt_verify_bytes(DST_OFF_EM_FIND_ENTS_REG_FN, endbr64, 4, "em_find_ents_reg") &&
+        nm && strcmp(nm, "FindEntities_Registered") == 0 &&
+        fn == g_opt_pie + DST_OFF_SIM_FIND_ENTS_REG_M && adj == 0) {
+      g_direct_bridge_findent_reg_ok = 1;
+      count++;
+    }
+  }
+  return count;
+}
+
+static int sj_register_findents_direct(struct lua_State *L)
+{
+  int reg_ok = 0;
+  if (!L || !g_opt_pie)
+    return 0;
+
+  sj_ensure_ents_key(L);
+
+  if (g_direct_bridge_findent_ok) {
+    SJDirectCFuncDesc d;
+    memset(&d, 0, sizeof(d));
+    d.lua_cfunc        = (lua_CFunction)(g_opt_pie + DST_OFF_DB_SIM_THUNK);
+    d.match_uv0_lud    = 1;
+    d.expected_uv0_lud = (void *)(g_opt_pie + DST_OFF_DB_SIM_FINDENT);
+    d.native_fn        = (void *)sj_dir_sim_find_entities;
+    d.nlua_args        = 8;
+    d.min_lua_args     = 5;
+    d.nnative_args     = 9;
+    d.arg_kinds[0] = SJ_DARG_SELF_THIS;   d.arg_lua_pos[0] = 1;
+    d.arg_kinds[1] = SJ_DARG_LUA_STATE;   d.arg_lua_pos[1] = 0;
+    d.arg_kinds[2] = SJ_DARG_NUM;         d.arg_lua_pos[2] = 2;
+    d.arg_kinds[3] = SJ_DARG_NUM;         d.arg_lua_pos[3] = 3;
+    d.arg_kinds[4] = SJ_DARG_NUM;         d.arg_lua_pos[4] = 4;
+    d.arg_kinds[5] = SJ_DARG_NUM;         d.arg_lua_pos[5] = 5;
+    d.arg_kinds[6] = SJ_DARG_OPT_TAB_PTR; d.arg_lua_pos[6] = 6;
+    d.arg_kinds[7] = SJ_DARG_OPT_TAB_PTR; d.arg_lua_pos[7] = 7;
+    d.arg_kinds[8] = SJ_DARG_OPT_TAB_PTR; d.arg_lua_pos[8] = 8;
+    d.ret_kind         = SJ_DRET_TAB;
+    d.flags            = SJ_DCALL_NO_TAB_MUT;
+    d.ud_mt_name       = "Sim";
+    d.min_ud_len       = 24u;
+    d.tag_ofs          = 8u;
+    d.this_ofs         = 0u;
+    d.expected_tag     = (void *)(g_opt_pie + DST_OFF_DB_SIM_CN);
+    if (starvejit_register_direct_cfunc(L, &d) == 0)
+      reg_ok++;
+  }
+
+  if (g_direct_bridge_findent_reg_ok) {
+    SJDirectCFuncDesc d;
+    memset(&d, 0, sizeof(d));
+    d.lua_cfunc        = (lua_CFunction)(g_opt_pie + DST_OFF_DB_SIM_THUNK);
+    d.match_uv0_lud    = 1;
+    d.expected_uv0_lud = (void *)(g_opt_pie + DST_OFF_DB_SIM_FINDENT_REG);
+    d.native_fn        = (void *)sj_dir_sim_find_entities_reg;
+    d.nlua_args        = 6;
+    d.min_lua_args     = 6;
+    d.nnative_args     = 7;
+    d.arg_kinds[0] = SJ_DARG_SELF_THIS; d.arg_lua_pos[0] = 1;
+    d.arg_kinds[1] = SJ_DARG_LUA_STATE; d.arg_lua_pos[1] = 0;
+    d.arg_kinds[2] = SJ_DARG_NUM;       d.arg_lua_pos[2] = 2;
+    d.arg_kinds[3] = SJ_DARG_NUM;       d.arg_lua_pos[3] = 3;
+    d.arg_kinds[4] = SJ_DARG_NUM;       d.arg_lua_pos[4] = 4;
+    d.arg_kinds[5] = SJ_DARG_NUM;       d.arg_lua_pos[5] = 5;
+    d.arg_kinds[6] = SJ_DARG_NUM;       d.arg_lua_pos[6] = 6;
+    d.ret_kind         = SJ_DRET_TAB;
+    d.flags            = SJ_DCALL_NO_TAB_MUT;
+    d.ud_mt_name       = "Sim";
+    d.min_ud_len       = 24u;
+    d.tag_ofs          = 8u;
+    d.this_ofs         = 0u;
+    d.expected_tag     = (void *)(g_opt_pie + DST_OFF_DB_SIM_CN);
+    if (starvejit_register_direct_cfunc(L, &d) == 0)
+      reg_ok++;
+  }
+  return reg_ok;
+}
+#elif defined(STARVEJIT_HAS_DIRECT_TAB_RET)
+static int sj_verify_findents_direct(void) { return 0; }
+static int sj_register_findents_direct(struct lua_State *L) { (void)L; return 0; }
 #endif
 #endif
 

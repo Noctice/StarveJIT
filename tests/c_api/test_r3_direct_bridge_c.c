@@ -542,7 +542,7 @@ static void register_mock_intrinsics(lua_State *L, int pure_predicate)
     d.native_fn = specs[i].fn;
     d.nlua_args = specs[i].nlua;
     d.nnative_args = specs[i].nnat;
-    memcpy(d.arg_kinds, specs[i].kinds, sizeof(d.arg_kinds));
+    memcpy(d.arg_kinds, specs[i].kinds, sizeof(specs[i].kinds));
     d.ret_kind = specs[i].ret;
     d.flags = specs[i].flags;
     if (pure_predicate && specs[i].id == M_CHECK_BOOL)
@@ -690,7 +690,10 @@ static void test_registration_validation(void)
 
     d.lua_cfunc = mock_lunar_thunk;
     d.native_fn = (void *)nat_get_num;
-    d.nlua_args = 5; /* > 4 */
+    d.nlua_args = 9; /* > SJ_CCALL_MAXARGS (8) */
+    assert(starvejit_register_direct_cfunc(L, &d) == -1);
+    d.nlua_args = 1;
+    d.nnative_args = SJ_DIRECT_MAX_NATIVE_ARGS + 1;
     assert(starvejit_register_direct_cfunc(L, &d) == -1);
 
     d.nlua_args = 1; d.nnative_args = 1;

@@ -124,6 +124,30 @@ def test_r12_vm_c():
     print("  [PASS] Round 12A VM/JIT Direct-Bridge & Engine C-API suite (static + dynamic)")
 
 
+def test_direct_tab_capi_c():
+    src = os.path.join(ROOT, "tests", "c_api", "test_direct_tab_capi.c")
+    inc = os.path.join(ROOT, "vm", "src")
+    lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
+    lib_dir = os.path.join(ROOT, "lib")
+    with tempfile.TemporaryDirectory() as td:
+        bin_st = os.path.join(td, "test_direct_tab_capi_static")
+        run(["gcc", "-O2", "-Wall", "-Wextra", f"-I{inc}", src, lib_a, "-lm", "-ldl", "-o", bin_st])
+        for mjit in ("1", "0"):
+            env = dict(os.environ, STARVEJIT_MJIT=mjit)
+            out = run([bin_st], env=env, timeout=60)
+            assert "DIRECT_TAB_CAPI_OK" in out, f"Unexpected static output (MJIT={mjit}): {out!r}"
+        so_path = os.path.join(lib_dir, "libstarvejit.so")
+        if os.path.exists(so_path):
+            bin_dyn = os.path.join(td, "test_direct_tab_capi_dyn")
+            run(["gcc", "-O2", "-Wall", "-Wextra", f"-I{inc}", src, f"-L{lib_dir}", "-lstarvejit",
+                 f"-Wl,-rpath,{lib_dir}", "-lm", "-ldl", "-o", bin_dyn])
+            for mjit in ("1", "0"):
+                env = dict(os.environ, STARVEJIT_MJIT=mjit)
+                out_dyn = run([bin_dyn], env=env, timeout=60)
+                assert "DIRECT_TAB_CAPI_OK" in out_dyn, f"Unexpected dyn output (MJIT={mjit}): {out_dyn!r}"
+    print("  [PASS] Items #9a/#9b C-API fast array & SJ_DRET_TAB Direct-Bridge suite (static + dynamic, MJIT=1/0)")
+
+
 def test_r28_bridge_c():
     src = os.path.join(ROOT, "tests", "c_api", "test_r28_bridge_c.c")
     inc = os.path.join(ROOT, "vm", "src")
@@ -953,6 +977,10 @@ def main():
     print("  [PASS] test_r33_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp + MJIT=0 + SHAPE=0/1)")
     r34_path = os.path.join(ROOT, "tests", "conformance", "test_r34_vm_opt.lua")
     test_lua_file(r34_path, "CONFORMANCE_R34_VM_OPT_OK")
+    trace_capi_path = os.path.join(ROOT, "tests", "conformance", "test_trace_capi_opt.lua")
+    test_lua_file(trace_capi_path, "TRACE_CAPI_OPT_OK")
+    assert "TRACE_CAPI_OPT_OK" in run([SJ, trace_capi_path], env=env_r25_m0, timeout=60)
+    print("  [PASS] test_trace_capi_opt.lua (Items #7a/#7b/#7c JIT/interp + .luac + MJIT=0)")
     env_r34_sh = dict(os.environ, STARVEJIT_TNEW_PRESIZE="1", STARVEJIT_SHAPE="1", STARVEJIT_SLAB_RESERVE_MB="4")
     env_r34_sh_m0 = dict(os.environ, STARVEJIT_TNEW_PRESIZE="1", STARVEJIT_SHAPE="1", STARVEJIT_MJIT="0")
     assert "CONFORMANCE_R34_VM_OPT_OK" in run([SJ, r34_path], env=env_r10, timeout=60)
@@ -1005,6 +1033,7 @@ def main():
     test_r3_direct_bridge_c()
     test_r12_vm_c()
     test_r28_bridge_c()
+    test_direct_tab_capi_c()
     test_r32_vm_c()
     test_r13_core_fast_c()
     test_gc_track_a_c()
