@@ -481,8 +481,138 @@ static void test_9b_direct_tab_ret(void)
     "end\n");
   assert(rc == 0);
 
+  /* Test F: Regression for #318 HIGH #2 (gcstep_barrier must include IR_CALLXS):
+  ** Loop whose SOLE GC allocator is IR_CALLXS(SJ_DRET_TAB), storing the fresh
+  ** white returned table into both an old-gen BLACK table (IR_TBAR) and an
+  ** old-gen BLACK upvalue (IR_OBAR) across GC cycles + slab-reuse poison! */
+  g_fereg_direct_hits = 0;
+  rc = luaL_dostring(L,
+    "local holder = { false }\n"
+    "local up_holder = false\n"
+    "local function run_callxs_only(n, base)\n"
+    "  for i = 1, n do\n"
+    "    local t = TheSim:FindEntities_Registered(1, 2, 3, 4, base + i)\n"
+    "    holder[1] = t\n"
+    "    up_holder = t\n"
+    "  end\n"
+    "end\n"
+    "run_callxs_only(200, 0)\n"
+    "collectgarbage('collect')\n"
+    "collectgarbage('collect')\n"
+    "for round = 1, 20 do\n"
+    "  collectgarbage('stop')\n"
+    "  collectgarbage('step', 4)\n"
+    "  run_callxs_only(600, round * 1000)\n"
+    "  collectgarbage('restart')\n"
+    "  collectgarbage('collect')\n"
+    "  local poison = {}\n"
+    "  for p = 1, 256 do poison[p] = { 999999, 999999 } end\n"
+    "  local expected = round * 1000 + 600\n"
+    "  assert(type(holder[1]) == 'table' and holder[1][1] == 1010 and holder[1][2] == expected,\n"
+    "         'CALLXS TBAR UAF: ' .. tostring(holder[1] and holder[1][2]))\n"
+    "  assert(type(up_holder) == 'table' and up_holder[1] == 1010 and up_holder[2] == expected,\n"
+    "         'CALLXS OBAR UAF: ' .. tostring(up_holder and up_holder[2]))\n"
+    "end\n");
+  assert(rc == 0);
+  assert(g_fereg_direct_hits > 10000);
+
   lua_close(L);
-  printf("  [PASS] #9b SJ_DRET_TAB + SJ_DARG_OPT_TAB_PTR + 7/9-arg Direct-Bridge\n");
+  printf("  [PASS] #9b SJ_DRET_TAB + SJ_DARG_OPT_TAB_PTR + 7/9-arg Direct-Bridge + CALLXS gcstep_barrier\n");
+}
+
+/* Host C-API helpers for #318 MEDIUM #3 & CRITICAL #1c regressions */
+static int c_host_setfenv(lua_State *L)
+{
+  luaL_checktype(L, 1, LUA_TFUNCTION);
+  luaL_checktype(L, 2, LUA_TTABLE);
+  lua_pushvalue(L, 2);
+  assert(lua_setfenv(L, 1) == 1);
+  return 0;
+}
+
+static int c_host_gc_step(lua_State *L)
+{
+  int step = (int)luaL_optinteger(L, 1, 4);
+  lua_gc(L, LUA_GCSTEP, step);
+  return 0;
+}
+
+/* 4. Regression for #318 MEDIUM #3 (sj_jit_ccall lua_setfenv vs closure SINK &
+**    IRFL_FUNC_ENV forwarding) and #318 CRITICAL #1c (local upval OBAR across
+**    intervening IR_CALLS(sj_jit_ccall) GC step). */
+static void test_7c_ccall_setfenv_and_gc_obar(void)
+{
+  lua_State *L = luaL_newstate();
+  int rc;
+  assert(L != NULL);
+  luaL_openlibs(L);
+
+  lua_pushcfunction(L, c_host_setfenv);
+  lua_setglobal(L, "host_setfenv");
+  lua_pushcfunction(L, c_host_gc_step);
+  lua_setglobal(L, "host_gc_step");
+
+  /* (a) Bridged host C call mutating parent_fn's env AFTER BC_FNEW:
+  **     closure created before host_setfenv MUST keep its original env on both
+  **     in-trace calls and mid-trace side-exit materialization! */
+  rc = luaL_dostring(L,
+    "local host_setfenv, assert, tostring = host_setfenv, assert, tostring\n"
+    "local env_a = { TAG = 111 }\n"
+    "local env_b = { TAG = 222 }\n"
+    "local function make_runner()\n"
+    "  local runner\n"
+    "  runner = function(n, trigger_at)\n"
+    "    local sum = 0\n"
+    "    for i = 1, n do\n"
+    "      host_setfenv(runner, env_a)\n"
+    "      local child = function() return TAG end\n"
+    "      host_setfenv(runner, env_b)\n"
+    "      if i == trigger_at then\n"
+    "        -- Side exit after host_setfenv(runner, env_b): child must still see env_a!\n"
+    "        assert(child() == 111, 'sunk closure env corrupted on exit: ' .. tostring(child()))\n"
+    "      end\n"
+    "      sum = sum + child()\n"
+    "    end\n"
+    "    return sum\n"
+    "  end\n"
+    "  return runner\n"
+    "end\n"
+    "local r = make_runner()\n"
+    "assert(r(300, 0) == 300 * 111)\n"
+    "assert(r(300, 250) == 300 * 111)\n");
+  assert(rc == 0);
+
+  /* (b) Intervening IR_CALLS(sj_jit_ccall) running lua_gc(LUA_GCSTEP) between
+  **     sj_func_newL_imm and writing a fresh white table into its LOCAL
+  **     preclosed upvalue: barrier_tab MUST keep IR_OBAR! */
+  rc = luaL_dostring(L,
+    "local saved = {}\n"
+    "local function run_local_obar(n)\n"
+    "  for i = 1, n do\n"
+    "    local box = nil\n"
+    "    local fn = function(v)\n"
+    "      if v then box = v else return box end\n"
+    "    end\n"
+    "    saved[1] = fn\n"
+    "    host_gc_step(6)\n"
+    "    fn({ tag = 'ok', id = i })\n"
+    "  end\n"
+    "end\n"
+    "run_local_obar(200)\n"
+    "for round = 1, 15 do\n"
+    "  collectgarbage('collect')\n"
+    "  run_local_obar(120)\n"
+    "  collectgarbage('collect')\n"
+    "  local poison = {}\n"
+    "  for p = 1, 256 do poison[p] = { tag = 'POISON', id = 777777 } end\n"
+    "  local b = saved[1]()\n"
+    "  assert(type(b) == 'table' and b.tag == 'ok' and b.id == 120,\n"
+    "         'local OBAR across IR_CALLS UAF: ' .. tostring(b and b.tag))\n"
+    "end\n");
+  assert(rc == 0);
+
+  lua_close(L);
+  printf("  [PASS] #7c host_setfenv closure-sink & IR_CALLS local-upval OBAR regressions\n");
 }
 
 int main(void)
@@ -491,6 +621,7 @@ int main(void)
   test_9a_rawseti_rawgeti();
   test_9b_tab_new_array_nothrow();
   test_9b_direct_tab_ret();
+  test_7c_ccall_setfenv_and_gc_obar();
   printf("DIRECT_TAB_CAPI_OK\n");
   return 0;
 }

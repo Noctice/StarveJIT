@@ -345,6 +345,100 @@ do
     nexp = nexp + (z + i + 1) + (z + i + 2)
   end
   assert(ngot == nexp, "7c nested closure mismatch: " .. tostring(ngot) .. " vs " .. tostring(nexp))
+
+  -- 3g. Nested closure writing fresh white table into old-gen grandparent upvalue
+  --     (exact #318 CRITICAL #1a GC UAF repro: IR_OBAR must NOT be dropped on
+  --     inherited non-local upvalues!)
+  do
+    local function make_gp()
+      local shared = { tag = "init", id = 0 }
+      local function gp(n)
+        for i = 1, n do
+          local outer = function()
+            local inner = function(v) shared = v end
+            inner({ tag = "live", id = i })
+          end
+          outer()
+        end
+      end
+      return gp, function() return shared end
+    end
+
+    local gp, get_shared = make_gp()
+    gp(200)
+    collectgarbage("collect")
+    collectgarbage("collect")
+    for round = 1, 20 do
+      collectgarbage("stop")
+      collectgarbage("step", 5)
+      gp(150)
+      collectgarbage("restart")
+      collectgarbage("collect")
+      local poison = {}
+      for p = 1, 256 do
+        poison[p] = { tag = "POISON", id = 999999 }
+      end
+      local s = get_shared()
+      assert(type(s) == "table", "7c 3g shared type corrupted: " .. type(s))
+      assert(s.tag == "live" and s.id == 150,
+             "7c 3g UAF/poison detected: tag=" .. tostring(s.tag) .. " id=" .. tostring(s.id))
+    end
+  end
+
+  -- 3h. 3-level deep nested closure + intervening lj_func_closeuv barrier
+  --     before non-local upvalue write (#318 CRITICAL #1a/#1b regression)
+  do
+    local function make_deep_and_barrier()
+      local shared_deep = { tag = "init_deep", id = 0 }
+      local shared_bar = { tag = "init_bar", id = 0 }
+      local escaped_open = nil
+      local function run(n)
+        for i = 1, n do
+          local l1 = function()
+            local l2 = function()
+              local l3 = function(v) shared_deep = v end
+              l3({ tag = "deep", id = i })
+            end
+            l2()
+          end
+          l1()
+
+          -- Single closure + intervening block scope that closes an open upvalue
+          -- (bumps J->sj_last_uv_barrier_ref >= tref_ref(writer)).
+          local writer = function(v) shared_bar = v end
+          do
+            local tmp_open = i
+            if i == -1 then
+              escaped_open = function() tmp_open = tmp_open + 1; return tmp_open end
+            end
+          end
+          writer({ tag = "bar", id = i })
+        end
+      end
+      return run, function() return shared_deep, shared_bar, escaped_open end
+    end
+
+    local run, get_both = make_deep_and_barrier()
+    run(200)
+    collectgarbage("collect")
+    collectgarbage("collect")
+    for round = 1, 15 do
+      collectgarbage("stop")
+      collectgarbage("step", 5)
+      run(120)
+      collectgarbage("restart")
+      collectgarbage("collect")
+      local poison = {}
+      for p = 1, 256 do
+        poison[p] = { tag = "POISON", id = 888888 }
+      end
+      local sd, sb = get_both()
+      assert(type(sd) == "table" and sd.tag == "deep" and sd.id == 120,
+             "7c 3h deep UAF: " .. tostring(sd and sd.tag) .. "/" .. tostring(sd and sd.id))
+      assert(type(sb) == "table" and sb.tag == "bar" and sb.id == 120,
+             "7c 3h barrier UAF: " .. tostring(sb and sb.tag) .. "/" .. tostring(sb and sb.id))
+    end
+  end
 end
 
 print("TRACE_CAPI_OPT_OK")
