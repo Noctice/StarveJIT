@@ -2719,4 +2719,289 @@ do
   assert(poly_sum == 200 * (16 * 17 / 2) * 6)
 end
 
+-- 44. Track 2 Items #1 & #8: Loop-proto T2 guard, BC_JFUNCF auto-demotion,
+--     STUB_TAILCALL_REC fast/slow parity, inline STUB_LOOP_T2, cold-tail outlining,
+--     rax_slot carry, and >64bc compact TGETS/TSETS IC diet!
+do
+  local ok_u, jutil = pcall(require, "starvejit.util")
+  local ok_s, sj = pcall(require, "starvejit")
+  local jit_on = ok_s and sj and sj.status and sj.status()
+  local mjit_on = ok_u and jutil and jutil.mjitstats and jutil.mjitstats().enabled and jit_on
+
+  -- 44a. Item #1a: Loop-containing proto (PriorityNode:Visit pattern) must NOT
+  --      get trapped in a short early-return BC_JFUNCF root trace!
+  local function priority_visit(self, mode)
+    if self.status == "READY" then
+      self.status = "RUNNING"
+    end
+    if mode == 0 then
+      return 1
+    end
+    local s = 0
+    local ch = self.children
+    for i = 1, #ch do
+      local c = ch[i]
+      if c.ok then s = s + c.v end
+    end
+    return s
+  end
+  local pnode = {
+    status = "READY",
+    children = { { ok = true, v = 3 }, { ok = false, v = 99 }, { ok = true, v = 7 }, { ok = true, v = 5 } },
+  }
+  -- Warm up with 250 early-return calls first (would have armed STUB_T2_PROMOTE before #1a)
+  local pv_op0 = (ok_u and jutil and jutil.funcbc) and (jutil.funcbc(priority_visit, 0) % 256) or nil
+  local pv_sum = 0
+  local function drive_pv()
+    for r = 1, 250 do
+      pnode.status = "READY"
+      pv_sum = pv_sum + priority_visit(pnode, 0)
+    end
+  end
+  if jit_on and sj.off then sj.off(drive_pv) end
+  drive_pv()
+  assert(pv_sum == 250)
+  if mjit_on and pv_op0 then
+    local pv_op1 = jutil.funcbc(priority_visit, 0) % 256
+    assert(pv_op1 == pv_op0,
+           string.format("loop-proto priority_visit promoted to op=%d (expected %d)", pv_op1, pv_op0))
+  end
+  -- Now alternate early return & loop body 600 times
+  for r = 1, 600 do
+    pnode.status = (r % 2 == 0) and "READY" or "RUNNING"
+    pv_sum = pv_sum + priority_visit(pnode, r % 2)
+  end
+  assert(pv_sum == 250 + 300 * 1 + 300 * 15)
+
+  -- 44b. Item #1b: Thrashing short BC_JFUNCF LJ_TRLINK_RETURN root trace auto-demotes
+  --      back to BC_FUNCF (SJ_MJIT_F_NO_T2_FUNC) while staying inlineable by callers!
+  local huge_src = { "return function(x) local s = x" }
+  for k = 1, 1500 do
+    huge_src[#huge_src + 1] = "s = s + 1"
+  end
+  huge_src[#huge_src + 1] = "return s end"
+  local huge_fn = assert(loadstring(table.concat(huge_src, "\n")))()
+  local function thrash_jfuncf(x, slow)
+    if slow == 0 then
+      return x + 1
+    end
+    return huge_fn(x)
+  end
+  local th_op0 = (ok_u and jutil and jutil.funcbc) and (jutil.funcbc(thrash_jfuncf, 0) % 256) or nil
+  local ts = 0
+  local th_op1, th_op2
+  local function drive_thrash()
+    -- Warm up slow==0 path so MJIT promotes thrash_jfuncf to BC_JFUNCF LJ_TRLINK_RETURN
+    for i = 1, 200 do
+      ts = ts + thrash_jfuncf(i, 0)
+    end
+    if th_op0 then th_op1 = jutil.funcbc(thrash_jfuncf, 0) % 256 end
+    -- Hammer slow==1 >= 400 times: side trace hits TRACEOV -> SNAPCOUNT_DONE -> auto-demotes!
+    for i = 1, 400 do
+      ts = ts + thrash_jfuncf(i, 1)
+    end
+    if th_op0 then th_op2 = jutil.funcbc(thrash_jfuncf, 0) % 256 end
+  end
+  if jit_on and sj.off then sj.off(drive_thrash) end
+  drive_thrash()
+  if mjit_on and th_op0 then
+    assert(th_op1 ~= th_op0, "expected thrash_jfuncf to promote to BC_JFUNCF")
+    assert(th_op2 == th_op0,
+           string.format("expected thrash_jfuncf to auto-demote to op=%d, got %d", th_op0, th_op2))
+  end
+  -- Verify a caller loop can STILL inline thrash_jfuncf(i, 0) after demotion!
+  local inline_sum = 0
+  for i = 1, 300 do
+    inline_sum = inline_sum + thrash_jfuncf(i, 0)
+  end
+  assert(ts == (200 * 201 / 2 + 200) + (400 * 401 / 2 + 400 * 1500))
+  assert(inline_sum == 300 * 301 / 2 + 300)
+
+  -- 44c. Item #8: STUB_TAILCALL_REC fast-path count++, nested push, >16 realloc,
+  --      error-unwind stale-entry prune, and exact debug.getinfo tail-call parity!
+  local function tc_countdown(n, acc, inspect_n)
+    if n <= 0 then
+      if inspect_n then
+        local info1 = debug.getinfo(1, "S")
+        assert(info1 and info1.what == "Lua", "level 1 must be Lua")
+        for lv = 2, inspect_n + 1 do
+          local ti = debug.getinfo(lv, "S")
+          assert(ti and ti.what == "tail",
+                 string.format("expected tail at level %d, got %s", lv, tostring(ti and ti.what)))
+        end
+        local caller = debug.getinfo(inspect_n + 2, "S")
+        assert(caller and caller.what == "main",
+               string.format("expected main at level %d, got %s", inspect_n + 2, tostring(caller and caller.what)))
+      end
+      return acc
+    end
+    return tc_countdown(n - 1, acc + 1, inspect_n)
+  end
+  -- Warm up MJIT and exercise same-frame count++ fast path
+  for r = 1, 20 do
+    assert(tc_countdown(25, 0, nil) == 25)
+  end
+  assert(tc_countdown(10, 0, 10) == 10)
+
+  -- Nested tailcalls across 24 distinct stack frames (> initial sj_tc_cap=16 -> realloc slow path!)
+  local tc_leaf
+  tc_leaf = function(k, throw_err)
+    if k <= 0 then
+      if throw_err then error("TC_UNWIND_SENTINEL", 0) end
+      local i1 = debug.getinfo(1, "S")
+      local i2 = debug.getinfo(2, "S")
+      return (i1 and i1.what == "Lua" and i2 and i2.what == "tail") and 1 or -1000
+    end
+    return tc_leaf(k - 1, throw_err)
+  end
+  local tc_nest
+  tc_nest = function(depth, throw_err)
+    if depth <= 0 then
+      return tc_leaf(3, throw_err)
+    end
+    local sub = tc_nest(depth - 1, throw_err)
+    return sub + tc_leaf(2, false)
+  end
+  -- Warm into MJIT
+  for r = 1, 15 do
+    assert(tc_nest(4, false) == 5)
+  end
+  -- 24 nested frames (forces sj_tc realloc from 16 -> 32)
+  assert(tc_nest(24, false) == 25)
+  -- Throw inside deep nested tailcall (leaves stale sj_tc entries above pcall frame!)
+  local ok_uerr, uerr = pcall(tc_nest, 22, true)
+  assert(not ok_uerr and uerr == "TC_UNWIND_SENTINEL")
+  -- Immediately run a shallower tailcall (exercises STUB_TAILCALL_REC stale-prune slow path!)
+  assert(tc_countdown(5, 0, 5) == 5)
+
+  -- 44d. Item #8: rax_slot carry + cold-tail outlining across TGETS/TSETS/UNM/ARITH/CALL/CALLT/FORI
+  local unm_mt = {
+    __unm = function(self) return -self.v * 10 end,
+    __add = function(a, b)
+      local av = type(a) == "table" and a.v or a
+      local bv = type(b) == "table" and b.v or b
+      return av + bv + 100
+    end,
+    __index = function(t, k)
+      if k == "virt" then return t.v * 3 end
+    end,
+    __newindex = function(t, k, val)
+      rawset(t, "ni_" .. k, val)
+    end,
+  }
+  local upv_sink = 0
+  local function rax_callee(x) return x + 7 end
+  local function rax_tail_callee(x) return x * 2 end
+  local function rax_stress(o, flag, num_or_box, lim_str)
+    -- KPRI -> NOT -> IST
+    local b = not flag
+    local r = 0
+    if b then r = r + 1 end
+    -- TGETS -> TGETS -> ISEQP(nil)
+    local sub = o.sub
+    if sub ~= nil then
+      local val = sub.val
+      if val ~= nil then r = r + val end
+    end
+    -- TGETS -> USETV
+    local tmp = o.v
+    upv_sink = tmp
+    -- TGETS -> LEN
+    r = r + #o.str
+    -- TGETS -> UNM (both fast numeric and cold __unm metamethod)
+    local u = -o.uval
+    r = r + u
+    -- Binary arith (fast numeric + cold __add metamethod)
+    r = r + (num_or_box + 5)
+    -- TSETS with ra == rb (self-referential slot) and cold __newindex
+    o.self_ref = o
+    o.fresh = 42
+    -- FORI cold string-to-number coercion path
+    for i = "1", lim_str, "1" do
+      r = r + i
+    end
+    -- TGETS -> CALL -> TGETS -> CALLT
+    local fn1 = o.fn1
+    r = r + fn1(r)
+    local fn2 = o.fn2
+    return fn2(r)
+  end
+  for iter = 1, 30 do
+    local is_box = (iter % 5 == 0)
+    local box = setmetatable({ v = 4 }, unm_mt)
+    local o = setmetatable({
+      v = iter,
+      str = "abcd",
+      sub = (iter % 3 ~= 0) and { val = 10 } or nil,
+      uval = is_box and box or 3,
+      self_ref = false,
+      fn1 = rax_callee,
+      fn2 = rax_tail_callee,
+    }, unm_mt)
+    local got = rax_stress(o, (iter % 2 == 0), is_box and box or 2, "3")
+    local exp = ((iter % 2 == 0) and 0 or 1)
+              + ((iter % 3 == 0) and 0 or 10)
+              + 4
+              + (is_box and -40 or -3)
+              + (is_box and 109 or 7)
+              + 6
+    exp = (exp + (exp + 7)) * 2
+    assert(got == exp, string.format("rax_stress iter=%d got=%s exp=%s", iter, tostring(got), tostring(exp)))
+    assert(upv_sink == iter and o.self_ref == o and o.ni_fresh == 42 and o.virt == iter * 3)
+  end
+
+  -- 44e. Item #8: Large proto (> 64 bytecodes) mixing non-loop compact TGETS/TSETS
+  --      stubs with inner-loop inline IC fast paths!
+  local lines = { "return function(inst, cfg, n)" }
+  for f = 1, 30 do
+    lines[#lines + 1] = string.format("  inst.f%d = cfg.f%d + %d", f, f, f)
+  end
+  lines[#lines + 1] = "  local s = 0"
+  lines[#lines + 1] = "  for i = 1, n do"
+  lines[#lines + 1] = "    s = s + inst.f1 + inst.f15 + inst.f30"
+  lines[#lines + 1] = "    inst.acc = s"
+  lines[#lines + 1] = "  end"
+  lines[#lines + 1] = "  return inst.acc + inst.f10"
+  lines[#lines + 1] = "end"
+  local big_ctor = assert(loadstring(table.concat(lines, "\n")))()
+  local big_cfg, big_inst = {}, {}
+  for f = 1, 30 do big_cfg["f" .. f] = f * 2 end
+  for r = 1, 30 do
+    local res = big_ctor(big_inst, big_cfg, 10)
+    -- f1=3, f15=45, f30=90 -> sum=138 * 10 = 1380; f10=30 -> 1410
+    assert(res == 1410, "big_ctor mismatch: " .. tostring(res))
+  end
+
+  -- 44f. Item #8: All loop forms (FORL, while/LOOP, pairs/ITERN, custom/ITERL)
+  --      exercising inline hotcount countdown + Tier-2 promotion + OSR!
+  local function all_loops(t, n)
+    local s = 0
+    for i = 1, n do s = s + i end
+    local k = 0
+    while k < n do k = k + 1; s = s + k end
+    for _, v in pairs(t) do s = s + v end
+    local idx = 0
+    local function gen(_, prev)
+      idx = idx + 1
+      if idx <= 5 then return idx, idx * 3 end
+    end
+    for a, b in gen, nil, nil do s = s + a + b end
+    return s
+  end
+  local lt = { a = 10, b = 20, c = 30 }
+  for r = 1, 25 do
+    assert(all_loops(lt, 40) == 820 + 820 + 60 + 60)
+  end
+  -- Hot promotion across >56 iters
+  assert(all_loops(lt, 500) == 125250 + 125250 + 60 + 60)
+
+  -- Verify flush cleanly resets SJ_MJIT_F_NO_T2_FUNC without crash
+  if jit_on and sj.flush then
+    sj.flush()
+    assert(thrash_jfuncf(10, 0) == 11)
+    assert(priority_visit(pnode, 1) == 15)
+  end
+  local _ = mjit_on
+end
+
 print("CONFORMANCE_MJIT_OK")
