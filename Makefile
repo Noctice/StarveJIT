@@ -32,7 +32,7 @@ FUZZ_SEED ?= 1
 WIN64_CROSS ?= x86_64-w64-mingw32-
 MAKE_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 
-.PHONY: all vm dst vm-win64 dst-win64 clean test test-win64 diff-test test-upstream bench package-release package-workshop verify-rvas test-reporter test-invariants test-dst-opt verify-vm-build verify-vm verify-san-build verify-san fuzz-diff verify-bin-cfg
+.PHONY: all vm dst vm-win64 dst-win64 dst-oracle dst-oracle-win64 dst-trace dst-trace-win64 clean test test-win64 diff-test test-upstream bench package-release package-workshop verify-rvas test-reporter test-invariants test-dst-opt verify-vm-build verify-vm verify-san-build verify-san fuzz-diff verify-bin-cfg
 
 define atomic_install
 	@cp -f $(1) $(2).tmp.$$$$ && mv -f $(2).tmp.$$$$ $(2) || { rm -f $(2).tmp.$$$$; exit 1; }
@@ -95,6 +95,24 @@ dst-win64: vm-win64
 	$(call atomic_install_exec,$(DST_DIR)/starvejit-dst-win64-uninstall,$(BIN_DIR)/starvejit-dst-win64-uninstall)
 	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(STARVEJIT_WIN64_DLL)" && check_windows_imports "$(LIB_DIR)/win64/StarveJIT/StarveJITReporter.exe"'
 	@echo "Built $(STARVEJIT_WIN64_DLL), $(BIN_DIR)/starvejit-dst-win64-install, $(BIN_DIR)/starvejit-dst-win64-uninstall"
+
+dst-oracle:
+	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) dst-oracle
+	@echo "Built $(ROOT)/build/libdst_oracle.so"
+
+dst-oracle-win64:
+	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) WIN64_CC=$(WIN64_CROSS)gcc dst-oracle-win64
+	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(ROOT)/build/win64/dbghelp_oracle.dll"'
+	@echo "Built $(ROOT)/build/win64/dbghelp_oracle.dll"
+
+dst-trace: vm
+	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) dst-trace
+	@echo "Built $(ROOT)/build/libstarvejit_dst_trace.so"
+
+dst-trace-win64: vm-win64
+	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) WIN64_CC=$(WIN64_CROSS)gcc dst-trace-win64
+	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(ROOT)/build/win64/dbghelp_trace.dll"'
+	@echo "Built $(ROOT)/build/win64/dbghelp_trace.dll"
 
 test-invariants:
 	@python3 $(ROOT)/tools/check_repo_invariants.py

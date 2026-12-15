@@ -21,7 +21,7 @@ WIN64_C_OBJS := $(WIN64_DIR)/sj_dst_bindings_win64.o $(WIN64_DIR)/sj_dst_plugins
 	$(WIN64_DIR)/sj_dst_opt_win64.o $(WIN64_DIR)/sj_dst_opt_win64_server.o
 DEPS := $(LINUX_OBJS:.o=.d) $(WIN64_C_OBJS:.o=.d)
 
-.PHONY: all win64 clean
+.PHONY: all win64 clean dst-oracle dst-oracle-win64 dst-trace dst-trace-win64
 
 all: libstarvejit_dst_bindings.a libstarvejit_dst.so reporter-linux
 
@@ -85,6 +85,64 @@ clean:
 	rm -f $(addprefix $(ROOT)/bin/,starvejit-reporter dsn.txt reporter.version)
 	rm -f $(LINUX_OBJS) $(LINUX_OBJS:.o=.d) libstarvejit_dst_bindings.a libstarvejit_dst.so
 	rm -rf $(WIN64_DIR)
+	rm -rf $(ROOT)/build/oracle $(ROOT)/build/trace $(ROOT)/build/trace_win64 $(ROOT)/build/win64
+	rm -f $(ROOT)/build/libdst_oracle.so $(ROOT)/build/libstarvejit_dst_trace.so
+
+# --- Isolated Real-DST Oracle & Trace Builds (zero production impact) -----
+
+ORACLE_DIR := $(ROOT)/build/oracle
+TRACE_DIR := $(ROOT)/build/trace
+TRACE_WIN64_DIR := $(ROOT)/build/trace_win64
+WIN64_BUILD_DIR := $(ROOT)/build/win64
+
+ORACLE_STRICT_CFLAGS := -O2 -Wall -Wextra -Werror -fPIC -I.
+ORACLE_WIN64_STRICT_CFLAGS := -O2 -Wall -Wextra -Werror -I.
+
+dst-oracle: $(ROOT)/build/libdst_oracle.so
+
+$(ROOT)/build/libdst_oracle.so: sj_dst_oracle_linux.c sj_dst_oracle_trace.h
+	@mkdir -p $(ORACLE_DIR)
+	$(CC) $(ORACLE_STRICT_CFLAGS) -c -o $(ORACLE_DIR)/sj_dst_oracle_linux.o sj_dst_oracle_linux.c
+	$(CC) -shared -o $@ $(ORACLE_DIR)/sj_dst_oracle_linux.o -ldl -lpthread -lm
+
+dst-oracle-win64: $(WIN64_BUILD_DIR)/dbghelp_oracle.dll
+
+$(WIN64_BUILD_DIR)/dbghelp_oracle.dll: sj_dst_oracle_win64.c sj_dst_oracle_trace.h dbghelp_proxy.h dbghelp_proxy.S dbghelp.def
+	@mkdir -p $(ORACLE_DIR) $(WIN64_BUILD_DIR)
+	$(WIN64_CC) $(ORACLE_WIN64_STRICT_CFLAGS) -c -o $(ORACLE_DIR)/sj_dst_oracle_win64.o sj_dst_oracle_win64.c
+	$(WIN64_CC) -c -o $(ORACLE_DIR)/dbghelp_proxy_oracle.o dbghelp_proxy.S
+	$(WIN64_CC) -shared -o $@ \
+		$(ORACLE_DIR)/sj_dst_oracle_win64.o \
+		$(ORACLE_DIR)/dbghelp_proxy_oracle.o \
+		dbghelp.def \
+		-static -static-libgcc -Wl,--enable-stdcall-fixup,--build-id -lm
+
+dst-trace: $(ROOT)/build/libstarvejit_dst_trace.so
+
+$(ROOT)/build/libstarvejit_dst_trace.so: sj_dst_inject.c sj_dst_oracle_sj.h sj_dst_oracle_trace.h sj_dst_bindings.o sj_dst_plugins.o sj_dst_opt_linux.o $(ROOT)/workshop/modinfo.lua
+	@mkdir -p $(TRACE_DIR)
+	$(CC) $(CFLAGS) -Werror -DSTARVEJIT_ORACLE_TRACE=1 $(VERSION_FLAGS) -c -o $(TRACE_DIR)/sj_dst_inject_trace.o sj_dst_inject.c
+	$(CC) -shared -o $@ $(TRACE_DIR)/sj_dst_inject_trace.o sj_dst_bindings.o sj_dst_plugins.o sj_dst_opt_linux.o \
+		-L$(LIB_DIR) -lstarvejit -ldl -lpthread -lm -Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$(LIB_DIR)'
+
+dst-trace-win64: $(WIN64_BUILD_DIR)/dbghelp_trace.dll
+
+$(WIN64_BUILD_DIR)/dbghelp_trace.dll: sj_dst_inject_win64.c sj_dst_oracle_sj.h sj_dst_oracle_trace.h \
+		$(WIN64_DIR)/sj_dst_opt_win64.o $(WIN64_DIR)/sj_dst_opt_win64_server.o \
+		$(WIN64_DIR)/sj_dst_bindings_win64.o $(WIN64_DIR)/sj_dst_plugins_win64.o \
+		$(WIN64_DIR)/dbghelp_proxy_win64.o dbghelp.def $(WIN64_LIB_A) $(ROOT)/workshop/modinfo.lua
+	@mkdir -p $(TRACE_WIN64_DIR) $(WIN64_BUILD_DIR)
+	$(WIN64_CC) $(WIN64_CFLAGS) -Werror -DSTARVEJIT_ORACLE_TRACE=1 $(VERSION_FLAGS) -c -o $(TRACE_WIN64_DIR)/sj_dst_inject_win64_trace.o sj_dst_inject_win64.c
+	$(WIN64_CC) -shared -o $@ \
+		$(TRACE_WIN64_DIR)/sj_dst_inject_win64_trace.o \
+		$(WIN64_DIR)/sj_dst_opt_win64.o \
+		$(WIN64_DIR)/sj_dst_opt_win64_server.o \
+		$(WIN64_DIR)/sj_dst_bindings_win64.o \
+		$(WIN64_DIR)/sj_dst_plugins_win64.o \
+		$(WIN64_DIR)/dbghelp_proxy_win64.o \
+		dbghelp.def \
+		$(WIN64_LIB_A) \
+		-static -static-libgcc -Wl,--enable-stdcall-fixup,--build-id -lshell32 -lm
 
 CXX ?= g++
 WIN64_CXX ?= x86_64-w64-mingw32-g++
