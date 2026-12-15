@@ -1295,6 +1295,85 @@ def gen_dump_flush_callhook(rng: random.Random, idx: int) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Generator 27: recff_metacall C/fast/Lua __tostring & tail-call frame parity
+# ---------------------------------------------------------------------------
+def gen_metacall_tailcall_storm(rng: random.Random, idx: int) -> str:
+    """Exercises recff_metacall (tostring with C/fast/Lua/callable __tostring)
+    inside cbase=2 nested callers (STARVEJIT-4B), side-exit BC_GGET with
+    GCfuncC/GCudata in slot 0 (STARVEJIT-4A), and BC_CALLT return tostring/pairs."""
+    n_iter = rng.randint(120, 190)
+    mm_kind = rng.choice(["type", "io_type", "next", "lua", "callable_type", "poly"])
+    ff0_expr = rng.choice(["type", "print", "next", "newproxy(true)"])
+    lines = [f"do -- mctc_{idx}"]
+    lines.append(f"  local o_type = setmetatable({{ tag = 't{idx}' }}, {{ __tostring = type }})")
+    lines.append(f"  local o_iotype = setmetatable({{ tag = 'c{idx}' }}, {{ __tostring = io.type }})")
+    lines.append(f"  local o_next = setmetatable({{ only = {idx + 1} }}, {{ __tostring = next }})")
+    lines.append(f"  local o_lua = setmetatable({{ tag = 'l{idx}' }}, {{ __tostring = function(t) return 'L:' .. t.tag end }})")
+    lines.append(f"  local o_ct = setmetatable({{ tag = 'k{idx}' }}, {{ __tostring = setmetatable({{}}, {{ __call = type }}) }})")
+    lines.append("  local u_fast = newproxy(true); getmetatable(u_fast).__tostring = type")
+    lines.append("  local u_c = newproxy(true); getmetatable(u_c).__tostring = io.type")
+    pick_map = {
+        "type": "o_type",
+        "io_type": "o_iotype",
+        "next": "o_next",
+        "lua": "o_lua",
+        "callable_type": "o_ct",
+        "poly": "o_type",
+    }
+    target = pick_map[mm_kind]
+    # 4B pattern: nested cbase=2 caller with unrolled BC_FUNCF root + loop
+    lines.append("  local last_s = ''")
+    lines.append("  local function inner(a, b) local s = tostring(b); last_s = s == nil and 'nil' or tostring(s); return end")
+    lines.append("  local function outer(a, b) inner(a, b); return end")
+    lines.append("  local unroll_src = {}")
+    lines.append(f"  for i = 1, {n_iter} do unroll_src[i] = 'outer(1, obj)' end")
+    lines.append(f"  assert(loadstring('local outer, obj = ...; ' .. table.concat(unroll_src, '\\n')))(outer, {target})")
+    lines.append("  local s_unroll = last_s")
+    lines.append(f"  for i = 1, {n_iter} do outer(i, {target}) end")
+    lines.append("  local s_loop = last_s")
+    # 4A pattern: side-exit into BC_GGET with GCfuncC / GCudata in slot 0
+    gvar = f"__SJ_FZ_4A_{idx}"
+    lines.append(f"  _G.{gvar} = {idx * 17 + 42}")
+    lines.append("  local cfg = { trigger = 0 }")
+    lines.append("  local _tostr = tostring")
+    lines.append(f"  local ff0 = {ff0_expr}")
+    lines.append("  local function mid(ff, b, c, d, c2)")
+    lines.append("    local s = _tostr(b)")
+    lines.append(f"    if c.trigger == 1 then return {gvar} end")
+    lines.append("    return s == nil and 0 or #s")
+    lines.append("  end")
+    lines.append(f"  local function top() local r = mid(ff0, {target}, cfg, 0, cfg); return r end")
+    lines.append("  local gsrc = {}")
+    lines.append("  for i = 1, 130 do gsrc[i] = 'top()' end")
+    lines.append("  gsrc[131] = 'cfg.trigger = 1; return top()'")
+    lines.append("  local gres = assert(loadstring('local top, cfg = ...; ' .. table.concat(gsrc, '\\n')))(top, cfg)")
+    lines.append(f"  _G.{gvar} = nil")
+    # BC_CALLT `return tostring(...)` / `return pairs(...)` / `return ipairs(...)`
+    lines.append("  local function tc_ts(x) return tostring(x) end")
+    lines.append("  local function tc_ts_v(...) return tostring(...) end")
+    lines.append("  local function tc_p(t) return pairs(t) end")
+    lines.append("  local function tc_ip(t) return ipairs(t) end")
+    lines.append("  local objs = { o_type, o_iotype, o_next, o_lua, o_ct, u_fast, u_c, 'raw', 99 }")
+    lines.append("  local acc = 0")
+    lines.append(f"  for i = 1, {n_iter} do")
+    if mm_kind == "poly":
+        lines.append("    local o = objs[((i - 1) % #objs) + 1]")
+        lines.append("    local a = tc_ts(o)")
+        lines.append("    local b = tc_ts_v(o)")
+        lines.append("    if a == b then acc = acc + 1 end")
+    else:
+        lines.append(f"    local a = tc_ts({target})")
+        lines.append(f"    local b = tc_ts_v({target})")
+        lines.append("    if a == b then acc = acc + 1 end")
+    lines.append("    for k, v in tc_p({ 11, 22 }) do acc = acc + k * v end")
+    lines.append("    for k, v in tc_ip({ 3, 4 }) do acc = acc + k * v end")
+    lines.append("  end")
+    lines.append(f"  emit('mctc{idx}', s_unroll, s_loop, gres, acc)")
+    lines.append("end")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Generator 26: Borderline giant-jump (~32,767 insns) + custom iterator + while/repeat
 # ---------------------------------------------------------------------------
 def gen_borderline_giant_jump(rng: random.Random, idx: int) -> str:
@@ -1470,6 +1549,7 @@ GENERATORS = [
     gen_nested_closure_gc_churn,
     gen_oop_mutation_pairs_order,
     gen_dump_flush_callhook,
+    gen_metacall_tailcall_storm,
 ]
 
 

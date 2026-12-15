@@ -1677,4 +1677,72 @@ do
   end
 end
 
+-- ============================================================================
+-- Section 13: recff_metacall C/fast tailcall frame parity (STARVEJIT-4B & 4A)
+-- ============================================================================
+do
+  -- 13a. STARVEJIT-4B: cbase=2 nested caller + tostring(obj) with fast/C __tostring
+  local function run_4b(mm, exp)
+    local obj = setmetatable({ only = 1 }, { __tostring = mm })
+    local got
+    local function inner(a, b) got = tostring(b); return end
+    local function outer(a, b) inner(a, b); return end
+    local src = {}
+    for i = 1, 160 do src[i] = "outer(1, obj)" end
+    assert(loadstring("local outer, obj = ...;\n" .. table.concat(src, "\n")))(outer, obj)
+    assert(got == exp)
+    for i = 1, 160 do outer(i, obj); assert(got == exp) end
+  end
+  run_4b(type, "table")
+  run_4b(next, "only")
+  run_4b(io.type, nil)
+  run_4b(function() return "lua_mm" end, "lua_mm")
+
+  -- 13b. STARVEJIT-4A: recff_metacall followed by side-exit into BC_GGET
+  _G.__SJ_EDGE_4A = 777
+  local function run_4a(ff0, mm)
+    local obj = setmetatable({ k = 1 }, { __tostring = mm })
+    local cfg = { trigger = 0 }
+    local _tostr = tostring
+    local function mid(ff, b, c, d, c2)
+      local s = _tostr(b)
+      if c.trigger == 1 then return __SJ_EDGE_4A end
+      return collectgarbage("count"), s
+    end
+    local function top()
+      local r = mid(ff0, obj, cfg, 0, cfg)
+      return r
+    end
+    local src = {}
+    for i = 1, 140 do src[i] = "top()" end
+    src[141] = "cfg.trigger = 1; return top()"
+    local res = assert(loadstring("local top, cfg = ...;\n" .. table.concat(src, "\n")))(top, cfg)
+    assert(res == 777)
+  end
+  run_4a(type, type)
+  run_4a(print, io.type)
+  _G.__SJ_EDGE_4A = nil
+
+  -- 13c. Tail-call `return tostring(obj)` / `return pairs(t)` / `return ipairs(t)`
+  local o_fast = setmetatable({}, { __tostring = type })
+  local o_c = setmetatable({}, { __tostring = io.type })
+  local o_lua = setmetatable({ s = "ok" }, { __tostring = function(t) return t.s end })
+  local function tc_ts(x) return tostring(x) end
+  local function tc_ts_v(...) return tostring(...) end
+  local function tc_p(t) return pairs(t) end
+  local function tc_ip(t) return ipairs(t) end
+  local t_arr = { 3, 5, 7 }
+  for i = 1, 160 do
+    assert(tc_ts(o_fast) == "table")
+    assert(tc_ts(o_c) == nil)
+    assert(tc_ts(o_lua) == "ok")
+    assert(tc_ts_v(o_fast) == "table")
+    assert(tc_ts_v(o_c) == nil)
+    local acc = 0
+    for k, v in tc_p(t_arr) do acc = acc + k * v end
+    for k, v in tc_ip(t_arr) do acc = acc + k * v end
+    assert(acc == 68)
+  end
+end
+
 print("CONFORMANCE_EDGE_CASES_OK")
