@@ -1,7 +1,7 @@
 [h1]StarveJIT[/h1]
 
 A high-performance engine replacement for [i]Don't Starve Together[/i] — dramatically higher frame rates, lower frame spikes, broad encrypted/giant mod compatibility, and drop-in LuaJIT plugin support.
-Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.2[/b]
+Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.3[/b]
 
 [h2]Performance Comparison[/h2]
 Sustained stress test: 1,504 persistent active entities on screen (781 invincible multi-faction fighting mobs, 50 continuously firing Houndius Shootius turrets, 38 powered Winona's Catapults, 375 active critters, and 50 Scaled Furnaces plus bushes/flowers — zero extinguishing, zero freezing, zero deaths). 10s warmup followed by 20s pure steady-state recording using the same probe script (median of 3 runs):
@@ -65,11 +65,12 @@ Sustained stress test: 1,504 persistent active entities on screen (781 invincibl
 [/tr]
 [/table]
 
+Test machine: [b]ASUS TUF Gaming A14 (2025 / Tianxuan Air 2025)[/b] | CPU: AMD Ryzen AI 9 HX 370 | RAM: 32 GB | GPU: NVIDIA GeForce RTX 4060 Laptop GPU (8 GB).
 Tested builds (all default settings): Vanilla DST (Build 765779), HyperCore Server v1.6.0-beta6 + HyperSmooth Pro v3.0.0, DontStarveLuaJIT2 v3.6.1, and StarveJIT v1.0.0.
 
 [h2]Compatibility[/h2]
 [list]
-[*]Supports encrypted, obfuscated, and giant content mods (such as [i]Tropical Experience[/i]) out of the box.
+[*]Supports encrypted, obfuscated, and giant content mods (such as [i]Island Adventures[/i] and [i]Tropical Experience[/i]) out of the box.
 [*]Drop-in client compatibility with popular DontStarveLuaJIT2 plugins — including Fast Loading, Chinese IME Compat, DST Animation Interpolation, and FmodLimit (off by default on dedicated servers; configurable via [b]STARVEJIT_DST_PLUGINS=0|1[/b]).
 [*][b]Not currently compatible (do not co-install):[/b] other native engines or DLL injectors, including [b]DontStarveLuaJIT2[/b], [b]HyperSmooth[/b] (Pure / Pro), and [b]HyperCore[/b] (disable their companion mods and remove leftover proxy DLLs such as [b]dinput8.dll[/b], [b]winmm.dll[/b], and [b]iphlpapi.dll[/b] from your DST [b]bin64/[/b] folder to avoid hook conflicts, frame drops, or crashes); as well as the [b]Stutter-Free Loading[/b] plugin (automatically skipped safely). Broader compatibility will be added gradually.
 [*]Same world generation and save format as Vanilla; safe to install or remove at any time.
@@ -91,6 +92,11 @@ Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, m
 Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md]docs/windows-crash-reporting.md[/url]
 
 [h2]Recent Updates[/h2]
+[b]v1.2.3[/b] — 2026-12-15
+[list]
+[*]Fixed Steam Workshop virtual-filesystem (VFS) script loading so mods like [i]Island Adventures[/i] that load Workshop scripts or save data via virtual paths run seamlessly on both Dedicated Servers and Windows Clients with zero performance overhead.
+[*]Restored native module-loader sandboxing and strengthened automated IR type-safety checks for long-running modded worlds.
+[/list]
 [b]v1.2.2[/b] — 2026-12-15
 [list]
 [*]Fixed intermittent crashes during world loading and multiplayer play when tracing native entity formatting, and added defensive stability guards with zero performance impact.
@@ -105,11 +111,6 @@ Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/d
 [list]
 [*]Added drop-in compatibility for popular DontStarveLuaJIT2 plugins on the client (including Fast Loading, Chinese IME Compat, DST Animation Interpolation, and FmodLimit) while keeping regular mod environments cleanly isolated and safely skipping incompatible plugins or worldgen threads (toggle via [b]STARVEJIT_DST_PLUGINS=0|1[/b]).
 [*]Fixed script-size load limits on giant content mods such as [i]Tropical Experience[/i] with zero overhead on normal mods.
-[/list]
-[b]v1.1.8[/b] — 2026-12-14
-[list]
-[*]Fixed hangs and high memory usage when loading encrypted mods such as Xuaner, as well as intermittent load failures in heavily modded setups (such as Info Card), further tightening parity with Vanilla DST's Lua 5.1 engine.
-[*]Improved dedicated server crash reporting by eliminating duplicate unexpected-exit reports after a Lua error triggers a normal shutdown.
 [/list]
 For earlier releases and full technical details, see [url=https://github.com/f1sherb0y/StarveJIT/blob/main/CHANGELOG.md]CHANGELOG.md[/url].
 

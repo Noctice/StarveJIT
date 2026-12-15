@@ -1,7 +1,7 @@
 [h1]StarveJIT[/h1]
 
 面向《饥荒联机版》的高性能优化引擎——显著提升帧率与稳定性，兼容主流加密模组、超大型模组与常见 LuaJIT 插件生态。
-适配版本：[b]DST Build 765779（64位）[/b]（Windows 客户端及自建房 / Linux & Steam Deck / Linux 专用服务器）｜当前版本：[b]v1.2.2[/b]
+适配版本：[b]DST Build 765779（64位）[/b]（Windows 客户端及自建房 / Linux & Steam Deck / Linux 专用服务器）｜当前版本：[b]v1.2.3[/b]
 
 [h2]性能对比[/h2]
 测试场景：同屏常驻 1,504 个持续活跃实体（781 只多阵营无敌混战生物、50 座持续开火的眼球炮塔、38 台供电运行的投石机、375 只高频移动生物、50 座龙蝇火炉及浆果丛/花丛；无灭火、无冰冻、零减员）。生成后预热 10 秒，连续采集 20 秒纯稳态数据，同脚本各测 3 轮取中位数：
@@ -65,11 +65,12 @@
 [/tr]
 [/table]
 
+测试平台：[b]天选 Air 2025（ASUS TUF Gaming A14）[/b]｜CPU：AMD Ryzen AI 9 HX 370｜内存：32 GB｜显卡：NVIDIA GeForce RTX 4060 Laptop GPU（8 GB）。
 对比版本：原版 DST（Build 765779）、HyperCore Server v1.6.0-beta6 + HyperSmooth Pro v3.0.0、DontStarveLuaJIT2 v3.6.1、StarveJIT v1.0.0（均为默认配置）。
 
 [h2]兼容性[/h2]
 [list]
-[*]兼容加密/混淆模组与超大型内容模组，无需额外开关；实测可正常运行《登仙》《能力勋章》《热带体验》《行为排队》《连锁采集》等模组。
+[*]兼容加密/混淆模组与超大型内容模组，无需额外开关；实测可正常运行《岛屿冒险》《登仙》《能力勋章》《热带体验》《行为排队》《连锁采集》等模组。
 [*]原生兼容常见 DontStarveLuaJIT2 插件生态，客户端即装即用《快速加载》《中文输入法兼容》《DST动画补帧》《FmodLimit》等热门插件（专用服默认关闭，可通过环境变量开关）。
 [*][b]暂不兼容（请勿混装）：[/b]其他底层引擎/帧率注入器，包括 [b]DontStarveLuaJIT2[/b]、[b]HyperSmooth[/b]（Pure / Pro）、[b]HyperCore[/b]（使用 StarveJIT 前请先关闭对应模组并删除游戏 [b]bin64/[/b] 目录残留的 [b]dinput8.dll[/b]、[b]winmm.dll[/b]、[b]iphlpapi.dll[/b] 等代理文件，混装易导致 Hook 冲突、掉帧或闪退）；以及依赖特定原生内存布局的插件 [b]《无卡顿加载》[/b]（会自动安全跳过）。后续会逐步兼容。
 [*]世界种子与存档格式和原版一致，随时安装或卸载不影响已有存档。
@@ -91,6 +92,11 @@
 详细说明与关闭方法：[url=https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md]docs/windows-crash-reporting.md[/url]
 
 [h2]更新日志[/h2]
+[b]v1.2.3[/b]　2026-12-15
+[list]
+[*]修复 Steam 创意工坊虚拟路径文件加载兼容问题：彻底解决《岛屿冒险》（Island Adventures）等通过虚拟路径读取脚本或数据的模组开服/进图报错，服务端与 Windows 客户端双端实测畅玩（保持原有性能不变）。
+[*]同步补齐原生模块加载沙盒与自动化类型校验，进一步巩固多模组长期运行稳定性。
+[/list]
 [b]v1.2.2[/b]　2026-12-15
 [list]
 [*]修复加载存档或联机游玩时因原生实体转换触发的偶发闪退，并加固边界校验（保持原有性能不变）。
@@ -105,11 +111,6 @@
 [list]
 [*]新增 DontStarveLuaJIT2 插件兼容支持：客户端开箱即用《快速加载》《中文输入法兼容》《DST动画补帧》《FmodLimit》等热门扩展插件，同时保持普通模组环境纯净隔离（世界生成自动跳过，不兼容插件自动安全跳过；可通过 [b]STARVEJIT_DST_PLUGINS=0|1[/b] 开关）。
 [*]修复超大型模组脚本过长导致的加载报错，彻底兼容《热带体验》等超大规模内容模组（常规脚本零额外开销）。
-[/list]
-[b]v1.1.8[/b]　2026-12-14
-[list]
-[*]修复《璇儿》等加密模组加载卡死与内存暴涨，以及《信息卡片》等加密模组在多模组环境下偶发加载失败的问题，进一步提升与原版游戏脚本行为的一致性。
-[*]优化专用服务器故障上报逻辑：脚本报错触发正常退出时不再重复发送异常退出报告。
 [/list]
 更早版本更新记录与详细技术说明请查看 [url=https://github.com/f1sherb0y/StarveJIT/blob/main/CHANGELOG.md]CHANGELOG.md[/url]。
 

@@ -12,7 +12,7 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-Current release: **v1.2.2** · Supported build: **DST Build 765779 (64-bit)** — Windows (Client & Self-Hosted), Linux / Steam Deck (Proton), and Linux Dedicated Servers.
+Current release: **v1.2.3** · Supported build: **DST Build 765779 (64-bit)** — Windows (Client & Self-Hosted), Linux / Steam Deck (Proton), and Linux Dedicated Servers.
 
 ## Performance Comparison
 
@@ -32,11 +32,13 @@ Sustained stress test with 1,504 persistent active entities on screen (781 invin
 | Client Avg FPS | 45.9 FPS | 36.8 FPS | 45.5 FPS | **49.3 FPS** |
 | Client P99 / Peak | 33.7 / 46.1 ms | 42.0 / 53.1 ms | 32.7 / 38.9 ms | **27.2 / 29.5 ms** |
 
+Test machine: **ASUS TUF Gaming A14 (2025 / Tianxuan Air 2025)** | CPU: AMD Ryzen AI 9 HX 370 | RAM: 32 GB | GPU: NVIDIA GeForce RTX 4060 Laptop GPU (8 GB).
+
 Tested builds (all default settings): Vanilla DST (Build 765779), HyperCore Server v1.6.0-beta6 + HyperSmooth Pro v3.0.0, DontStarveLuaJIT2 v3.6.1, and StarveJIT v1.0.0.
 
 ## Compatibility
 
-- **Encrypted & large mods**: Supports encrypted, obfuscated, and giant content mods (such as *Tropical Experience*) out of the box.
+- **Encrypted & large mods**: Supports encrypted, obfuscated, and giant content mods (such as *Island Adventures* and *Tropical Experience*) out of the box.
 - **DontStarveLuaJIT2 plugin compatibility**: Client-side drop-in support for popular DLJ2 plugins (such as *Fast Loading*, *Chinese IME Compat*, *DST Animation Interpolation*, and *FmodLimit*; off by default on dedicated servers, configurable via `STARVEJIT_DST_PLUGINS=0|1`).
 - **Saves & worldgen**: Same world generation and save format as Vanilla; safe to install or remove at any time.
 - **Client & self-hosted**: Client-only companion mod — teammates do not need to subscribe. A single install covers both the Client and Self-Hosted worlds (Master + Caves).

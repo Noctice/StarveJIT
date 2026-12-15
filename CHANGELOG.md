@@ -2,6 +2,18 @@
 
 All notable changes to **StarveJIT** will be documented in this file.
 
+## [1.2.3] - 2026-12-15
+
+Klei VFS parity fix for `dofile()`, `loadfile()`, and `package` (`STARVEJIT-3D` / `STARVEJIT-3F`) unlocking full Steam Workshop UGC compatibility with *Island Adventures* (`3435352667` + `1467214795`) and all VFS-loading mods, plus stricter IR operand-type verifier hardening for **Don't Starve Together Build `765779` (64-bit)**.
+
+- **Upgrade note**: Recommended for all users (essential for *Island Adventures* and any Steam Workshop UGC mod that calls `dofile()`/`loadfile()` or relies on Klei's VFS `package.loaders`). Quit DST and run the updated `install_windows.bat` (or `bash install_proton.sh` / `bash install_linux.sh --server`) to overwrite in place; no need to uninstall first.
+- **Klei VFS & Stdlib Sandbox Parity (`dst/sj_dst_bindings.{c,h}`, `dst/sj_dst_inject*.c`, `dst/sj_dst_win64_rvas.h`)**:
+  - **VFS `dofile()` & `loadfile()` Routing (`STARVEJIT-3D` / `STARVEJIT-3F`):** Routed `_G.dofile` and `_G.loadfile` through Klei's native VFS `luaL_loadfile` (via zero-upvalue `what=="C"` wrappers in `starvejit_dst_install_vfs_file_funcs`) across Linux Server, Win64 Client, and Win64 Server so Steam UGC virtual paths (`../mods/workshop-<id>/...`), `.zip` archives, and `unsafedata/` resolve identically to Vanilla DST while compiling loaded chunks through StarveJIT's hooked `lua_load` (zero hot-path overhead).
+  - **Native Klei `luaopen_package` & Preload Sync:** Restored Klei's native `luaopen_package` in `sj_dst_openlibs()` (fixing VFS `package.loaders[2]` lookup, `package.path`/`package.cpath`, and Klei's native DLL `package.loadlib` sandbox) and synchronized `package.preload -> _PRELOAD` via `starvejit_dst_sync_package_preload()` so internal StarveJIT modules (`starvejit.util`, `table.new`, `string.buffer`, etc.) remain available via `require()`.
+  - **Win64 Stdlib RVA Consolidation & Verification:** Consolidated all 6 stdlib RVAs (`luaopen_io`, `luaopen_os`, `luaopen_package`, `db_errorfb`, `lua_geterror`, `lual_loadfile`) into `dst/sj_dst_win64_rvas.h` with attach-time prologue verification (`verify-rvas` `828/828`, `0` errors) and added Section 6 VFS regression tests in `tests/dst/test_dst_bindings.c`. Verified end-to-end with *Island Adventures* (`3435352667` v1.0.83 + `1467214795` v1.0.66) in true Steam UGC virtual VFS layout across Linux Dedicated Server, Win64 Dedicated Server, and Win64 graphical Client (worldgen, boat sailing, ocean/shore shaders, HUD, save/reload — `0` errors).
+- **Zero-Release-Overhead Verifier Hardening (`vm/src/sj_ir_verify.h`, `vm/src/lj_record.c`, `vm/src/lj_ffrecord.c`)**:
+  - Added exhaustive operand-type checks across all 33 `IRFL_*` fields on `IR_FLOAD`/`IR_FREF`, `GG_State` offset bounds on `IR_FLOAD(REF_NIL, ofs)`, `IR_UREFO`/`IR_UREFC`/`IR_HREF`/`IR_NEWREF`/`IR_HREFK` operand checks (`#ifdef SJ_VERIFIER` only), `getcurrf()` frame-slot assertions (`lj_assertJ` only), and negative recall unit tests (`tests/c_api/test_verifiers_c.c` Cases F–J; `103,933` fuzzed traces verified with `0` failures and `0` false positives).
+
 ## [1.2.2] - 2026-12-15
 
 Critical Trace JIT `recff_metacall` stability fix (`STARVEJIT-4A` / `STARVEJIT-4B`), `DontStarveLuaJIT2` co-load protection, and Crash Reporter accuracy improvements for **Don't Starve Together Build `765779` (64-bit)**.

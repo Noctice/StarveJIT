@@ -15,7 +15,7 @@ end
 
 name = "StarveJIT"
 author = "f1sherb0y"
-version = "1.2.2"
+version = "1.2.3"
 forumthread = ""
 api_version = 10
 
@@ -33,7 +33,7 @@ icon_atlas = "modicon.xml"
 icon = "modicon.tex"
 
 description = T([[
-StarveJIT v1.2.2 — Performance engine for Don't Starve Together (Build 765779, 64-bit).
+StarveJIT v1.2.3 — Performance engine for Don't Starve Together (Build 765779, 64-bit).
 
 Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, mods, hardware, telemetry and Windows/Proton minidumps or Linux stacks on faults. These may include chat, personal data and memory fragments. Set STARVEJIT_REPORTS=0 to disable. On Proton use STARVEJIT_REPORTS=0 %command% in Steam Launch Options.
 
@@ -48,7 +48,7 @@ Setup:
 
 Source: https://github.com/f1sherb0y/StarveJIT
 ]], [[
-StarveJIT v1.2.2 —— 《饥荒联机版》（Build 765779，64位）性能优化引擎。
+StarveJIT v1.2.3 —— 《饥荒联机版》（Build 765779，64位）性能优化引擎。
 
 故障上报默认开启。游戏或专服发生故障时，向 Sentry 发送未经隐私过滤的日志、Lua 局部变量、模组、硬件、运行数据，以及 Windows / Proton 小型转储或 Linux 调用栈。可能包含聊天、个人信息和内存片段。关闭可设置 STARVEJIT_REPORTS=0，Proton 启动选项使用 STARVEJIT_REPORTS=0 %command%。
 
@@ -63,7 +63,7 @@ StarveJIT v1.2.2 —— 《饥荒联机版》（Build 765779，64位）性能优
 
 开源地址：https://github.com/f1sherb0y/StarveJIT
 ]], [[
-StarveJIT v1.2.2 —— 《饑荒聯機版》（Build 765779，64位元）效能最佳化引擎。
+StarveJIT v1.2.3 —— 《饑荒聯機版》（Build 765779，64位元）效能最佳化引擎。
 
 故障上報預設開啟。故障時向 Sentry 傳送未過濾的日誌、Lua 區域變數、模組、硬體、執行資料，以及 Windows / Proton 小型傾印或 Linux 呼叫堆疊，可能包含個人資訊。設定 STARVEJIT_REPORTS=0 關閉。Proton 啟動選項設為 STARVEJIT_REPORTS=0 %command%。
 
@@ -78,7 +78,7 @@ StarveJIT v1.2.2 —— 《饑荒聯機版》（Build 765779，64位元）效能
 
 開源位址：https://github.com/f1sherb0y/StarveJIT
 ]], [[
-StarveJIT v1.2.2 — Don't Starve Together (Build 765779, 64-bit) 성능 최적화 엔진.
+StarveJIT v1.2.3 — Don't Starve Together (Build 765779, 64-bit) 성능 최적화 엔진.
 
 오류 보고는 기본적으로 활성화됩니다. 오류 발생 시 필터링하지 않은 로그, Lua 지역 변수, 모드, 하드웨어, 실행 정보 및 Windows / Proton 미니덤프 또는 Linux 호출 스택을 Sentry에 보냅니다. 개인정보가 포함될 수 있습니다. 끄려면 STARVEJIT_REPORTS=0을 설정하세요. Proton 시작 옵션은 STARVEJIT_REPORTS=0 %command%입니다.
 

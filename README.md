@@ -12,7 +12,7 @@
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
-当前版本：**v1.2.2** · 适配版本：**DST Build 765779（64 位）** — Windows（客户端及自建房）/ Linux & Steam Deck（Proton）/ Linux 专用服务器。
+当前版本：**v1.2.3** · 适配版本：**DST Build 765779（64 位）** — Windows（客户端及自建房）/ Linux & Steam Deck（Proton）/ Linux 专用服务器。
 
 ## 性能对比
 
@@ -32,11 +32,13 @@
 | 客户端平均帧率 | 45.9 FPS | 36.8 FPS | 45.5 FPS | **49.3 FPS** |
 | 客户端 P99 / 峰值耗时 | 33.7 / 46.1 ms | 42.0 / 53.1 ms | 32.7 / 38.9 ms | **27.2 / 29.5 ms** |
 
+测试平台：**天选 Air 2025（ASUS TUF Gaming A14）**｜CPU：AMD Ryzen AI 9 HX 370｜内存：32 GB｜显卡：NVIDIA GeForce RTX 4060 Laptop GPU（8 GB）。
+
 对比版本：原版 DST（Build 765779）、HyperCore Server v1.6.0-beta6 + HyperSmooth Pro v3.0.0、DontStarveLuaJIT2 v3.6.1、StarveJIT v1.0.0（均为默认配置）。
 
 ## 兼容性
 
-- **加密与大型模组**：无需额外配置即可加载加密/混淆模组与超大型模组，实测可正常运行《登仙》《能力勋章》《热带体验》《行为排队》《连锁采集》等模组。
+- **加密与大型模组**：无需额外配置即可加载加密/混淆模组与超大型模组，实测可正常运行《岛屿冒险》《登仙》《能力勋章》《热带体验》《行为排队》《连锁采集》等模组。
 - **DontStarveLuaJIT2 插件生态兼容**：客户端默认支持常见 LuaJIT 插件（如《快速加载》《中文输入法兼容》《DST动画补帧》《FmodLimit》等，专服默认关闭；可通过 `STARVEJIT_DST_PLUGINS=0|1` 控制）。
 - **存档与世界生成**：与原版保持一致，随时安装或卸载均不影响已有存档。
 - **联机与自建房**：纯客户端伴生模组，队友无需订阅；单次安装同时加速客户端与本地自建房（地上 + 洞穴）。
