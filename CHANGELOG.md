@@ -2,6 +2,19 @@
 
 All notable changes to **StarveJIT** will be documented in this file.
 
+## [1.2.1] - 2026-12-15
+
+Zero-regression VM throughput, GC pause-spike reduction, C-API/Direct-Bridge acceleration, and 5 new compile/runtime verifier upgrades for **Don't Starve Together Build `765779` (64-bit)**.
+
+- **Upgrade note**: Recommended for all users — delivers faster late-game combat/megabase simulation, faster burst spawns, and up to `-42%` lower GC major/atomic frame spikes with zero regressions. Quit DST and run the updated `install_windows.bat` (or `bash install_proton.sh` / `bash install_linux.sh --server`) to overwrite in place; no need to uninstall first.
+- **VM Execution, GC Pause & Trace Engine Optimizations (`vm/src/`, `dst/`)**:
+  - **Incremental GC Trace-Tree Marking (`#5a`, `vm/src/lj_gc.c`):** Added incremental `GCStrmark` phase with bounded work hops (`64`) and safe evicted-trace white re-marking, cutting `GC:major` max spikes up to **`-42%`** (`12.26 -> 7.14 ms`) and `GC:atomic` max spikes **`-13% to -20%`** across heavy combat and megabase worlds.
+  - **Tier-1 Method JIT & Trace Tiering Refinements (`#1b/#1c`, `#8`, `vm/src/lj_mjit.c`, `lj_trace.c`, `lj_record.c`):** Added surgical `trace_hotside` auto-demotion for thrashing `BC_JFUNCF` roots, guarded `BC_CALL` `cut_lim=1500` / `maxrec=1650` / `side_lim=320` with `>= 2 ms` cold-burst deferral (eliminating `TRACEOV` aborts), 256-slot Luna `MJIT_DCACHE`, inline `LOOP_T2`, zero-push `STUB_TAILCALL_REC`, `rax_slot` carry, and compact `e_branch8` inline `TGETS`/`TSETS` ICs with `has_loop`-gated `cold_buf` outlining.
+  - **Trace IR & OOP Fast-Path Slimming (`#3`, `#4`, `vm/src/lj_record.c`, `lj_opt_mem.c`, `lj_ircall.h`):** Enabled `CCI_NOFPRCLOBBER` under `LJ_HASFFI=1`, tightened `IR_CALLXS` alias precision (`SJ_CALLXS_SENTINEL` / `sj_callxs_xmem_lim`), added fused boolean `TEST` lowering, and slimmed OOP instance/metatable IR guards (`U8` `FBSLOT`, constant-MT elision, per-key `IRFL_STR_HASHALG` guard).
+  - **Closure Sinking, C-API & `FindEntities` Direct-Bridge (`#7c`, `#9`, `vm/src/lj_opt_sink.c`, `lj_api.c`, `lj_tab.c`, `dst/sj_dst_opt_*.c`):** Added 0-byte closure/upvalue allocation sinking, faster `lua_rawseti`/`lua_rawgeti` & `clearapart` `memset`, and table-returning (`SJ_DRET_TAB`) Direct-Bridge bindings for `Sim:FindEntities` and `Sim:FindEntities_Registered` on both Linux (`270` bindings) and Win64 (`252` bindings).
+- **Strengthened Automated Verification Suite (`vm/src/sj_*_verify.h`, `tests/`, `Makefile`, `.github/`)**:
+  - Added 5 zero-release-overhead verifiers (`nm=0` & `strings=0` verified on all release & PGO artifacts): `#ifdef SJ_VERIFIER` GC invariant checker (`sj_gc_verify.h`), IR SSA/alias/guard verifier (`sj_ir_verify.h`), bytecode/prototype verifier (`sj_bc_verify.h`) + 18-case malformed bytecode negative suite, expanded differential fuzzer + 3-way FFI oracle (`tests/fuzz/diff_fuzz.py`), and ASan+UBSan+LSan sanitizer gate (`make verify-san`).
+
 ## [1.2.0] - 2026-12-15
 
 `DontStarveLuaJIT2` 3.6.x plugin ecosystem compatibility (Layer 1 + Layer 2), DST Lua 5.1 long-jump parity for giant mods (`STARVEJIT-3Z`), and Verifier #3 strict hardening for **Don't Starve Together Build `765779` (64-bit)**.

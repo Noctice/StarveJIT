@@ -8583,6 +8583,7 @@ int sj_dst_opt_win64_server_register_direct(lua_State *L)
 #endif
   };
   size_t i, n = sizeof(specs) / sizeof(specs[0]);
+  size_t total = n;
   int count = 0;
 
   /* Purge stale Lua/GC caches on every newly created lua_State (ABA safety). */
@@ -8662,6 +8663,7 @@ int sj_dst_opt_win64_server_register_direct(lua_State *L)
     const SjWin64LunaClassRva *sim_lc = &g_srv_rvas->luna[SJ_WIN64_LUNA_SIM];
     sj_srv_warm_lua_caches(L);
     if (g_srv_direct_findent_ok && sim_lc->thunk_rva && sim_lc->reg_table_rva) {
+      total++;
       uintptr_t reg_rva = sj_win64_find_luna_reg_rva(g_srv_base, sim_lc->reg_table_rva, "FindEntities");
       if (reg_rva) {
         SJDirectCFuncDesc d;
@@ -8694,6 +8696,7 @@ int sj_dst_opt_win64_server_register_direct(lua_State *L)
       }
     }
     if (g_srv_direct_findent_reg_ok && sim_lc->thunk_rva && sim_lc->reg_table_rva) {
+      total++;
       uintptr_t reg_rva = sj_win64_find_luna_reg_rva(g_srv_base, sim_lc->reg_table_rva, "FindEntities_Registered");
       if (reg_rva) {
         SJDirectCFuncDesc d;
@@ -8728,7 +8731,7 @@ int sj_dst_opt_win64_server_register_direct(lua_State *L)
   if (count > 0 && !g_srv_direct_logged && g_srv_log) {
     g_srv_direct_logged = 1;
     g_srv_log("%s Direct-Bridge (Win64): registered %d/%zu verified C++ leaf intrinsics (Opt 64A guarded)",
-              g_srv_rvas->is_client ? "Client" : "Server", count, n);
+              g_srv_rvas->is_client ? "Client" : "Server", count, total);
   }
   return count;
 #else
