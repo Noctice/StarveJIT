@@ -214,6 +214,30 @@ static void sj_plugin_log_cb(const char *msg)
   sj_log("%s", msg);
 }
 
+static volatile LONG g_coload_luajit2_warned = 0;
+
+/* Cold-path-only check for co-loaded DontStarveLuaJIT2 (Injector.dll /
+   frida-gum.dll). Never called on any Lua/JIT hot path. */
+static const char *sj_detect_coloaded_luajit2(void)
+{
+  if (GetModuleHandleA("Injector.dll") != NULL)
+    return "Injector.dll";
+  if (GetModuleHandleA("frida-gum.dll") != NULL)
+    return "frida-gum.dll";
+  return NULL;
+}
+
+static void sj_warn_if_coloaded_luajit2(const char *phase)
+{
+  const char *mod = sj_detect_coloaded_luajit2();
+  if (mod && InterlockedCompareExchange(&g_coload_luajit2_warned, 1, 0) == 0) {
+    sj_log("WARNING: co-loaded DontStarveLuaJIT2 detected (%s at %s) — "
+           "running two LuaJIT injectors in the same process is unsupported; "
+           "skipping StarveJIT plugin_main.lua dispatch to avoid double-executing plugins",
+           mod, phase);
+  }
+}
+
 static int sj_env_is_true(const char *name)
 {
   const char *v = getenv(name);
@@ -530,6 +554,7 @@ static void sj_dst_openlibs(lua_State *L)
   lua_pushliteral(L, LUA_OSLIBNAME);
   lua_call(L, 1, 0);
 
+  sj_warn_if_coloaded_luajit2("openlibs");
   sj_dst_plugins_init(L, g_profile ? g_profile->is_client : 0, sj_plugin_log_cb);
 
   if (jit_env && strcmp(jit_env, "0") == 0) {
@@ -1060,6 +1085,7 @@ static void starvejit_dst_inject_init(void)
     sj_log("Injected into %s: %zu Lua 5.1 C API entrypoints redirected -> StarveJIT (JIT=%s)",
            prof->name, nhooks, jit_on ? "ON" : "OFF");
   }
+  sj_warn_if_coloaded_luajit2("attach");
 
   /* 5. Install Win64 DST unified C++ engine optimizations FIRST (client & server),
         then client-only render & network-pacing hooks (Opt 3 / Opt 7 / Opt 8) SECOND. */

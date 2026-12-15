@@ -56,6 +56,9 @@
 #include "luajit.h"
 #include "sj_dst_plugins.h"
 
+/* Test-only co-load probe exported by dst/sj_dst_plugins.c */
+extern void sj_dst_plugins_set_test_coload_probe(const char *(*fn)(void));
+
 /* Captured plugin log buffer for asserting warning/skip messages. */
 static char g_log_buf[65536];
 static size_t g_log_len = 0;
@@ -331,6 +334,119 @@ static void assert_stealth_invariants(lua_State *L)
     "local ok_bad, err_bad = pcall(function() return require({}) end)\n"
     "assert(not ok_bad and tostring(err_bad):find(\"to 'require'\", 1, true), 'bad-arg error name wrong: ' .. tostring(err_bad))\n"
   );
+}
+
+static const char *g_mock_coload_mod = NULL;
+
+static const char *test_coload_probe(void)
+{
+  return g_mock_coload_mod;
+}
+
+static size_t count_substr(const char *hay, const char *needle)
+{
+  size_t cnt = 0, nlen = strlen(needle);
+  const char *p = hay;
+  if (nlen == 0) return 0;
+  while ((p = strstr(p, needle)) != NULL) {
+    cnt++;
+    p += nlen;
+  }
+  return cnt;
+}
+
+static void test_coload_luajit2_skip(void)
+{
+  /* 1. Co-load present at sj_dst_plugins_init (Injector.dll): skip plugin host & log warning. */
+  g_mock_coload_mod = "Injector.dll";
+  sj_dst_plugins_set_test_coload_probe(test_coload_probe);
+  reset_log();
+  {
+    lua_State *Lc = new_dst_like_state(1);
+    assert(strstr(g_log_buf, "co-loaded DontStarveLuaJIT2 detected (Injector.dll)") != NULL);
+    must_dostring(Lc,
+      "EXEC_ORDER = {}\n"
+      "package.preload['mods'] = function()\n"
+      "  ModManager = { mods = {}, failedmods = {}, worldgen = false }\n"
+      "  function ModManager:LoadMods()\n"
+      "    self.mods = { { modname = 'after_crash' } }\n"
+      "  end\n"
+      "end\n"
+      "require('mods')\n"
+      "ModManager:LoadMods()\n"
+      "assert(#EXEC_ORDER == 0, 'Co-loaded Injector.dll must skip plugin_main.lua!')\n"
+      "assert(_G.ffi == nil and package.loaded.ffi == nil)\n"
+    );
+    lua_close(Lc);
+  }
+
+  /* 2. Co-load present at sj_dst_plugins_init (frida-gum.dll): also skip & log. */
+  g_mock_coload_mod = "frida-gum.dll";
+  reset_log();
+  {
+    lua_State *Lf = new_dst_like_state(1);
+    assert(strstr(g_log_buf, "co-loaded DontStarveLuaJIT2 detected (frida-gum.dll)") != NULL);
+    must_dostring(Lf,
+      "EXEC_ORDER = {}\n"
+      "package.preload['mods'] = function()\n"
+      "  ModManager = { mods = {}, failedmods = {}, worldgen = false }\n"
+      "  function ModManager:LoadMods()\n"
+      "    self.mods = { { modname = 'after_crash' } }\n"
+      "  end\n"
+      "end\n"
+      "require('mods')\n"
+      "ModManager:LoadMods()\n"
+      "assert(#EXEC_ORDER == 0, 'Co-loaded frida-gum.dll must skip plugin_main.lua!')\n"
+    );
+    lua_close(Lf);
+  }
+
+  /* 3. Late co-load arriving AFTER sj_dst_plugins_init: dispatch skips & warns once per lua_State. */
+  g_mock_coload_mod = NULL;
+  reset_log();
+  {
+    lua_State *Ll = new_dst_like_state(1);
+    assert(strstr(g_log_buf, "co-loaded DontStarveLuaJIT2") == NULL);
+    g_mock_coload_mod = "Injector.dll";
+    must_dostring(Ll,
+      "EXEC_ORDER = {}\n"
+      "package.preload['mods'] = function()\n"
+      "  ModManager = { mods = {}, failedmods = {}, worldgen = false }\n"
+      "  function ModManager:LoadMods()\n"
+      "    self.mods = { { modname = 'after_crash' } }\n"
+      "  end\n"
+      "end\n"
+      "require('mods')\n"
+      "ModManager:LoadMods()\n"
+      "ModManager:LoadMods()\n"
+      "assert(#EXEC_ORDER == 0, 'Late co-load must skip plugin_main.lua dispatch!')\n"
+      "assert(_G.ffi == nil and package.loaded.ffi == nil)\n"
+    );
+    assert(count_substr(g_log_buf, "skipping plugin_main.lua dispatch") == 1);
+    lua_close(Ll);
+  }
+
+  /* 4. Clearing probe restores normal standalone Layer 1+2 plugin execution. */
+  g_mock_coload_mod = NULL;
+  sj_dst_plugins_set_test_coload_probe(NULL);
+  reset_log();
+  {
+    lua_State *Ls = new_dst_like_state(1);
+    must_dostring(Ls,
+      "EXEC_ORDER = {}\n"
+      "package.preload['mods'] = function()\n"
+      "  ModManager = { mods = {}, failedmods = {}, worldgen = false }\n"
+      "  function ModManager:LoadMods()\n"
+      "    self.mods = { { modname = 'after_crash' } }\n"
+      "  end\n"
+      "end\n"
+      "require('mods')\n"
+      "ModManager:LoadMods()\n"
+      "assert(#EXEC_ORDER == 1 and EXEC_ORDER[1] == 'after_crash')\n"
+    );
+    assert(strstr(g_log_buf, "co-loaded DontStarveLuaJIT2") == NULL);
+    lua_close(Ls);
+  }
 }
 
 static void run_suite(const char *root)
@@ -932,6 +1048,7 @@ static void run_suite(const char *root)
   }
   unset_env_var("STARVEJIT_DST_PLUGINS");
 
+  test_coload_luajit2_skip();
   sj_dst_plugins_set_test_paths(NULL, NULL, NULL);
 }
 

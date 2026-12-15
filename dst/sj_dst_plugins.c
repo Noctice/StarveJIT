@@ -51,6 +51,31 @@ static char g_test_game_root[SJ_PATH_MAX] = { 0 };
 static char g_test_ugc_dir[SJ_PATH_MAX] = { 0 };
 static char g_test_workshop_dir[SJ_PATH_MAX] = { 0 };
 
+/* Test-only co-load probe override (NULL = use real Win32 GetModuleHandleA). */
+typedef const char *(*sj_dst_plugins_coload_probe_fn)(void);
+static sj_dst_plugins_coload_probe_fn g_test_coload_probe = NULL;
+
+/* Cold-path-only detection of co-loaded DontStarveLuaJIT2 (Injector.dll /
+** frida-gum.dll). Invoked only during per-lua_State init/dispatch (never on
+** hot paths) so plugins like bbgoat.dst_fastloading are not double-executed. */
+static const char *sj_plugins_detect_coload(void)
+{
+  if (g_test_coload_probe)
+    return g_test_coload_probe();
+#if defined(_WIN32)
+  if (GetModuleHandleA("Injector.dll") != NULL)
+    return "Injector.dll";
+  if (GetModuleHandleA("frida-gum.dll") != NULL)
+    return "frida-gum.dll";
+#endif
+  return NULL;
+}
+
+void sj_dst_plugins_set_test_coload_probe(sj_dst_plugins_coload_probe_fn fn)
+{
+  g_test_coload_probe = fn;
+}
+
 /* --- Environment Policy -------------------------------------------------- */
 
 static int sj_strcasecmp_ascii(const char *a, const char *b)
@@ -2796,6 +2821,26 @@ int sj_dst_plugins_dispatch_mods(lua_State *L, int mods_idx)
   state_idx = lua_gettop(L);
   log_fn = sj_state_get_log_fn(L, state_idx);
 
+  /* Cold-path guard against DontStarveLuaJIT2 loaded after sj_dst_plugins_init
+  ** (e.g. via late dinput8.dll/winmm.dll attachment): skip plugin_main.lua
+  ** dispatch so plugins are never double-executed on the same lua_State. */
+  {
+    const char *coload = sj_plugins_detect_coload();
+    if (coload) {
+      lua_getfield(L, state_idx, "coload_warned");
+      if (!lua_toboolean(L, -1)) {
+        lua_pop(L, 1);
+        lua_pushboolean(L, 1);
+        lua_setfield(L, state_idx, "coload_warned");
+        sj_plog(log_fn, "co-loaded DontStarveLuaJIT2 detected (%s); skipping plugin_main.lua dispatch to avoid double-executing plugins", coload);
+      } else {
+        lua_pop(L, 1);
+      }
+      lua_pop(L, 1); /* state_idx */
+      return 0;
+    }
+  }
+
   n_mods = (int)lua_objlen(L, mods_idx);
   if (n_mods <= 0) {
     lua_pop(L, 1);
@@ -3210,6 +3255,15 @@ void sj_dst_plugins_init(lua_State *L, int is_client, sj_dst_plugin_log_fn log_f
   if (!L) return;
   if (!sj_dst_plugins_is_enabled(is_client)) {
     return;
+  }
+  /* Cold-path co-load check: if DontStarveLuaJIT2 is already loaded in this
+  ** process, skip StarveJIT's plugin host so plugins are not double-executed. */
+  {
+    const char *coload = sj_plugins_detect_coload();
+    if (coload) {
+      sj_plog(log_fn, "co-loaded DontStarveLuaJIT2 detected (%s); skipping StarveJIT plugin host to avoid double-executing plugins", coload);
+      return;
+    }
   }
   luaL_checkstack(L, 16, "plugin init");
 
