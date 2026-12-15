@@ -1,8 +1,8 @@
--- Conformance & regression tests for Items #7a, #7b, #7c:
---   #7a: Graceful side-trace cut before TRACEOV / SNAPOV
---   #7b: Small ipairs inline unrolling (BC_ITERL & BC_JITERL) + pairs asize<=12
---   #7c: Ephemeral closure & upvalue sinking (zero-alloc, unsink, replay,
---        mutable upvalues, setfenv, escapes, nested closures)
+-- Conformance & regression tests for Trace/C-API optimizations (#7c) & iterators:
+--   1. Heavy side-trace branch correctness
+--   2. Small ipairs (BC_ITERL & BC_JITERL) + pairs correctness
+--   3. #7c: Ephemeral closure & upvalue sinking (zero-alloc, unsink, replay,
+--           mutable upvalues, setfenv, escapes, nested closures, GC OBAR)
 
 -- =========================================================================
 -- 1. #7a: Long side-trace branch that would otherwise hit TRACEOV / SNAPOV

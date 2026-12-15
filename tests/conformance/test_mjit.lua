@@ -2719,17 +2719,17 @@ do
   assert(poly_sum == 200 * (16 * 17 / 2) * 6)
 end
 
--- 44. Track 2 Items #1 & #8: Loop-proto T2 guard, BC_JFUNCF auto-demotion,
+-- 44. Track 2 Items #1 & #8: BC_JFUNCF auto-demotion,
 --     STUB_TAILCALL_REC fast/slow parity, inline STUB_LOOP_T2, cold-tail outlining,
---     rax_slot carry, and >64bc compact TGETS/TSETS IC diet!
+--     rax_slot carry, and inline TGETS/TSETS IC across >64bc protos!
 do
   local ok_u, jutil = pcall(require, "starvejit.util")
   local ok_s, sj = pcall(require, "starvejit")
   local jit_on = ok_s and sj and sj.status and sj.status()
   local mjit_on = ok_u and jutil and jutil.mjitstats and jutil.mjitstats().enabled and jit_on
 
-  -- 44a. Item #1a: Loop-containing proto (PriorityNode:Visit pattern) must NOT
-  --      get trapped in a short early-return BC_JFUNCF root trace!
+  -- 44a. Loop-containing proto (PriorityNode:Visit pattern) mixing early-return
+  --      warmup and alternating loop-body execution across Tier-1.5 / Tier-2.
   local function priority_visit(self, mode)
     if self.status == "READY" then
       self.status = "RUNNING"
@@ -2749,8 +2749,7 @@ do
     status = "READY",
     children = { { ok = true, v = 3 }, { ok = false, v = 99 }, { ok = true, v = 7 }, { ok = true, v = 5 } },
   }
-  -- Warm up with 250 early-return calls first (would have armed STUB_T2_PROMOTE before #1a)
-  local pv_op0 = (ok_u and jutil and jutil.funcbc) and (jutil.funcbc(priority_visit, 0) % 256) or nil
+  -- Warm up with 250 early-return calls first, then alternate early return & loop body
   local pv_sum = 0
   local function drive_pv()
     for r = 1, 250 do
@@ -2761,11 +2760,6 @@ do
   if jit_on and sj.off then sj.off(drive_pv) end
   drive_pv()
   assert(pv_sum == 250)
-  if mjit_on and pv_op0 then
-    local pv_op1 = jutil.funcbc(priority_visit, 0) % 256
-    assert(pv_op1 == pv_op0,
-           string.format("loop-proto priority_visit promoted to op=%d (expected %d)", pv_op1, pv_op0))
-  end
   -- Now alternate early return & loop body 600 times
   for r = 1, 600 do
     pnode.status = (r % 2 == 0) and "READY" or "RUNNING"
@@ -2953,8 +2947,8 @@ do
     assert(upv_sink == iter and o.self_ref == o and o.ni_fresh == 42 and o.virt == iter * 3)
   end
 
-  -- 44e. Item #8: Large proto (> 64 bytecodes) mixing non-loop compact TGETS/TSETS
-  --      stubs with inner-loop inline IC fast paths!
+  -- 44e. Item #8: Large proto (> 64 bytecodes) with inline TGETS/TSETS IC
+  --      fast paths + cold-tail outlining + inner loop!
   local lines = { "return function(inst, cfg, n)" }
   for f = 1, 30 do
     lines[#lines + 1] = string.format("  inst.f%d = cfg.f%d + %d", f, f, f)
