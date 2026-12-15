@@ -2,6 +2,20 @@
 
 All notable changes to **StarveJIT** will be documented in this file.
 
+## [1.2.2] - 2026-12-15
+
+Critical Trace JIT `recff_metacall` stability fix (`STARVEJIT-4A` / `STARVEJIT-4B`), `DontStarveLuaJIT2` co-load protection, and Crash Reporter accuracy improvements for **Don't Starve Together Build `765779` (64-bit)**.
+
+- **Upgrade note**: Recommended for all users — fixes rare Trace JIT crashes when tracing C/fast `__tostring`/`__pairs`/`__ipairs` metamethods (such as DST userdata entities during world loading) with zero performance overhead. Quit DST and run the updated `install_windows.bat` (or `bash install_proton.sh` / `bash install_linux.sh --server`) to overwrite in place; no need to uninstall first.
+- **VM Trace Recorder Stability (`vm/src/lj_record.{h,c}`, `vm/src/lj_ffrecord.c`)**:
+  - **In-place `recff_metacall_cp` tail-call frame collapse (`STARVEJIT-4A` & `STARVEJIT-4B`):** Split `lj_record_tailcall()` into `lj_record_tailcall()` (`preserve_c_frame=1` for `BC_CALLT`/`BC_CALLMT`) and `lj_record_ff_tailcall()` (`preserve_c_frame=0` for `recff_metacall_cp`), matching `vm_call_tail` in the interpreter and eliminating the phantom frame (`framedepth +1`, `baseslot +2`) previously pushed when tracing `tostring()`/`pairs()`/`ipairs()` on C/fast metamethods (e.g. DST userdata `__tostring` during `PopulateWorld`). Fixes both `canonicalize_slots` `0xffffffff` underflow crashes (`lj_record_stop`) and shifted `L->base`/`KBASE` side-exit crashes (`lj_BC_GGET`) with zero hot-path instructions added.
+  - **Defensive Recorder Guards:** Fixed `LJ_FR2=1` off-by-one guards in `recff_c()` and `lj_ffrecord_mjitcall()`, added zero-cost release bounds guards before `baseslot` decrements in `lj_record_ret()` and `canonicalize_slots()`, and cleared stale `TREF_FRAME` slots above `J->maxslot` after `record_tailcall()` `memmove`. Added `tests/conformance/test_metacall_tailcall.lua`, `test_edge_cases.lua` Section 13, and `diff_fuzz.py` Generator 27.
+- **Plugin Co-Load Protection (`dst/sj_dst_inject_win64.c`, `dst/sj_dst_plugins.c`)**:
+  - Added cold-path-only detection for co-loaded `DontStarveLuaJIT2` (`Injector.dll` / `frida-gum.dll`), logging a single warning in `starvejit.log` and skipping StarveJIT's `plugin_main.lua` dispatch so native plugins (e.g. *Fast Loading*) are never double-executed on the same `lua_State`.
+- **Crash Reporter Accuracy (`dst/reporter/`)**:
+  - Fixed reversed `LUA ERROR stack traceback:` log parsing by requiring a matching timestamp before adopting the prior line and capturing unstamped post-header error lines (`STARVEJIT-48/49/4E/4F/4G/4J/4K`).
+  - Excluded no-dump external `TerminateProcess(-1)` (`0xffffffff`) from `fatal NativeCrash` classification (`STARVEJIT-50/51`), eliminated `inCaseOfPanic` and *Insight* `Text:` duplicate LuaError splits (`STARVEJIT-4N/4P`, `STARVEJIT-4C/4D`), and surfaced `iphlpapi.dll` / `Injector.dll` / `frida-gum.dll` in `third_party_dlls`.
+
 ## [1.2.1] - 2026-12-15
 
 Zero-regression VM throughput, GC pause-spike reduction, C-API/Direct-Bridge acceleration, and 5 new compile/runtime verifier upgrades for **Don't Starve Together Build `765779` (64-bit)**.

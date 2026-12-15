@@ -32,7 +32,7 @@
 #include "sj_dst_plugins.h"
 
 #ifndef SJ_ENGINE_VERSION
-#define SJ_ENGINE_VERSION "1.2.1"
+#define SJ_ENGINE_VERSION "1.2.2"
 #endif
 
 #define SJ_PATH_MAX        4096

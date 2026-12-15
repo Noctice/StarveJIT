@@ -1,7 +1,7 @@
 [h1]StarveJIT[/h1]
 
 A high-performance engine replacement for [i]Don't Starve Together[/i] — dramatically higher frame rates, lower frame spikes, broad encrypted/giant mod compatibility, and drop-in LuaJIT plugin support.
-Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.1[/b]
+Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.2[/b]
 
 [h2]Performance Comparison[/h2]
 Sustained stress test: 1,504 persistent active entities on screen (781 invincible multi-faction fighting mobs, 50 continuously firing Houndius Shootius turrets, 38 powered Winona's Catapults, 375 active critters, and 50 Scaled Furnaces plus bushes/flowers — zero extinguishing, zero freezing, zero deaths). 10s warmup followed by 20s pure steady-state recording using the same probe script (median of 3 runs):
@@ -90,6 +90,11 @@ Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, m
 Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md]docs/windows-crash-reporting.md[/url]
 
 [h2]Recent Updates[/h2]
+[b]v1.2.2[/b] — 2026-12-15
+[list]
+[*]Fixed intermittent crashes during world loading and multiplayer play when tracing native entity formatting, and added defensive stability guards with zero performance impact.
+[*]Added co-load protection to warn and prevent duplicate plugin execution when another LuaJIT injector is installed alongside StarveJIT, plus cleaner crash-report grouping and deduplication.
+[/list]
 [b]v1.2.1[/b] — 2026-12-15
 [list]
 [*]Further optimized VM hot-path compilation, garbage collection, and entity-query fast paths: cuts worst-case GC pause spikes by up to 42% and improves frame pacing and burst-spawn speed in late-game combat and megabase worlds.
@@ -104,11 +109,6 @@ Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/d
 [list]
 [*]Fixed hangs and high memory usage when loading encrypted mods such as Xuaner, as well as intermittent load failures in heavily modded setups (such as Info Card), further tightening parity with Vanilla DST's Lua 5.1 engine.
 [*]Improved dedicated server crash reporting by eliminating duplicate unexpected-exit reports after a Lua error triggers a normal shutdown.
-[/list]
-[b]v1.1.7[/b] — 2026-12-14
-[list]
-[*]Fixed intermittent crashes and unexpected mod errors (including healthbar and UI mods) during long or heavily modded play.
-[*]Fixed Windows haunted-animation glitches and improved stability for entity rotation, multiplayer sync, and mod callbacks without sacrificing speed.
 [/list]
 For earlier releases and full technical details, see [url=https://github.com/f1sherb0y/StarveJIT/blob/main/CHANGELOG.md]CHANGELOG.md[/url].
 

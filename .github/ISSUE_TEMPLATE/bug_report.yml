@@ -18,7 +18,7 @@ body:
     id: versions
     attributes:
       label: StarveJIT & DST Build Version / 版本信息
-      placeholder: "StarveJIT v1.2.1 / DST build 765779"
+      placeholder: "StarveJIT v1.2.2 / DST build 765779"
     validations:
       required: true
   - type: textarea
