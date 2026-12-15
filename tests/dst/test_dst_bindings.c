@@ -126,6 +126,89 @@ static int mock_has_error(lua_State *L)
   return 1;
 }
 
+/* Mock Klei VFS luaL_loadfile (mirrors DST's VFS lookup + hashbang/bytecode
+   blocking + hooked lua_load chunk loading for virtual Steam UGC paths). */
+static int g_mock_vfs_calls = 0;
+static int g_mock_vfs_nil_calls = 0;
+
+static int mock_klei_vfs_loadfile(lua_State *L, const char *filename)
+{
+  typedef struct VfsEntry {
+    const char *path;
+    const char *content;
+  } VfsEntry;
+  static const VfsEntry entries[] = {
+    {
+      "../mods/workshop-3435352667/main/ia_preparedfoods.lua",
+      "return { tropical_bouillabaisse = true, surfnturf = 42 }\n"
+    },
+    {
+      "../mods/workshop-3435352667/main/ia_multret.lua",
+      "return 'alpha', nil, 99, 'omega'\n"
+    },
+    {
+      "../mods/workshop-3435352667/main/ia_empty.lua",
+      "local _ = 1\n"
+    },
+    {
+      "../mods/workshop-3435352667/main/ia_nested_a.lua",
+      "local b = dofile('../mods/workshop-3435352667/main/ia_nested_b.lua')\n"
+      "return 'A:' .. b\n"
+    },
+    {
+      "../mods/workshop-3435352667/main/ia_nested_b.lua",
+      "return 'B_OK'\n"
+    },
+    {
+      "unsafedata/ia_cache.txt",
+      "return { cached = 'unsafedata_ok' }\n"
+    },
+    {
+      "../mods/workshop-3435352667/main/ia_syntax_err.lua",
+      "local broken = ((\n"
+    },
+    {
+      "../mods/workshop-3435352667/main/ia_runtime_err.lua",
+      "error('VFS_RUNTIME_BOOM')\n"
+    },
+    {
+      "../mods/workshop-3435352667/main/ia_compiled.luac",
+      "\x1bLuaQ_blocked"
+    },
+    {
+      "../mods/workshop-3435352667/main/ia_hashbang.lua",
+      "#!/usr/bin/env lua\nreturn 1\n"
+    },
+    { NULL, NULL }
+  };
+  const VfsEntry *e;
+  char chunkname[256];
+
+  g_mock_vfs_calls++;
+  if (filename == NULL) {
+    g_mock_vfs_nil_calls++;
+    return luaL_loadbuffer(L, "return 'STDIN_VFS_OK'\n", 22, "=stdin");
+  }
+
+  for (e = entries; e->path != NULL; e++) {
+    if (strcmp(e->path, filename) == 0) {
+      if ((unsigned char)e->content[0] == 0x1b) {
+        lua_pushfstring(L, "@%s - Compiled Lua blocked.", filename);
+        return 1;
+      }
+      if (e->content[0] == '#') {
+        lua_pushfstring(L, "@%s - Hashbang blocked.", filename);
+        return 1;
+      }
+      snprintf(chunkname, sizeof(chunkname), "@%s", filename);
+      return luaL_loadbuffer(L, e->content, strlen(e->content), chunkname);
+    }
+  }
+
+  lua_pushfstring(L, "cannot open %s: No such file or directory", filename);
+  return LUA_ERRFILE;
+}
+
 static void test_crash_cb(lua_State *L, const char *err_msg,
                           const char *traceback, void *ud)
 {
@@ -344,6 +427,125 @@ int main(int argc, char **argv)
     return 1;
   }
   assert(g_mock_errptr == NULL);
+
+  /* 6. Verify VFS dofile/loadfile routing (STARVEJIT-3D / STARVEJIT-3F) and
+        package.preload sync for Klei's native luaopen_package. */
+  {
+    FILE *raw_fp = fopen("../mods/workshop-3435352667/main/ia_preparedfoods.lua", "rb");
+    assert(raw_fp == NULL); /* Virtual UGC path MUST NOT exist on raw filesystem. */
+  }
+  starvejit_dst_install_vfs_file_funcs(L, mock_klei_vfs_loadfile);
+  g_mock_vfs_calls = 0;
+  g_mock_vfs_nil_calls = 0;
+
+  const char *vfs_tests =
+    "-- Stealth & Lua 5.1 parity: zero upvalues, C functions\n"
+    "local di_do = debug.getinfo(dofile, 'Su')\n"
+    "local di_ld = debug.getinfo(loadfile, 'Su')\n"
+    "assert(di_do.what == 'C' and di_do.nups == 0, 'dofile info mismatch')\n"
+    "assert(di_ld.what == 'C' and di_ld.nups == 0, 'loadfile info mismatch')\n"
+    "\n"
+    "-- Virtual Steam UGC path (Island Adventures STARVEJIT-3D/3F repro)\n"
+    "local foods = dofile('../mods/workshop-3435352667/main/ia_preparedfoods.lua')\n"
+    "assert(type(foods) == 'table' and foods.tropical_bouillabaisse == true and foods.surfnturf == 42)\n"
+    "local fn_foods, err_foods = loadfile('../mods/workshop-3435352667/main/ia_preparedfoods.lua')\n"
+    "assert(type(fn_foods) == 'function' and err_foods == nil)\n"
+    "assert(debug.getinfo(fn_foods, 'S').source == '@../mods/workshop-3435352667/main/ia_preparedfoods.lua')\n"
+    "assert(fn_foods().surfnturf == 42)\n"
+    "\n"
+    "-- unsafedata/*.txt via VFS dofile (ia_unsafe_require path)\n"
+    "local cache = dofile('unsafedata/ia_cache.txt')\n"
+    "assert(cache.cached == 'unsafedata_ok')\n"
+    "\n"
+    "-- Multiple return values (incl. nil hole, 0 values, and extra ignored args)\n"
+    "local r1, r2, r3, r4 = dofile('../mods/workshop-3435352667/main/ia_multret.lua')\n"
+    "assert(r1 == 'alpha' and r2 == nil and r3 == 99 and r4 == 'omega')\n"
+    "local e1, e2, e3, e4 = dofile('../mods/workshop-3435352667/main/ia_multret.lua', 'extra1', 'extra2')\n"
+    "assert(e1 == 'alpha' and e2 == nil and e3 == 99 and e4 == 'omega')\n"
+    "local nempty = select('#', dofile('../mods/workshop-3435352667/main/ia_empty.lua'))\n"
+    "assert(nempty == 0)\n"
+    "\n"
+    "-- Nested recursive dofile\n"
+    "assert(dofile('../mods/workshop-3435352667/main/ia_nested_a.lua') == 'A:B_OK')\n"
+    "\n"
+    "-- nil / omitted filename forwards NULL to VFS luaL_loadfile (stdin)\n"
+    "assert(dofile() == 'STDIN_VFS_OK')\n"
+    "assert(dofile(nil) == 'STDIN_VFS_OK')\n"
+    "local fn_nil = assert(loadfile(nil))\n"
+    "assert(fn_nil() == 'STDIN_VFS_OK')\n"
+    "\n"
+    "-- Non-string argument raises Lua 5.1 arg error\n"
+    "local ok_badarg, err_badarg = pcall(dofile, true)\n"
+    "assert(not ok_badarg and tostring(err_badarg):find('bad argument #1', 1, true))\n"
+    "\n"
+    "-- Missing file: loadfile -> (nil, err), dofile -> error\n"
+    "local fn_miss, err_miss = loadfile('../mods/workshop-3435352667/main/missing.lua')\n"
+    "assert(fn_miss == nil and tostring(err_miss):find('cannot open', 1, true))\n"
+    "local ok_miss, err_dmiss = pcall(dofile, '../mods/workshop-3435352667/main/missing.lua')\n"
+    "assert(not ok_miss and tostring(err_dmiss):find('cannot open', 1, true))\n"
+    "\n"
+    "-- Syntax error: loadfile -> (nil, err), dofile -> error\n"
+    "local fn_syn, err_syn = loadfile('../mods/workshop-3435352667/main/ia_syntax_err.lua')\n"
+    "assert(fn_syn == nil and type(err_syn) == 'string')\n"
+    "local ok_syn, err_dsyn = pcall(dofile, '../mods/workshop-3435352667/main/ia_syntax_err.lua')\n"
+    "assert(not ok_syn and type(err_dsyn) == 'string')\n"
+    "\n"
+    "-- Klei blocked compiled bytecode & hashbang status propagation\n"
+    "local fn_bc, err_bc = loadfile('../mods/workshop-3435352667/main/ia_compiled.luac')\n"
+    "assert(fn_bc == nil and tostring(err_bc):find('Compiled Lua blocked', 1, true))\n"
+    "local ok_bc, err_dbc = pcall(dofile, '../mods/workshop-3435352667/main/ia_compiled.luac')\n"
+    "assert(not ok_bc and tostring(err_dbc):find('Compiled Lua blocked', 1, true))\n"
+    "local fn_hb, err_hb = loadfile('../mods/workshop-3435352667/main/ia_hashbang.lua')\n"
+    "assert(fn_hb == nil and tostring(err_hb):find('Hashbang blocked', 1, true))\n"
+    "local ok_hb, err_dhb = pcall(dofile, '../mods/workshop-3435352667/main/ia_hashbang.lua')\n"
+    "assert(not ok_hb and tostring(err_dhb):find('Hashbang blocked', 1, true))\n"
+    "\n"
+    "-- Runtime error inside dofile chunk propagates cleanly\n"
+    "local ok_rt, err_rt = pcall(dofile, '../mods/workshop-3435352667/main/ia_runtime_err.lua')\n"
+    "assert(not ok_rt and tostring(err_rt):find('VFS_RUNTIME_BOOM', 1, true))\n"
+    "\n"
+    "-- Mod saving original dofile/loadfile and overriding globals works cleanly\n"
+    "local saved_dofile = dofile\n"
+    "local saved_loadfile = loadfile\n"
+    "dofile = function() return 'OVERRIDDEN' end\n"
+    "loadfile = function() return function() return 'LD_OVERRIDDEN' end end\n"
+    "assert(dofile('x') == 'OVERRIDDEN')\n"
+    "assert(saved_dofile('../mods/workshop-3435352667/main/ia_nested_b.lua') == 'B_OK')\n"
+    "assert(saved_loadfile('../mods/workshop-3435352667/main/ia_nested_b.lua')() == 'B_OK')\n"
+    "dofile = saved_dofile\n"
+    "loadfile = saved_loadfile\n";
+
+  assert(luaL_loadbuffer(L, vfs_tests, strlen(vfs_tests), "@vfs_tests.lua") == 0);
+  rc = lua_pcall(L, 0, 0, 0);
+  if (rc != 0) {
+    fprintf(stderr, "vfs_tests failed: %s\n", lua_tostring(L, -1));
+    return 1;
+  }
+  assert(g_mock_vfs_calls >= 18);
+  assert(g_mock_vfs_nil_calls == 3);
+
+  /* Verify starvejit_dst_sync_package_preload() links a detached package.preload
+     (as created by Klei's PUC-Rio luaopen_package) to StarveJIT's _PRELOAD table
+     while preserving pre-existing entries and stealth guarantees. */
+  {
+    int top_before = lua_gettop(L);
+    const char *preload_setup =
+      "package.preload = { custom_mod = function() return 'CUSTOM_MOD_OK' end }\n";
+    assert(luaL_dostring(L, preload_setup) == 0);
+    starvejit_dst_sync_package_preload(L);
+    assert(lua_gettop(L) == top_before);
+
+    const char *preload_verify =
+      "assert(require('custom_mod') == 'CUSTOM_MOD_OK')\n"
+      "local ok_u, util = pcall(require, 'starvejit.util')\n"
+      "assert(ok_u and type(util) == 'table')\n"
+      "assert(package.preload.jit == nil and package.preload.ffi == nil)\n";
+    rc = luaL_dostring(L, preload_verify);
+    if (rc != 0) {
+      fprintf(stderr, "preload_verify failed: %s\n", lua_tostring(L, -1));
+      return 1;
+    }
+  }
 
   lua_close(L);
   printf("DST_BINDINGS_OK\n");

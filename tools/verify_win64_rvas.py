@@ -42,6 +42,7 @@ DEFAULT_CLI = (
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_HDR = os.path.join(REPO_ROOT, "dst", "sj_dst_win64_rvas.h")
 DEFAULT_SRV_C = os.path.join(REPO_ROOT, "dst", "sj_dst_opt_win64_server.c")
+DEFAULT_INJ_C = os.path.join(REPO_ROOT, "dst", "sj_dst_inject_win64.c")
 
 LUNA_THUNK_SIG = bytes([
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83,
@@ -414,6 +415,31 @@ def parse_srv_c_metadata(srv_c_path, header_path):
     return refs, signatures, methods
 
 
+def parse_inject_c_metadata(inj_c_path):
+    """Read stdlib RVA references and prologue signatures from sj_dst_inject_win64.c."""
+    with open(inj_c_path) as f:
+        src = re.sub(r"/\*.*?\*/|//[^\n]*", "", f.read(), flags=re.S)
+    refs = set(re.findall(r"g_rvas->(\w+\.\w+)", src))
+    signatures = {}
+    for m in re.finditer(
+        r'\{\s*"(\w+\.\w+)"\s*,\s*g_rvas->(\w+\.\w+)\s*,\s*\{([^}]+)\}\s*,\s*(\d+)\s*\}',
+        src,
+    ):
+        label, field, raw_bytes, length = m.groups()
+        if label != field:
+            raise ValueError(f"Mismatched stdlib sig entry: {label} vs {field}")
+        data = bytes(int(b.strip(), 0) for b in raw_bytes.split(",") if b.strip())
+        n = int(length)
+        if not n or len(data) < n:
+            raise ValueError(f"Invalid stdlib signature length for {field}")
+        signatures[field] = (data[:n], data[:n], b"\xff" * n)
+    if not refs or refs != signatures.keys():
+        raise ValueError(
+            f"Incomplete Win64 injector stdlib scan: refs={sorted(refs)} sigs={sorted(signatures.keys())}"
+        )
+    return refs, signatures
+
+
 def query_candidates(pe, prologue, visitor):
     """Match the complete query signature AND the typed visitor call."""
     for start, end in pe.fn_ends.items():
@@ -459,6 +485,7 @@ def main():
     ap.add_argument("--client", default=DEFAULT_CLI, help="Path to client EXE")
     ap.add_argument("--header", default=DEFAULT_HDR, help="Path to sj_dst_win64_rvas.h")
     ap.add_argument("--server-c", default=DEFAULT_SRV_C, help="Path to sj_dst_opt_win64_server.c")
+    ap.add_argument("--inject-c", default=DEFAULT_INJ_C, help="Path to sj_dst_inject_win64.c")
     ap.add_argument("--verbose", action="store_true", help="Print detailed per-check output")
     args = ap.parse_args()
 
@@ -469,7 +496,8 @@ def main():
         print(f"  [FAIL] {msg}")
 
     for label, path in [("server EXE", args.server), ("client EXE", args.client),
-                        ("header", args.header), ("server C", args.server_c)]:
+                        ("header", args.header), ("server C", args.server_c),
+                        ("inject C", args.inject_c)]:
         if not os.path.isfile(path):
             print(f"[FATAL] Missing {label}: {path}")
             return 1
@@ -478,6 +506,9 @@ def main():
     cli = PE64(args.client)
     (srv_s, srv_l), (cli_s, cli_l) = parse_rva_header(args.header)
     refs, rva_sigs, methods = parse_srv_c_metadata(args.server_c, args.header)
+    inj_refs, inj_sigs = parse_inject_c_metadata(args.inject_c)
+    refs |= inj_refs
+    rva_sigs.update(inj_sigs)
 
     print("=== 1. PE64 Build 765779 Header Identity ===")
     for nm, pe, sc, expect_cli in [

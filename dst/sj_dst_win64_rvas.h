@@ -417,6 +417,16 @@ typedef struct SjWin64Rvas_Rm3 {
   uintptr_t dereference_list;
 } SjWin64Rvas_Rm3;
 
+/* Klei Native Lua 5.1 Stdlib & VFS Entrypoints (used by sj_dst_inject_win64.c) */
+typedef struct SjWin64Rvas_Stdlib {
+  uintptr_t luaopen_io;
+  uintptr_t luaopen_os;
+  uintptr_t luaopen_package;
+  uintptr_t db_errorfb;
+  uintptr_t lua_geterror;
+  uintptr_t lual_loadfile;
+} SjWin64Rvas_Stdlib;
+
 typedef struct SjWin64EngineRvas {
   uint32_t            timestamp;
   uint32_t            size_of_image;
@@ -436,6 +446,7 @@ typedef struct SjWin64EngineRvas {
   SjWin64Rvas_Proxies    proxies;
   SjWin64Rvas_Direct     direct;
   SjWin64Rvas_Rm3        rm3;
+  SjWin64Rvas_Stdlib     stdlib;
   SjWin64LunaClassRva luna[SJ_DST_WIN64_LUNA_NCLASSES];
 } SjWin64EngineRvas;
 
@@ -768,6 +779,15 @@ static const SjWin64EngineRvas g_sj_win64_rvas_srv_765779 = {
     0x1f0e10UL, /* update_preser */
     0x32bb90UL, /* dereference */
     0x3285a0UL, /* dereference_list */
+  },
+  /* stdlib: Klei Native Lua 5.1 Stdlib & VFS Entrypoints */
+  {
+    0x436ba0UL, /* luaopen_io */
+    0x42e780UL, /* luaopen_os */
+    0x433c80UL, /* luaopen_package */
+    0x42f4f0UL, /* db_errorfb */
+    0x422570UL, /* lua_geterror */
+    0x41de40UL, /* lual_loadfile */
   },
   /* luna[33]: 18 proxy + 15 net_* classes */
   {
@@ -1136,6 +1156,15 @@ static const SjWin64EngineRvas g_sj_win64_rvas_cli_765779 = {
     0x240dc0UL, /* update_preser */
     0x392330UL, /* dereference */
     0x38ed40UL, /* dereference_list */
+  },
+  /* stdlib: Klei Native Lua 5.1 Stdlib & VFS Entrypoints */
+  {
+    0x49da10UL, /* luaopen_io */
+    0x4955f0UL, /* luaopen_os */
+    0x49aaf0UL, /* luaopen_package */
+    0x496360UL, /* db_errorfb */
+    0x4893e0UL, /* lua_geterror */
+    0x484cc0UL, /* lual_loadfile */
   },
   /* luna[33]: 18 proxy + 15 net_* classes */
   {

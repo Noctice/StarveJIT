@@ -58,12 +58,14 @@ static uintptr_t g_tramp_base = 0;
 static size_t g_tramp_size = 0;
 static int g_dst_hooked = 0;
 
-/* Klei original library openers (pure Lua 5.1 C API -> ABI-safe on StarveJIT) */
-#define DST_OFF_LUAOPEN_IO   0x430c60UL
-#define DST_OFF_LUAOPEN_OS   0x431340UL
+/* Klei original library openers & VFS file loader (pure Lua 5.1 C API -> ABI-safe on StarveJIT) */
+#define DST_OFF_LUAOPEN_IO      0x430c60UL
+#define DST_OFF_LUAOPEN_OS      0x431340UL
+#define DST_OFF_LUAOPEN_PACKAGE 0x43b1f0UL
+#define DST_OFF_LUAL_LOADFILE   0x42f370UL
 /* Klei native debug.traceback (db_errorfb) and engine error-flag getter. */
-#define DST_OFF_DB_ERRORFB   0x435fd0UL
-#define DST_OFF_LUA_GETERROR 0x423b10UL
+#define DST_OFF_DB_ERRORFB      0x435fd0UL
+#define DST_OFF_LUA_GETERROR    0x423b10UL
 /* Klei custom thread-local PCG32 srand/rand shared by WorldSim and math.random */
 #define DST_OFF_KLEI_SRAND   0x34af10UL
 #define DST_OFF_KLEI_RAND    0x34af50UL
@@ -266,8 +268,6 @@ static lua_State *sj_dst_newstate(lua_Alloc f, void *ud)
 static void sj_dst_openlibs(lua_State *L)
 {
   static const luaL_Reg sj_libs[] = {
-    { "",            luaopen_base },
-    { LUA_LOADLIBNAME, luaopen_package },
     { LUA_TABLIBNAME,  luaopen_table },
     { LUA_STRLIBNAME,  luaopen_string },
     { LUA_MATHLIBNAME, luaopen_math },
@@ -279,9 +279,23 @@ static void sj_dst_openlibs(lua_State *L)
   const luaL_Reg *lib;
   lua_CFunction dst_open_io = (lua_CFunction)(g_pie_base + DST_OFF_LUAOPEN_IO);
   lua_CFunction dst_open_os = (lua_CFunction)(g_pie_base + DST_OFF_LUAOPEN_OS);
+  lua_CFunction dst_open_package = (lua_CFunction)(g_pie_base + DST_OFF_LUAOPEN_PACKAGE);
   lua_CFunction dst_db_errorfb = (lua_CFunction)(g_pie_base + DST_OFF_DB_ERRORFB);
+  sj_dst_loadfile_fn dst_lual_loadfile = (sj_dst_loadfile_fn)(g_pie_base + DST_OFF_LUAL_LOADFILE);
 
   if (g_dst_debug) fprintf(stderr, "[StarveJIT-DBG] sj_dst_openlibs(L=%p)\n", (void*)L);
+
+  lua_pushcfunction(L, luaopen_base);
+  lua_pushliteral(L, "");
+  lua_call(L, 1, 0);
+
+  /* Open Klei's native package library so package.loaders[2] (loader_Lua) uses
+     Klei's VFS and package.loadlib / C loaders keep DST's native DLL sandbox,
+     then link package.preload to StarveJIT's registry _PRELOAD table. */
+  lua_pushcfunction(L, dst_open_package);
+  lua_pushliteral(L, LUA_LOADLIBNAME);
+  lua_call(L, 1, 0);
+  starvejit_dst_sync_package_preload(L);
 
   for (lib = sj_libs; lib->func; lib++) {
     lua_pushcfunction(L, lib->func);
@@ -290,8 +304,9 @@ static void sj_dst_openlibs(lua_State *L)
   }
 
   /* Restore Klei's native debug.traceback (db_errorfb) which flags DST's engine
-     error buffer, and route pcall/xpcall through sj_dst_pcall_hook to mirror
-     Klei's luaD_pcall error-flag check. */
+     error buffer, route pcall/xpcall through sj_dst_pcall_hook to mirror
+     Klei's luaD_pcall error-flag check, and route dofile/loadfile through
+     Klei's VFS luaL_loadfile (instead of raw C fopen). */
   lua_getfield(L, LUA_GLOBALSINDEX, LUA_DBLIBNAME);
   if (lua_istable(L, -1)) {
     lua_pushcfunction(L, dst_db_errorfb);
@@ -303,6 +318,7 @@ static void sj_dst_openlibs(lua_State *L)
   lua_setfield(L, LUA_GLOBALSINDEX, "pcall");
   lua_pushcfunction(L, sj_dst_lua_xpcall);
   lua_setfield(L, LUA_GLOBALSINDEX, "xpcall");
+  starvejit_dst_install_vfs_file_funcs(L, dst_lual_loadfile);
 
   if (g_dst_debug) fprintf(stderr, "[StarveJIT-DBG] opening DST io & os\n");
 
@@ -741,9 +757,15 @@ static void starvejit_dst_inject_init(void)
   /* Verify every target function starts with endbr64 (f3 0f 1e fa) before
      modifying any executable bytes. */
   {
-    const uintptr_t extra_offs[2] = { DST_OFF_DB_ERRORFB, DST_OFF_LUA_GETERROR };
-    const char *extra_names[2] = { "db_errorfb", "lua_geterror" };
-    for (i = 0; i < 2; i++) {
+    const uintptr_t extra_offs[6] = {
+      DST_OFF_LUAOPEN_IO, DST_OFF_LUAOPEN_OS, DST_OFF_LUAOPEN_PACKAGE,
+      DST_OFF_DB_ERRORFB, DST_OFF_LUA_GETERROR, DST_OFF_LUAL_LOADFILE
+    };
+    const char *extra_names[6] = {
+      "luaopen_io", "luaopen_os", "luaopen_package",
+      "db_errorfb", "lua_geterror", "luaL_loadfile"
+    };
+    for (i = 0; i < 6; i++) {
       const uint8_t *p = (const uint8_t *)(g_pie_base + extra_offs[i]);
       if (p[0] != 0xf3 || p[1] != 0x0f || p[2] != 0x1e || p[3] != 0xfa) {
         fprintf(stderr,

@@ -26,6 +26,17 @@ class Win64Profiles(unittest.TestCase):
         self.assertIn("bullet.phys_update_active", refs)
         self.assertIn("bullet.phys_update_active", signatures)
         self.assertIn("direct.fn_fol_set_offset", signatures)
+        inj_refs, inj_sigs = verifier.parse_inject_c_metadata(verifier.DEFAULT_INJ_C)
+        expected_stdlib = {
+            "stdlib.luaopen_io",
+            "stdlib.luaopen_os",
+            "stdlib.luaopen_package",
+            "stdlib.db_errorfb",
+            "stdlib.lua_geterror",
+            "stdlib.lual_loadfile",
+        }
+        self.assertEqual(inj_refs, expected_stdlib)
+        self.assertEqual(set(inj_sigs.keys()), expected_stdlib)
 
     def test_reject_screen_picker(self):
         server = os.environ.get("DST_WIN64_SERVER", verifier.DEFAULT_SRV)

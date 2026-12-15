@@ -3,10 +3,12 @@
 */
 
 #include "sj_dst_bindings.h"
+#include "lualib.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -412,4 +414,79 @@ int starvejit_dst_optboolean(lua_State *L, int narg, int def)
     return def;
   }
   return starvejit_dst_checkboolean(L, narg);
+}
+
+static const char SJ_VFS_LOADFILE_KEY = 0;
+
+static sj_dst_loadfile_fn sj_get_vfs_loadfile(lua_State *L)
+{
+  sj_dst_loadfile_fn fn = NULL;
+  lua_pushlightuserdata(L, (void *)&SJ_VFS_LOADFILE_KEY);
+  lua_rawget(L, LUA_REGISTRYINDEX);
+  if (lua_islightuserdata(L, -1))
+    fn = (sj_dst_loadfile_fn)(uintptr_t)lua_touserdata(L, -1);
+  lua_pop(L, 1);
+  return fn;
+}
+
+static int l_sj_vfs_dofile(lua_State *L)
+{
+  sj_dst_loadfile_fn fn = sj_get_vfs_loadfile(L);
+  const char *fname = luaL_optstring(L, 1, NULL);
+  int n = lua_gettop(L);
+  if (!fn)
+    return luaL_error(L, "VFS loadfile hook not initialized");
+  if (fn(L, fname) != 0)
+    lua_error(L);
+  lua_call(L, 0, LUA_MULTRET);
+  return lua_gettop(L) - n;
+}
+
+static int l_sj_vfs_loadfile(lua_State *L)
+{
+  sj_dst_loadfile_fn fn = sj_get_vfs_loadfile(L);
+  const char *fname = luaL_optstring(L, 1, NULL);
+  if (!fn)
+    return luaL_error(L, "VFS loadfile hook not initialized");
+  if (fn(L, fname) == 0)
+    return 1;
+  lua_pushnil(L);
+  lua_insert(L, -2);  /* put before error message */
+  return 2;
+}
+
+void starvejit_dst_install_vfs_file_funcs(lua_State *L,
+                                          sj_dst_loadfile_fn loadfile_fn)
+{
+  if (!L || !loadfile_fn) return;
+  lua_pushlightuserdata(L, (void *)&SJ_VFS_LOADFILE_KEY);
+  lua_pushlightuserdata(L, (void *)(uintptr_t)loadfile_fn);
+  lua_rawset(L, LUA_REGISTRYINDEX);
+
+  lua_pushcfunction(L, l_sj_vfs_dofile);
+  lua_setfield(L, LUA_GLOBALSINDEX, "dofile");
+  lua_pushcfunction(L, l_sj_vfs_loadfile);
+  lua_setfield(L, LUA_GLOBALSINDEX, "loadfile");
+}
+
+void starvejit_dst_sync_package_preload(lua_State *L)
+{
+  if (!L) return;
+  lua_getfield(L, LUA_GLOBALSINDEX, LUA_LOADLIBNAME);
+  if (lua_istable(L, -1)) {
+    int pkg_idx = lua_gettop(L);
+    luaL_findtable(L, LUA_REGISTRYINDEX, "_PRELOAD", 4);
+    lua_getfield(L, pkg_idx, "preload");
+    if (lua_istable(L, -1) && !lua_rawequal(L, -1, -2)) {
+      lua_pushnil(L);
+      while (lua_next(L, -2) != 0) {
+        lua_pushvalue(L, -2);
+        lua_insert(L, -2);
+        lua_rawset(L, -5);
+      }
+    }
+    lua_pop(L, 1);
+    lua_setfield(L, pkg_idx, "preload");
+  }
+  lua_pop(L, 1);
 }

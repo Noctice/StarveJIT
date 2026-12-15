@@ -51,6 +51,7 @@
 #include "sj_dst_plugins.h"
 #include "sj_dst_opt_win64.h"
 #include "sj_dst_opt_win64_server.h"
+#include "sj_dst_win64_rvas.h"
 #include "dbghelp_proxy.h"
 #include "sj_reporter_win64.h"
 
@@ -116,10 +117,6 @@ typedef struct DstProfile {
   uint32_t timestamp;
   uint32_t size_of_image;
   uint32_t entry_point;
-  uintptr_t off_luaopen_io;
-  uintptr_t off_luaopen_os;
-  uintptr_t off_db_errorfb;
-  uintptr_t off_lua_geterror;
   uintptr_t off_klei_srand;
   uintptr_t off_klei_rand;
   uintptr_t off_simlua_file;
@@ -136,10 +133,6 @@ static const DstProfile g_profiles[] = {
     0x6b0f537aU,
     0x00773000U,
     0x004acb7cU,
-    0x49da10UL,  /* luaopen_io */
-    0x4955f0UL,  /* luaopen_os */
-    0x496360UL,  /* db_errorfb (debug.traceback) */
-    0x4893e0UL,  /* lua_geterror */
     0x3d2b80UL,  /* klei_srand (PCG32 TLS) */
     0x3d29c0UL,  /* klei_rand  (PCG32 TLS) */
     0x4d5ab8UL,  /* simluaproxy.cpp literal */
@@ -154,10 +147,6 @@ static const DstProfile g_profiles[] = {
     0x6b0f53a4U,
     0x006d4000U,
     0x0043a0acU,
-    0x436ba0UL,  /* luaopen_io */
-    0x42e780UL,  /* luaopen_os */
-    0x42f4f0UL,  /* db_errorfb (debug.traceback) */
-    0x422570UL,  /* lua_geterror */
     0x36b8b0UL,  /* klei_srand (PCG32 TLS) */
     0x36b6f0UL,  /* klei_rand  (PCG32 TLS) */
     0x45df30UL,  /* simluaproxy.cpp literal */
@@ -172,6 +161,7 @@ static uintptr_t g_exe_base = 0;
 static uintptr_t g_tramp_base = 0;
 static size_t g_tramp_size = 0;
 static const DstProfile *g_profile = NULL;
+static const SjWin64EngineRvas *g_rvas = NULL;
 static int g_dst_hooked = 0;
 static int g_dst_debug = 0;
 static lua_CFunction g_orig_panic = NULL;
@@ -328,8 +318,8 @@ typedef const char *(*dst_geterror_fn)(void);
 
 static int sj_dst_has_error(void)
 {
-  if (!g_exe_base || !g_profile) return 0;
-  return ((dst_geterror_fn)(g_exe_base + g_profile->off_lua_geterror))() != NULL;
+  if (!g_exe_base || !g_rvas) return 0;
+  return ((dst_geterror_fn)(g_exe_base + g_rvas->stdlib.lua_geterror))() != NULL;
 }
 
 static void sj_dst_prof_push(void *self, const char *name, const char *file, int line)
@@ -504,8 +494,6 @@ static int sj_dst_lua_xpcall(lua_State *L)
 static void sj_dst_openlibs(lua_State *L)
 {
   static const luaL_Reg sj_libs[] = {
-    { "",                   luaopen_base },
-    { LUA_LOADLIBNAME,      luaopen_package },
     { LUA_TABLIBNAME,       luaopen_table },
     { LUA_STRLIBNAME,       luaopen_string },
     { LUA_MATHLIBNAME,      luaopen_math },
@@ -515,13 +503,27 @@ static void sj_dst_openlibs(lua_State *L)
     { NULL, NULL }
   };
   const luaL_Reg *lib;
-  lua_CFunction dst_open_io = (lua_CFunction)(g_exe_base + g_profile->off_luaopen_io);
-  lua_CFunction dst_open_os = (lua_CFunction)(g_exe_base + g_profile->off_luaopen_os);
-  lua_CFunction dst_db_errorfb = (lua_CFunction)(g_exe_base + g_profile->off_db_errorfb);
+  lua_CFunction dst_open_io = (lua_CFunction)(g_exe_base + g_rvas->stdlib.luaopen_io);
+  lua_CFunction dst_open_os = (lua_CFunction)(g_exe_base + g_rvas->stdlib.luaopen_os);
+  lua_CFunction dst_open_package = (lua_CFunction)(g_exe_base + g_rvas->stdlib.luaopen_package);
+  lua_CFunction dst_db_errorfb = (lua_CFunction)(g_exe_base + g_rvas->stdlib.db_errorfb);
+  sj_dst_loadfile_fn dst_lual_loadfile = (sj_dst_loadfile_fn)(g_exe_base + g_rvas->stdlib.lual_loadfile);
   const char *jit_env = getenv("STARVEJIT_DST_JIT");
 
   if (g_dst_debug)
     sj_log("sj_dst_openlibs(L=%p)", (void *)L);
+
+  lua_pushcfunction(L, luaopen_base);
+  lua_pushliteral(L, "");
+  lua_call(L, 1, 0);
+
+  /* Open Klei's native package library so package.loaders[2] (loader_Lua) uses
+     Klei's VFS and package.loadlib / C loaders keep DST's native DLL sandbox,
+     then link package.preload to StarveJIT's registry _PRELOAD table. */
+  lua_pushcfunction(L, dst_open_package);
+  lua_pushliteral(L, LUA_LOADLIBNAME);
+  lua_call(L, 1, 0);
+  starvejit_dst_sync_package_preload(L);
 
   for (lib = sj_libs; lib->func; lib++) {
     lua_pushcfunction(L, lib->func);
@@ -530,8 +532,9 @@ static void sj_dst_openlibs(lua_State *L)
   }
 
   /* Restore Klei's native debug.traceback (db_errorfb) which flags DST's engine
-     error buffer, and route pcall/xpcall through sj_dst_pcall_hook to mirror
-     Klei's luaD_pcall error-flag check. */
+     error buffer, route pcall/xpcall through sj_dst_pcall_hook to mirror
+     Klei's luaD_pcall error-flag check, and route dofile/loadfile through
+     Klei's VFS luaL_loadfile (instead of raw C fopen). */
   lua_getfield(L, LUA_GLOBALSINDEX, LUA_DBLIBNAME);
   if (lua_istable(L, -1)) {
     lua_pushcfunction(L, dst_db_errorfb);
@@ -543,6 +546,7 @@ static void sj_dst_openlibs(lua_State *L)
   lua_setfield(L, LUA_GLOBALSINDEX, "pcall");
   lua_pushcfunction(L, sj_dst_lua_xpcall);
   lua_setfield(L, LUA_GLOBALSINDEX, "xpcall");
+  starvejit_dst_install_vfs_file_funcs(L, dst_lual_loadfile);
 
   /* Open Klei's native sandboxed io and restricted os libraries on top of
      StarveJIT's hooked Lua 5.1 C API. */
@@ -938,26 +942,39 @@ static void starvejit_dst_inject_init(void)
     return;
   }
   g_profile = prof;
+  g_rvas = sj_dst_win64_rvas_for_timestamp(prof->timestamp, prof->is_client);
+  if (!g_rvas) {
+    sj_log("Abort inject (%s): missing Win64 RVA profile", prof->name);
+    g_exe_base = 0; g_profile = NULL;
+    return;
+  }
 
-  /* 1. Verify exact 4-byte prologue at EVERY hook site before modifying anything. */
+  /* 1. Verify exact machine-code prologues for Klei stdlib/VFS entrypoints and
+        EVERY hook site before modifying anything. */
   {
-    static const uint8_t db_errorfb_sig[4] = {0x48, 0x89, 0x5c, 0x24};
-    static const uint8_t lua_geterror_sig[3] = {0x48, 0x8b, 0x05};
-    const uint8_t *p_tb = (const uint8_t *)(g_exe_base + prof->off_db_errorfb);
-    const uint8_t *p_ge = (const uint8_t *)(g_exe_base + prof->off_lua_geterror);
-    if (memcmp(p_tb, db_errorfb_sig, 4) != 0) {
-      sj_log("Abort inject (%s): unexpected prologue at db_errorfb (rva=0x%llx got %02x %02x %02x %02x)",
-             prof->name, (unsigned long long)prof->off_db_errorfb,
-             p_tb[0], p_tb[1], p_tb[2], p_tb[3]);
-      g_exe_base = 0; g_profile = NULL;
-      return;
-    }
-    if (memcmp(p_ge, lua_geterror_sig, 3) != 0) {
-      sj_log("Abort inject (%s): unexpected prologue at lua_geterror (rva=0x%llx got %02x %02x %02x)",
-             prof->name, (unsigned long long)prof->off_lua_geterror,
-             p_ge[0], p_ge[1], p_ge[2]);
-      g_exe_base = 0; g_profile = NULL;
-      return;
+    typedef struct StdlibSigCheck {
+      const char *name;
+      uintptr_t rva;
+      uint8_t sig[4];
+      size_t len;
+    } StdlibSigCheck;
+    const StdlibSigCheck checks[6] = {
+      { "stdlib.luaopen_io",      g_rvas->stdlib.luaopen_io,      {0x48, 0x89, 0x5c, 0x24}, 4 },
+      { "stdlib.luaopen_os",      g_rvas->stdlib.luaopen_os,      {0x48, 0x83, 0xec, 0x28}, 4 },
+      { "stdlib.luaopen_package", g_rvas->stdlib.luaopen_package, {0x48, 0x89, 0x5c, 0x24}, 4 },
+      { "stdlib.db_errorfb",      g_rvas->stdlib.db_errorfb,      {0x48, 0x89, 0x5c, 0x24}, 4 },
+      { "stdlib.lua_geterror",    g_rvas->stdlib.lua_geterror,    {0x48, 0x8b, 0x05, 0x00}, 3 },
+      { "stdlib.lual_loadfile",   g_rvas->stdlib.lual_loadfile,   {0x40, 0x53, 0x56, 0x57}, 4 }
+    };
+    for (i = 0; i < 6; i++) {
+      const uint8_t *p = (const uint8_t *)(g_exe_base + checks[i].rva);
+      if (memcmp(p, checks[i].sig, checks[i].len) != 0) {
+        sj_log("Abort inject (%s): unexpected prologue at %s (rva=0x%llx got %02x %02x %02x %02x)",
+               prof->name, checks[i].name, (unsigned long long)checks[i].rva,
+               p[0], p[1], p[2], p[3]);
+        g_exe_base = 0; g_profile = NULL; g_rvas = NULL;
+        return;
+      }
     }
   }
   for (i = 0; i < nhooks; i++) {
@@ -968,7 +985,7 @@ static void starvejit_dst_inject_init(void)
       sj_log("Abort inject (%s): unexpected prologue at %s (rva=0x%llx got %02x %02x %02x %02x)",
              prof->name, g_hooks_765779[i].name, (unsigned long long)rva,
              p[0], p[1], p[2], p[3]);
-      g_exe_base = 0; g_profile = NULL;
+      g_exe_base = 0; g_profile = NULL; g_rvas = NULL;
       return;
     }
   }

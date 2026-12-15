@@ -54,6 +54,19 @@ void starvejit_dst_get_registered_mods(lua_State *L);
 int starvejit_dst_checkboolean(lua_State *L, int narg);
 int starvejit_dst_optboolean(lua_State *L, int narg, int def);
 
+/* Klei VFS luaL_loadfile function signature (matches Lua 5.1 luaL_loadfile). */
+typedef int (*sj_dst_loadfile_fn)(lua_State *L, const char *filename);
+
+/* Replace _G.dofile and _G.loadfile with zero-upvalue Lua 5.1 C wrappers that
+   route file loads through Klei's VFS luaL_loadfile (instead of raw fopen). */
+void starvejit_dst_install_vfs_file_funcs(lua_State *L,
+                                          sj_dst_loadfile_fn loadfile_fn);
+
+/* Link Klei's package.preload table to StarveJIT's registry _PRELOAD table so
+   lj_lib_prereg() modules (starvejit.util, starvejit.profile, table.new, etc.)
+   remain discoverable via require() when using Klei's native luaopen_package. */
+void starvejit_dst_sync_package_preload(lua_State *L);
+
 #ifdef __cplusplus
 }
 #endif
