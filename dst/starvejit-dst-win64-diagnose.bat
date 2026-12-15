@@ -175,10 +175,10 @@ set "FB_SENV=production"
 if defined SENTRY_ENVIRONMENT set "FB_SENV=%SENTRY_ENVIRONMENT%"
 set "FB_URL=https://sentry.io/api/4512590054490112/envelope/"
 if defined SJ_DIAG_FB_URL set "FB_URL=%SJ_DIAG_FB_URL%"
-set "FB_AUTH=Sentry sentry_version=7, sentry_key=424d44c0c132cfd93d926effa825c44e, sentry_client=starvejit-diagnose/1.2.3"
+set "FB_AUTH=Sentry sentry_version=7, sentry_key=424d44c0c132cfd93d926effa825c44e, sentry_client=starvejit-diagnose/1.2.4"
 for %%F in ("%~1") do set "FB_LEN=%%~zF"
 echo var fso=new ActiveXObject("Scripting.FileSystemObject"),a=WScript.Arguments;> "%FB_JS%"
-echo var ev='{"event_id":"'+a.Item(0)+'","level":"warning","platform":"other","release":"starvejit@1.2.3","environment":"'+a.Item(1)+'","message":"StarveJIT Windows diagnosis - pure-batch fallback","tags":{"tool":"diagnose","dst.platform":"windows","primary_issue":"POWERSHELL_UNAVAILABLE"},"fingerprint":["StarveJITDiagnose","POWERSHELL_UNAVAILABLE"]}';>> "%FB_JS%"
+echo var ev='{"event_id":"'+a.Item(0)+'","level":"warning","platform":"other","release":"starvejit@1.2.4","environment":"'+a.Item(1)+'","message":"StarveJIT Windows diagnosis - pure-batch fallback","tags":{"tool":"diagnose","dst.platform":"windows","primary_issue":"POWERSHELL_UNAVAILABLE"},"fingerprint":["StarveJITDiagnose","POWERSHELL_UNAVAILABLE"]}';>> "%FB_JS%"
 echo var h='{"event_id":"'+a.Item(0)+'"}\n{"type":"event","length":'+ev.length+'}\n'+ev+'\n{"type":"attachment","filename":"diagnosis-report.txt","attachment_type":"event.attachment","content_type":"text/plain","length":'+a.Item(2)+'}\n';>> "%FB_JS%"
 echo var f=fso.CreateTextFile(a.Item(3),true,false);f.Write(h);f.Close();>> "%FB_JS%"
 echo var n=fso.CreateTextFile(a.Item(4),true,false);n.Write('\n');n.Close();>> "%FB_JS%"
@@ -198,7 +198,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$SJ_RELEASE = '1.2.3'
+$SJ_RELEASE = '1.2.4'
 $DEFAULT_DSN = 'https://424d44c0c132cfd93d926effa825c44e@sentry.io/4512590054490112'
 
 # Expected Steam Build 765779 Win64 PE fingerprints (matches dst/sj_dst_inject_win64.c)

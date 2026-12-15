@@ -1,7 +1,7 @@
 [h1]StarveJIT[/h1]
 
 A high-performance engine replacement for [i]Don't Starve Together[/i] — dramatically higher frame rates, lower frame spikes, broad encrypted/giant mod compatibility, and drop-in LuaJIT plugin support.
-Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.3[/b]
+Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.4[/b]
 
 [h2]Performance Comparison[/h2]
 Sustained stress test: 1,504 persistent active entities on screen (781 invincible multi-faction fighting mobs, 50 continuously firing Houndius Shootius turrets, 38 powered Winona's Catapults, 375 active critters, and 50 Scaled Furnaces plus bushes/flowers — zero extinguishing, zero freezing, zero deaths). 10s warmup followed by 20s pure steady-state recording using the same probe script (median of 3 runs):
@@ -92,6 +92,12 @@ Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, m
 Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md]docs/windows-crash-reporting.md[/url]
 
 [h2]Recent Updates[/h2]
+[b]v1.2.4[/b] — 2026-12-16
+[list]
+[*]Fixed intermittent Windows crashes during entity position/teleport updates, and added a zero-overhead guard against a vanilla engine double-remove crash (preserving full performance).
+[*]Fixed startup errors on Windows-obfuscated mods (such as Colorful Helper / workshop-2845329337) caused by MSVC floating-point literal tie-breaking parity, and aligned bitwise library isolation with Vanilla DST.
+[*]Improved the Windows diagnostic script and crash reporter to prioritize the DST Client over Dedicated Server installs, parse mod version lines accurately, and ignore missing-token server startup refusals.
+[/list]
 [b]v1.2.3[/b] — 2026-12-15
 [list]
 [*]Fixed Steam Workshop virtual-filesystem (VFS) script loading so mods like [i]Island Adventures[/i] that load Workshop scripts or save data via virtual paths run seamlessly on both Dedicated Servers and Windows Clients with zero performance overhead.
@@ -106,11 +112,6 @@ Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/d
 [list]
 [*]Further optimized VM hot-path compilation, garbage collection, and entity-query fast paths: cuts worst-case GC pause spikes by up to 42% and improves frame pacing and burst-spawn speed in late-game combat and megabase worlds.
 [*]Expanded automated correctness and memory-safety verification across both Linux and Windows with zero runtime overhead.
-[/list]
-[b]v1.2.0[/b] — 2026-12-15
-[list]
-[*]Added drop-in compatibility for popular DontStarveLuaJIT2 plugins on the client (including Fast Loading, Chinese IME Compat, DST Animation Interpolation, and FmodLimit) while keeping regular mod environments cleanly isolated and safely skipping incompatible plugins or worldgen threads (toggle via [b]STARVEJIT_DST_PLUGINS=0|1[/b]).
-[*]Fixed script-size load limits on giant content mods such as [i]Tropical Experience[/i] with zero overhead on normal mods.
 [/list]
 For earlier releases and full technical details, see [url=https://github.com/f1sherb0y/StarveJIT/blob/main/CHANGELOG.md]CHANGELOG.md[/url].
 
