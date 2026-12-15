@@ -115,3 +115,6 @@
 更早版本更新记录与详细技术说明请查看 [url=https://github.com/f1sherb0y/StarveJIT/blob/main/CHANGELOG.md]CHANGELOG.md[/url]。
 
 项目源码与问题反馈：[url=https://github.com/f1sherb0y/StarveJIT]https://github.com/f1sherb0y/StarveJIT[/url]
+
+[h2]致谢[/h2]
+基于 [b]LuaJIT 2.1[/b] 构建。致敬 [b]DontStarveLuaJIT2[/b]、[b]HyperCore / HyperSmooth[/b] 等《饥荒联机版》性能优化模组与社区插件作者，也感谢每一位测试与反馈的玩家。祝大家在饥荒玩得开心！

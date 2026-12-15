@@ -115,3 +115,6 @@ Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/d
 For earlier releases and full technical details, see [url=https://github.com/f1sherb0y/StarveJIT/blob/main/CHANGELOG.md]CHANGELOG.md[/url].
 
 Source & issues: [url=https://github.com/f1sherb0y/StarveJIT]https://github.com/f1sherb0y/StarveJIT[/url]
+
+[h2]Acknowledgements[/h2]
+Built upon [b]LuaJIT 2.1[/b]. Special thanks to [b]DontStarveLuaJIT2[/b], [b]HyperCore / HyperSmooth[/b], and other DST optimization mods & plugin authors for paving the way, and to every player who shared feedback. Have a great time playing DST!
