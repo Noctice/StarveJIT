@@ -742,7 +742,8 @@ void Diagnostics::parse(const string &line)
             prev_was_lifecycle = true;
         }
         if (tbody.find("Shutting down") == 0 ||
-            tbody.find("Parent process is dead, exiting") == 0) shutting_down = true;
+            tbody.find("Parent process is dead, exiting") == 0 ||
+            tbody.find("!!!! Your Server Will Not Start !!!!") == 0) shutting_down = true;
         if (tbody.find("Sim paused") == 0) paused = true;
         if (tbody.find("Sim unpaused") == 0) paused = false;
         for (auto step : {"Starting Up", "LOADING LUA SUCCESS", "LOADING LUA", "Load FE: done", "Load FE",

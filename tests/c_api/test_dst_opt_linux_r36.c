@@ -58,6 +58,9 @@ extern int sj_dir_ent_flush_local_dirty_nv_decide(int has_ent,
                                                   int has_netcomp,
                                                   uint8_t has_dirty_nv);
 extern int32_t sj_opt_ut_dir_ent_flush_local_dirty_nv(void *proxy);
+extern int32_t sj_opt_ut_dir_ent_retire(void *proxy, void (*fn_ent_retire)(void *));
+extern int     sj_opt_ut_luna_ent_retire(lua_State *L, void *proxy,
+                                         void (*fn_ent_retire)(void *));
 
 static int g_fail = 0;
 
@@ -421,6 +424,145 @@ static void test_v117_flush_local_dirty_nv_linux(void)
         "Linux FlushLocalDirtyNetVars NULL ent -> 0 no-op");
 }
 
+static int        g_w12_lin_retire_calls = 0;
+static void      *g_w12_lin_retire_last_ent = NULL;
+static lua_State *g_w12_lin_grow_L = NULL;
+static int        g_w12_lin_saw_self_rooted = 0;
+
+static void w12_lin_mock_ent_retire(void *ent)
+{
+  g_w12_lin_retire_calls++;
+  g_w12_lin_retire_last_ent = ent;
+  if (g_w12_lin_grow_L) {
+    if (lua_gettop(g_w12_lin_grow_L) >= 1 && lua_isuserdata(g_w12_lin_grow_L, 1))
+      g_w12_lin_saw_self_rooted = 1;
+    (void)lua_checkstack(g_w12_lin_grow_L, 2000);
+  }
+}
+
+static int w12_lin_luna_retire_cfunc(lua_State *L)
+{
+  void *proxy = lua_touserdata(L, lua_upvalueindex(1));
+  return sj_opt_ut_luna_ent_retire(L, proxy, w12_lin_mock_ent_retire);
+}
+
+static void test_wave12_starvejit_2r_and_setpos_linux(void)
+{
+  uint8_t proxy[0x20], ent[0x240], sim[0x100], gs[0x60];
+  uint8_t tr[0x100], em[0x260];
+
+  /* 1. Verify Linux sj_setpos_safe uses mWorldPos (+0x50..0x58), NOT mLocalPos (+0x38..0x40) */
+  memset(tr, 0, sizeof(tr));
+  memset(ent, 0, sizeof(ent));
+  memset(sim, 0, sizeof(sim));
+  memset(em, 0, sizeof(em));
+  *(void **)(tr + 0x18) = ent;
+  *(void **)(ent + 0xc8) = sim;
+  *(void **)(sim + 0xa0) = em;
+  ent[0x1b1] = 1u; /* registered */
+  em[0x220]  = 1u; /* sleep enabled */
+  *(float *)(tr + 0x38) = 10.0f;  *(float *)(tr + 0x40) = 20.0f;
+  *(float *)(tr + 0x50) = 100.0f; *(float *)(tr + 0x58) = 200.0f;
+  CHECK(sj_opt_ut_setpos_check_leaf_safe(tr, NULL, 10.1f, 0.0f, 20.1f) == 0,
+        "Linux setpos_safe rejects dsq_local<=1 when dsq_world>1");
+  CHECK(sj_opt_ut_setpos_check_leaf_safe(tr, NULL, 100.1f, 0.0f, 200.1f) == 1,
+        "Linux setpos_safe accepts dsq_world<=1 regardless of mLocalPos");
+
+  /* 2. Direct-Bridge Linux Entity:Retire same-tick stale-proxy guard (STARVEJIT-2R) */
+  memset(proxy, 0, sizeof(proxy));
+  memset(ent, 0, sizeof(ent));
+  memset(sim, 0, sizeof(sim));
+  memset(gs, 0, sizeof(gs));
+  *(void **)(sim + 0xe0) = gs;
+  *(uint32_t *)(gs + 0x38) = 1u;
+  *(uint32_t *)(sim + 0xa8) = 50u; /* same tick as proxy->cached_step (+0x14) */
+  *(void **)(proxy + 0x00) = ent;
+  *(void **)(proxy + 0x08) = sim;
+  *(uint32_t *)(proxy + 0x10) = 42u;
+  *(uint32_t *)(proxy + 0x14) = 50u;
+
+  /* Same-tick freed entity (mGUID == 0xffffffff) -> blocked & proxy nulled */
+  *(uint32_t *)(ent + 0x08) = 0xffffffffu;
+  g_w12_lin_retire_calls = 0; g_w12_lin_grow_L = NULL;
+  CHECK(sj_opt_ut_dir_ent_retire(proxy, w12_lin_mock_ent_retire) == 0 &&
+        g_w12_lin_retire_calls == 0 && *(void **)(proxy + 0x00) == NULL,
+        "Linux DB Retire: same-tick freed entity (mGUID=-1) blocked & proxy nulled");
+
+  /* Same-tick slot-reused entity (mGUID == 99 != 42) -> blocked & proxy nulled */
+  *(void **)(proxy + 0x00) = ent;
+  *(uint32_t *)(ent + 0x08) = 99u;
+  CHECK(sj_opt_ut_dir_ent_retire(proxy, w12_lin_mock_ent_retire) == 0 &&
+        g_w12_lin_retire_calls == 0 && *(void **)(proxy + 0x00) == NULL,
+        "Linux DB Retire: same-tick slot-reuse mismatch blocked & proxy nulled");
+
+  /* Same-tick live entity (mGUID == 42) -> succeeds */
+  *(void **)(proxy + 0x00) = ent;
+  *(uint32_t *)(ent + 0x08) = 42u;
+  CHECK(sj_opt_ut_dir_ent_retire(proxy, w12_lin_mock_ent_retire) == 0 &&
+        g_w12_lin_retire_calls == 1 && g_w12_lin_retire_last_ent == (void *)ent,
+        "Linux DB Retire: live entity succeeds");
+
+  /* 3. Luna-thunk Linux Entity:Retire (stale, extra args, state==2 skip, stack growth) */
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(L != NULL, "luaL_newstate for Linux Luna Retire test");
+    if (L) {
+      lua_pushlightuserdata(L, proxy);
+      lua_pushcclosure(L, w12_lin_luna_retire_cfunc, 1);
+      lua_setglobal(L, "lin_retire");
+      (void)lua_newuserdata(L, 0x18u);
+      lua_setglobal(L, "lin_self");
+
+      /* Freed same-tick -> blocked & nulled */
+      *(void **)(proxy + 0x00) = ent;
+      *(uint32_t *)(ent + 0x08) = 0xffffffffu;
+      g_w12_lin_retire_calls = 0; g_w12_lin_grow_L = NULL;
+      lua_getglobal(L, "lin_retire");
+      lua_getglobal(L, "lin_self");
+      lua_call(L, 1, 0);
+      CHECK(g_w12_lin_retire_calls == 0 && *(void **)(proxy + 0x00) == NULL &&
+            lua_gettop(L) == 0,
+            "Linux Luna Retire: same-tick freed entity blocked & proxy nulled");
+
+      /* Slot-reuse mismatch WITH extra args -> blocked & nulled */
+      *(void **)(proxy + 0x00) = ent;
+      *(uint32_t *)(ent + 0x08) = 99u;
+      lua_getglobal(L, "lin_retire");
+      lua_getglobal(L, "lin_self");
+      lua_pushinteger(L, 123);
+      lua_pushliteral(L, "extra");
+      lua_call(L, 3, 0);
+      CHECK(g_w12_lin_retire_calls == 0 && *(void **)(proxy + 0x00) == NULL &&
+            lua_gettop(L) == 0,
+            "Linux Luna Retire: extra-arg slot-reuse mismatch blocked & proxy nulled");
+
+      /* state == 2 -> skipped cleanly */
+      *(void **)(proxy + 0x00) = ent;
+      *(uint32_t *)(ent + 0x08) = 42u;
+      *(uint32_t *)(gs + 0x38) = 2u;
+      lua_getglobal(L, "lin_retire");
+      lua_getglobal(L, "lin_self");
+      lua_call(L, 1, 0);
+      CHECK(g_w12_lin_retire_calls == 0 && lua_gettop(L) == 0,
+            "Linux Luna Retire: skips when game state == 2");
+      *(uint32_t *)(gs + 0x38) = 1u;
+
+      /* Live entity WITH extra args + stack reallocation inside fn_ent_retire! */
+      g_w12_lin_grow_L = L; g_w12_lin_saw_self_rooted = 0;
+      lua_getglobal(L, "lin_retire");
+      lua_getglobal(L, "lin_self");
+      lua_pushinteger(L, 7);
+      lua_call(L, 2, 0);
+      g_w12_lin_grow_L = NULL;
+      CHECK(g_w12_lin_retire_calls == 1 && g_w12_lin_retire_last_ent == (void *)ent &&
+            g_w12_lin_saw_self_rooted == 1 && lua_gettop(L) == 0,
+            "Linux Luna Retire: live extra-arg call roots self & survives stack growth");
+
+      lua_close(L);
+    }
+  }
+}
+
 int main(void)
 {
   test_retire_phys_waker_linux();
@@ -429,6 +571,7 @@ int main(void)
   test_luaSJ_in_jit_api();
   test_v117_setrot_and_setfaced_linux();
   test_v117_flush_local_dirty_nv_linux();
+  test_wave12_starvejit_2r_and_setpos_linux();
   if (g_fail) {
     fprintf(stderr, "FAILED: %d assertion(s)\n", g_fail);
     return 1;

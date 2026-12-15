@@ -233,6 +233,54 @@ P7: c0000374</Message></RenderingInfo>
         self.assertEqual(ev2["tags"]["wer.crash"], "yes")
         self.assertIn("WER_CRASH_FOUND", ev2["extra"]["detected_issues"])
 
+    def test_client_priority_and_anchored_version_regex(self):
+        # STARVEJIT-X: auto-discovery must prefer Client (322330, dontstarve_steam_x64.exe)
+        # over standalone Dedicated Server (343050) even when 343050 has a higher Steam
+        # buildid, and numeric mod versions (Version:20260402) must NOT overwrite dst.build.
+        tmp = tempfile.TemporaryDirectory(prefix="SJ diagX ")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        steam = root / "SteamLib"
+        steamapps = steam / "steamapps"
+        common = steamapps / "common"
+        cli_dir = common / "Don't Starve Together"
+        srv_dir = common / "Don't Starve Together Dedicated Server"
+        (cli_dir / "bin64").mkdir(parents=True)
+        (srv_dir / "bin64").mkdir(parents=True)
+        (cli_dir / "bin64" / "dontstarve_steam_x64.exe").touch()
+        (cli_dir / "bin64" / "dbghelp.dll").touch()
+        (srv_dir / "bin64" / "dontstarve_dedicated_server_nullrenderer_x64.exe").touch()
+        (steamapps / "appmanifest_322330.acf").write_text(
+            '"AppState"\n{\n\t"installdir"\t\t"Don\'t Starve Together"\n\t"buildid"\t\t"99999998"\n\t"StateFlags"\t\t"4"\n}\n',
+            encoding="utf8")
+        (steamapps / "appmanifest_343050.acf").write_text(
+            '"AppState"\n{\n\t"installdir"\t\t"Don\'t Starve Together Dedicated Server"\n\t"buildid"\t\t"99999999"\n\t"StateFlags"\t\t"4"\n}\n',
+            encoding="utf8")
+        klei = root / "Klei"
+        klei.mkdir()
+        (klei / "client_log.txt").write_text(
+            START + "[00:00:01]: Loading mod: workshop-3352480994 (快捷切换装备) Version:20260402\n",
+            encoding="utf8")
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+        self.addCleanup(httpd.server_close)
+        httpd.received, httpd.code, httpd.delay = [], 200, 0
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        env = dict(os.environ, SENTRY_DSN=f"http://abc@127.0.0.1:{httpd.server_port}/1",
+                   SJ_DIAG_STEAM_ROOT=str(steam), SJ_DIAG_KLEI_DIR=str(klei),
+                   STARVEJIT_DST_LOG=str(root / "missing.log"),
+                   SENTRY_ENVIRONMENT="development", SJ_DIAG_FB_URL="", SJ_DIAG_LANG="en")
+        args = ["cmd.exe", "/d", "/c", r"dst\starvejit-dst-win64-diagnose.bat", "--no-pause"]
+        subprocess.run(args, cwd=ROOT, env=env, capture_output=True, timeout=60, check=True)
+        ev, files = unpack(httpd.received[-1][2])
+        self.assertEqual(ev["tags"]["dst.build"], "765779")
+        self.assertEqual(ev["contexts"]["versions"]["dst_log_version"], "765779")
+        self.assertEqual(ev["contexts"]["versions"]["dst_appmanifest_buildid"], "99999998")
+        self.assertNotIn("DBGHELP_MISSING", ev["extra"]["detected_issues"])
+        self.assertGreaterEqual(ev["contexts"]["diagnose"]["dst_install_count"], 2)
+        self.assertIn(f"[SELECTED DST DIR]: {cli_dir}".encode("utf8"), files["diagnosis-report.txt"])
+
 
 class TestReporter(unittest.TestCase):
     @classmethod
@@ -776,6 +824,20 @@ scripts/widgets/widget.lua:364 in (method) Kill (Lua) <352-375>
             self.assertEqual(e["contexts"]["dst"]["exit_code"], "0xffffffff")
             self.assertEqual(e["fingerprint"], ["UnexpectedExit", f"{ROLE}:in-game:exit-ffffffff"])
             self.assertNotIn("0x", e["fingerprint"][1])
+
+            # STARVEJIT-66: Klei server startup refusal ("E_INVALID_TOKEN" /
+            # "!!!! Your Server Will Not Start !!!!") followed by exit -1 must NOT
+            # emit UnexpectedExit, while a real LuaError in the same log still reports.
+            invalid_token = (
+                "[00:00:09]: [200] Account Failed (6): \"E_INVALID_TOKEN\"\n"
+                "[00:00:09]: !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
+                "[00:00:09]: !!!! Your Server Will Not Start !!!!\n"
+                "[00:00:09]: !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
+                "[00:00:09]: No auth token could be found.\n"
+            )
+            self.assertEqual(self.run_case("exit_one", body=invalid_token, role="server"), [])
+            events_lua = self.run_case("exit_one", body=LUA + invalid_token, role="server")
+            self.assertEqual([ev["tags"]["fault"] for ev, _ in events_lua], ["LuaError"])
         finally:
             self.env.pop("SJ_TEST_EXIT_CODE", None)
 

@@ -272,7 +272,8 @@ static void sj_dst_openlibs(lua_State *L)
     { LUA_STRLIBNAME,  luaopen_string },
     { LUA_MATHLIBNAME, luaopen_math },
     { LUA_DBLIBNAME,   luaopen_debug },
-    { LUA_BITLIBNAME,  luaopen_bit },
+    /* Omit luaopen_bit: Klei's native Luna<Bit> provides unsigned _G.bit;
+       opening LuaJIT's signed bit would leak into package.loaded["bit"]. */
     { LUA_STARVEJITLIBNAME, luaopen_starvejit },
     { NULL, NULL }
   };

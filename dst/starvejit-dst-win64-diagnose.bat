@@ -1070,11 +1070,14 @@ if ($dstDirs.Count -gt 0) {
         $dstDir = $dstDirs[0]
     } else {
         $bestDir = $dstDirs[0]
+        $bestIsClient = $false
         $bestBid = [int64]-1
         foreach ($cand in $dstDirs) {
             $ck = $cand.ToLowerInvariant()
+            $isCli = Test-Path -LiteralPath (Join-Sub $cand 'bin64\dontstarve_steam_x64.exe')
             $cb = if ($dstBuildMap.ContainsKey($ck)) { $dstBuildMap[$ck] } else { [int64]0 }
-            if ($cb -gt $bestBid) {
+            if (($isCli -and -not $bestIsClient) -or ($isCli -eq $bestIsClient -and $cb -gt $bestBid)) {
+                $bestIsClient = $isCli
                 $bestBid = $cb
                 $bestDir = $cand
             }
@@ -1395,7 +1398,7 @@ $modsMap = @{}
 if ($clientMetadata.Count -gt 0) {
     $seenMod = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
     foreach ($ln in $clientMetadata) {
-        $m = [regex]::Match($ln, 'Version:\s*([0-9]{4,9})\s*$')
+        $m = [regex]::Match($ln, '^(?:\[\d{2,4}:\d{2}:\d{2}\]:\s*)?Version:\s*([0-9]{4,9})\s*$')
         if ($m.Success) { $logDstVer = $m.Groups[1].Value }
         $m = [regex]::Match($ln, 'Steam AppBuildID:\s*([0-9]{1,12})')
         if ($m.Success) { $logSteamBuild = $m.Groups[1].Value }

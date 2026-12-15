@@ -1917,7 +1917,7 @@ static void sj_srv_post_update_components(void *mgr, const SjMsvcPtrVec *filter)
             int dup = 0;
             uint8_t *const *cb;
             uint8_t *const *ce;
-            if (!ent) continue;
+            if (!ent || *(const uint32_t *)(ent + 0x08) == 0xffffffffu) continue;
             for (dj = 0u; dj < fi; dj++) {
               if (fbegin[dj] == (void *)ent) { dup = 1; break; }
             }
@@ -4000,16 +4000,28 @@ static int sj_srv_luna_thunk_dispatch(lua_State *L, int idx)
                     return 1;
                   }
                 }
-              } else if (reg_rva == g_srv_luna_fast.ent_retire && top == base + 1) {
+              } else if (reg_rva == g_srv_luna_fast.ent_retire && top >= base + 1) {
                 typedef void (*ent_retire_fn)(void *ent);
                 uint8_t *ent = sj_srv_ent_resolve(obj);
-                L->top = base;
                 if (ent) {
-                  const uint8_t *sim = *(const uint8_t *const *)((const uint8_t *)obj + 0x08);
-                  const uint8_t *st = sim ? *(const uint8_t *const *)(sim + 0xb8) : NULL;
-                  if (st && *(const int32_t *)(st + 0x20) != 2)
-                    ((ent_retire_fn)(g_srv_base + g_srv_rvas->direct.fn_ent_retire))(ent);
+                  /* STARVEJIT-2R: Klei increments sim->current_tick (+0x80) only AFTER
+                     cEntityManager::PostUpdate returns, so OnEntitySleep/Wake during
+                     PostUpdate can call Retire() on a same-tick-freed proxy whose
+                     cached_tick == sim_gen. Always verify ent->mGUID (+0x08) ==
+                     proxy->expected_guid (+0x10) before calling cEntity::Retire. */
+                  if (*(const uint32_t *)(ent + 0x08) !=
+                      *(const uint32_t *)((const uint8_t *)obj + 0x10)) {
+                    *(void **)obj = NULL;
+                  } else {
+                    const uint8_t *sim = *(const uint8_t *const *)((const uint8_t *)obj + 0x08);
+                    const uint8_t *st = sim ? *(const uint8_t *const *)(sim + 0xb8) : NULL;
+                    if (st && *(const int32_t *)(st + 0x20) != 2)
+                      ((ent_retire_fn)(g_srv_base + g_srv_rvas->direct.fn_ent_retire))(ent);
+                  }
                 }
+                /* Pop after fn_ent_retire using live L->base (stack-reallocation safe,
+                   keeps self userdata rooted across Lua re-entry). */
+                L->top = L->base;
                 return 0;
               }
             } else if (idx == 2 && reg_rva == g_srv_luna_fast.phys_set_cmask) {
@@ -5328,9 +5340,11 @@ static inline int sj_srv_setpos_safe(const uint8_t *tr, const uint8_t *phys,
   em  = sim ? *(const uint8_t *const *)(sim + 0x78) : NULL;
   em_sleep = em ? (em[0x268] != 0) : 1;
   has_parent = (*(void *const *)(ent + 0xa0) != NULL);
-  dx = nx - *(const float *)(tr + 0x38);
-  dy = ny - *(const float *)(tr + 0x3c);
-  dz = nz - *(const float *)(tr + 0x40);
+  /* STARVEJIT-63: cTransformComponent::SetPosition snapshots mWorldPos (+0x50..0x58),
+     NOT mLocalPos (+0x38..0x40), before UpdateEntityPosition -> TrySleepEntity. */
+  dx = nx - *(const float *)(tr + 0x50);
+  dy = ny - *(const float *)(tr + 0x54);
+  dz = nz - *(const float *)(tr + 0x58);
 
   if (phys) {
     const uint8_t *body = *(const uint8_t *const *)(phys + 0x78);
@@ -7362,6 +7376,13 @@ static int32_t sj_srv_dir_ent_retire_r27(void *proxy)
   uint8_t *ent = sj_srv_ent_resolve(proxy);
   const uint8_t *sim, *st;
   if (!ent) return 0;
+  /* STARVEJIT-2R: Always verify ent->mGUID (+0x08) == proxy->expected_guid (+0x10)
+     to prevent same-tick PostUpdate stale-proxy double-free / slot-reuse retire. */
+  if (*(const uint32_t *)(ent + 0x08) !=
+      *(const uint32_t *)((const uint8_t *)proxy + 0x10)) {
+    *(void **)proxy = NULL;
+    return 0;
+  }
   sim = *(const uint8_t *const *)((const uint8_t *)proxy + 0x08);
   st = sim ? *(const uint8_t *const *)(sim + 0xb8) : NULL;
   if (!st || *(const int32_t *)(st + 0x20) == 2)
@@ -13878,6 +13899,48 @@ SJ_SRV_API int32_t sj_srv_ut_dir_tr_set_rot(void *proxy, double deg)
 SJ_SRV_API int32_t sj_srv_ut_dir_tr_set_facing_model(void *proxy, int32_t mode)
 {
   return sj_srv_dir_tr_set_facing_model(proxy, mode);
+}
+
+SJ_SRV_API int sj_srv_ut_setpos_safe(const uint8_t *tr, const uint8_t *phys,
+                                     float nx, float ny, float nz)
+{
+  return sj_srv_setpos_safe(tr, phys, nx, ny, nz);
+}
+
+SJ_SRV_API void sj_srv_ut_setup_luna_ent_retire(void *tag_ptr, const void *reg_ptr,
+                                                void *fn_ent_retire,
+                                                lua_CFunction fallback_orig)
+{
+  memset(&g_srv_luna[0], 0, sizeof(g_srv_luna[0]));
+  g_srv_luna[0].class_name = "Entity";
+  g_srv_luna[0].tag_rva    = (uintptr_t)tag_ptr;
+  g_srv_luna[0].orig_thunk = fallback_orig;
+  g_srv_luna_fast.ent_retire = (uintptr_t)reg_ptr;
+  g_srv_ut_mock_rvas.direct.fn_ent_retire = (uintptr_t)fn_ent_retire;
+  g_srv_rvas = &g_srv_ut_mock_rvas;
+  g_srv_base = 0;
+}
+
+SJ_SRV_API int sj_srv_ut_luna_thunk0(lua_State *L)
+{
+  return sj_srv_luna_thunk_dispatch(L, 0);
+}
+
+SJ_SRV_API void sj_srv_ut_call_post_update_components(void *mgr,
+                                                      const SjMsvcPtrVec *filter,
+                                                      void *noop_fn,
+                                                      void *se_vtbl,
+                                                      void *fol_vtbl)
+{
+  int saved_ok = g_srv_pu_ent_driven_ok;
+  g_srv_ut_mock_rvas.core.comp_postupdate_noop = (uintptr_t)noop_fn;
+  g_srv_ut_mock_rvas.core.vtbl_soundemitter    = (uintptr_t)se_vtbl;
+  g_srv_ut_mock_rvas.core.vtbl_follower        = (uintptr_t)fol_vtbl;
+  g_srv_rvas = &g_srv_ut_mock_rvas;
+  g_srv_base = 0;
+  g_srv_pu_ent_driven_ok = 1;
+  sj_srv_post_update_components(mgr, filter);
+  g_srv_pu_ent_driven_ok = saved_ok;
 }
 #endif /* STARVEJIT_WIN64_SRV_UNIT_TEST */
 

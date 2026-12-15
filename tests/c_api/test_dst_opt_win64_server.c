@@ -2985,6 +2985,9 @@ static void test_stream_b_follower_abi_and_phys_opt64a(void)
   *(float *)(tr + 0x38) = 10.0f;
   *(float *)(tr + 0x3c) = 0.0f;
   *(float *)(tr + 0x40) = 20.0f;
+  *(float *)(tr + 0x50) = 10.0f;
+  *(float *)(tr + 0x54) = 0.0f;
+  *(float *)(tr + 0x58) = 20.0f;
 
   g_sb_tp_pos_calls = 0;
   g_sb_tp_clr_calls = 0;
@@ -3987,6 +3990,7 @@ static void test_starvejit_n_fol_stop_and_starvejit_31_guards(void)
   ent[0x1c9] = 1; /* registered */
   em[0x268]  = 0; /* sleep disabled: platform children STILL trigger OnPhysicsSleep! */
   *(float *)(tr + 0x38) = 1.0f;
+  *(float *)(tr + 0x50) = 1.0f;
 
   /* Transform:SetPosition with platform children (+0xb0 != +0xb8) -> MUST bail (-1) */
   plat_kids[0] = child_ent;
@@ -4338,6 +4342,281 @@ static void test_v117_verifier3_abi_and_reentry_fixes(void)
   sj_srv_ut_setup_phys_mocks(NULL);
 }
 
+/* --- [39] Wave 12: STARVEJIT-63 SetPosition mWorldPos + STARVEJIT-2R Retire/Opt30 guards --- */
+extern int  sj_srv_ut_setpos_safe(const uint8_t *tr, const uint8_t *phys,
+                                  float nx, float ny, float nz);
+extern void sj_srv_ut_setup_luna_ent_retire(void *tag_ptr, const void *reg_ptr,
+                                            void *fn_ent_retire,
+                                            lua_CFunction fallback_orig);
+extern int  sj_srv_ut_luna_thunk0(lua_State *L);
+extern void sj_srv_ut_call_post_update_components(void *mgr,
+                                                  const SjMsvcPtrVec *filter,
+                                                  void *noop_fn,
+                                                  void *se_vtbl,
+                                                  void *fol_vtbl);
+
+typedef struct W12LunaReg {
+  const char *name;
+  void       *mfunc;
+  void       *pad;
+} W12LunaReg;
+
+static int        g_w12_retire_calls = 0;
+static void      *g_w12_retire_last_ent = NULL;
+static int        g_w12_fallback_calls = 0;
+static lua_State *g_w12_grow_L = NULL;
+static int        g_w12_saw_self_rooted = 0;
+static int        g_w12_se_pu_calls = 0;
+static void      *g_w12_se_pu_last_comp = NULL;
+
+static void w12_mock_ent_retire(void *ent)
+{
+  g_w12_retire_calls++;
+  g_w12_retire_last_ent = ent;
+  if (g_w12_grow_L) {
+    /* Verify self userdata is still rooted (top >= 1) and force Lua stack reallocation! */
+    if (lua_gettop(g_w12_grow_L) >= 1 && lua_isuserdata(g_w12_grow_L, 1))
+      g_w12_saw_self_rooted = 1;
+    (void)lua_checkstack(g_w12_grow_L, 2000);
+  }
+}
+
+static int w12_mock_luna_fallback(lua_State *L)
+{
+  (void)L;
+  g_w12_fallback_calls++;
+  return 0;
+}
+
+static void w12_mock_noop_pu(void *c) { (void)c; }
+static void w12_mock_se_pu(void *c)
+{
+  g_w12_se_pu_calls++;
+  g_w12_se_pu_last_comp = c;
+}
+static void w12_mock_fol_pu(void *c) { (void)c; }
+
+static void test_wave12_setpos_mworldpos_and_retire_uaf(void)
+{
+  SjSrvUtPhysMockFns mf;
+  uint8_t proxy[0x30], tr[0x200], phys_comp[0x100], ent[0x240], sim[0x100], em[0x280], gs[0x40];
+
+  printf("[39] Testing Wave 12 fixes (STARVEJIT-63 mWorldPos + STARVEJIT-2R Retire/Opt30)...\n");
+
+  memset(&mf, 0, sizeof(mf));
+  mf.phys_set_pos  = sb_mock_phys_set_pos;
+  mf.phys_clr_hist = sb_mock_phys_clr_hist;
+  sj_srv_ut_setup_phys_mocks(&mf);
+  sj_srv_ut_set_ent_mocks((void *)s31_mock_tr_set_pos, (void *)w12_mock_ent_retire, NULL);
+
+  /* --- 39A: STARVEJIT-63 Live Bug #1 — mWorldPos (+0x50..0x58) vs mLocalPos (+0x38..0x40) --- */
+  memset(proxy, 0, sizeof(proxy));
+  memset(tr, 0, sizeof(tr));
+  memset(phys_comp, 0, sizeof(phys_comp));
+  memset(ent, 0, sizeof(ent));
+  memset(sim, 0, sizeof(sim));
+  memset(em, 0, sizeof(em));
+  *(void **)(tr + 0x18) = ent;
+  *(void **)(phys_comp + 0x28) = tr;
+  *(void **)(ent + 0xf0) = sim;
+  *(void **)(sim + 0x78) = em;
+  ent[0x1c9] = 1u; /* registered in SpatialHash */
+  em[0x268]  = 1u; /* sleep checks enabled */
+  /* Divergent mLocalPos (10, 0, 20) vs mWorldPos (100, 0, 200) */
+  *(float *)(tr + 0x38) = 10.0f;  *(float *)(tr + 0x3c) = 0.0f; *(float *)(tr + 0x40) = 20.0f;
+  *(float *)(tr + 0x50) = 100.0f; *(float *)(tr + 0x54) = 0.0f; *(float *)(tr + 0x58) = 200.0f;
+
+  /* Target near mLocalPos (dsq_local=0.02 <= 1.0f) but far from mWorldPos (dsq_world=40482 > 1.0f) -> UNSAFE (0)! */
+  CHECK(sj_srv_ut_setpos_safe(tr, NULL, 10.1f, 0.0f, 20.1f) == 0,
+        "STARVEJIT-63: setpos_safe rejects dsq_local<=1 when dsq_world>1");
+  *(void **)(proxy + 0x08) = tr;
+  g_s31_tr_setpos_calls = 0;
+  CHECK(sj_srv_ut_dir_tr_set_pos(proxy, 10.1, 0.0, 20.1) == -1 && g_s31_tr_setpos_calls == 0,
+        "STARVEJIT-63: Transform:SetPosition bails when dsq_world>1 despite dsq_local<=1");
+  *(void **)(proxy + 0x08) = phys_comp;
+  g_sb_tp_pos_calls = 0; g_sb_tp_clr_calls = 0;
+  CHECK(sj_srv_ut_dir_phys_teleport(proxy, 10.1, 0.0, 20.1) == -1 &&
+        g_sb_tp_pos_calls == 0 && g_sb_tp_clr_calls == 0,
+        "STARVEJIT-63: Physics:Teleport bails when dsq_world>1 despite dsq_local<=1");
+
+  /* Target near mWorldPos (dsq_world=0.02 <= 1.0f) even though far from mLocalPos -> SAFE (1)! */
+  CHECK(sj_srv_ut_setpos_safe(tr, NULL, 100.1f, 0.0f, 200.1f) == 1,
+        "STARVEJIT-63: setpos_safe accepts dsq_world<=1 regardless of mLocalPos");
+  *(void **)(proxy + 0x08) = tr;
+  CHECK(sj_srv_ut_dir_tr_set_pos(proxy, 100.1, 0.0, 200.1) == 0 && g_s31_tr_setpos_calls == 1,
+        "STARVEJIT-63: Transform:SetPosition succeeds when dsq_world<=1");
+  *(void **)(proxy + 0x08) = phys_comp;
+  CHECK(sj_srv_ut_dir_phys_teleport(proxy, 100.1, 0.0, 200.1) == 0 &&
+        g_sb_tp_pos_calls == 1 && g_sb_tp_clr_calls == 1,
+        "STARVEJIT-63: Physics:Teleport succeeds when dsq_world<=1");
+
+  /* --- 39B: STARVEJIT-2R Direct-Bridge Entity:Retire same-tick stale-proxy guard --- */
+  memset(proxy, 0, sizeof(proxy));
+  memset(ent, 0, sizeof(ent));
+  memset(sim, 0, sizeof(sim));
+  memset(gs, 0, sizeof(gs));
+  *(void **)(sim + 0xb8) = gs;
+  *(int32_t *)(gs + 0x20) = 1;
+  *(uint32_t *)(sim + 0x80) = 50u; /* same tick as cached_tick! */
+  *(void **)(proxy + 0x00) = ent;
+  *(void **)(proxy + 0x08) = sim;
+  *(uint32_t *)(proxy + 0x10) = 42u;
+  *(uint32_t *)(proxy + 0x14) = 50u;
+
+  /* Freed entity (mGUID == 0xffffffff) on same tick -> MUST NOT call Retire & MUST NULL proxy! */
+  *(uint32_t *)(ent + 0x08) = 0xffffffffu;
+  g_w12_retire_calls = 0; g_w12_grow_L = NULL;
+  CHECK(sj_srv_ut_dir_ent_retire(proxy) == 0 && g_w12_retire_calls == 0 &&
+        *(void **)(proxy + 0x00) == NULL,
+        "STARVEJIT-2R DB Retire: same-tick freed entity (mGUID=-1) blocked & proxy nulled");
+
+  /* Reused pool slot (mGUID == 99 != expected 42) on same tick -> MUST NOT retire new entity! */
+  *(void **)(proxy + 0x00) = ent;
+  *(uint32_t *)(ent + 0x08) = 99u;
+  CHECK(sj_srv_ut_dir_ent_retire(proxy) == 0 && g_w12_retire_calls == 0 &&
+        *(void **)(proxy + 0x00) == NULL,
+        "STARVEJIT-2R DB Retire: same-tick slot-reuse GUID mismatch blocked & proxy nulled");
+
+  /* Live entity (mGUID == 42 == expected) -> retires cleanly */
+  *(void **)(proxy + 0x00) = ent;
+  *(uint32_t *)(ent + 0x08) = 42u;
+  CHECK(sj_srv_ut_dir_ent_retire(proxy) == 0 && g_w12_retire_calls == 1 &&
+        g_w12_retire_last_ent == (void *)ent,
+        "STARVEJIT-2R DB Retire: live entity succeeds");
+
+  /* --- 39C: STARVEJIT-2R Win64 Luna-thunk Entity:Retire (stale, extra args, stack growth) --- */
+  {
+    lua_State *L = luaL_newstate();
+    static int dummy_tag = 0;
+    static W12LunaReg fake_reg;
+    fake_reg.name  = "Retire";
+    fake_reg.mfunc = (void *)(uintptr_t)1;
+    fake_reg.pad   = NULL;
+
+    CHECK(L != NULL, "luaL_newstate for Win64 Luna Retire test");
+    if (L) {
+      uint8_t *ud;
+      sj_srv_ut_setup_luna_ent_retire(&dummy_tag, &fake_reg,
+                                      (void *)w12_mock_ent_retire,
+                                      w12_mock_luna_fallback);
+      luaL_newmetatable(L, "Entity");
+      lua_pop(L, 1);
+
+      /* Build CClosure (upvalue[0] = lightuserdata &fake_reg) */
+      lua_pushlightuserdata(L, &fake_reg);
+      lua_pushcclosure(L, sj_srv_ut_luna_thunk0, 1);
+      lua_setglobal(L, "test_retire");
+
+      /* Allocate 24B Luna userdata */
+      ud = (uint8_t *)lua_newuserdata(L, 0x18u);
+      memset(ud, 0, 0x18u);
+      *(void **)(ud + 0x00) = proxy;
+      *(void **)(ud + 0x08) = &dummy_tag;
+      luaL_getmetatable(L, "Entity");
+      lua_setmetatable(L, -2);
+      lua_setglobal(L, "test_ent");
+
+      /* 1. Same-tick freed entity (mGUID=-1) with 0 extra args -> blocked & nulled */
+      *(void **)(proxy + 0x00) = ent;
+      *(uint32_t *)(ent + 0x08) = 0xffffffffu;
+      g_w12_retire_calls = 0; g_w12_fallback_calls = 0; g_w12_grow_L = NULL;
+      lua_getglobal(L, "test_retire");
+      lua_getglobal(L, "test_ent");
+      lua_call(L, 1, 0);
+      CHECK(g_w12_retire_calls == 0 && g_w12_fallback_calls == 0 &&
+            *(void **)(proxy + 0x00) == NULL && lua_gettop(L) == 0,
+            "STARVEJIT-2R Luna Retire: same-tick freed entity blocked & proxy nulled");
+
+      /* 2. Same-tick freed entity WITH extra args (top > base + 1) -> STILL intercepted & blocked! */
+      *(void **)(proxy + 0x00) = ent;
+      *(uint32_t *)(ent + 0x08) = 0xffffffffu;
+      lua_getglobal(L, "test_retire");
+      lua_getglobal(L, "test_ent");
+      lua_pushinteger(L, 123);
+      lua_pushliteral(L, "extra");
+      lua_call(L, 3, 0);
+      CHECK(g_w12_retire_calls == 0 && g_w12_fallback_calls == 0 &&
+            *(void **)(proxy + 0x00) == NULL && lua_gettop(L) == 0,
+            "STARVEJIT-2R Luna Retire: extra-arg stale call intercepted & blocked (no fallthrough)");
+
+      /* 3. Same-tick slot-reuse GUID mismatch -> blocked & proxy nulled */
+      *(void **)(proxy + 0x00) = ent;
+      *(uint32_t *)(ent + 0x08) = 99u;
+      lua_getglobal(L, "test_retire");
+      lua_getglobal(L, "test_ent");
+      lua_call(L, 1, 0);
+      CHECK(g_w12_retire_calls == 0 && g_w12_fallback_calls == 0 &&
+            *(void **)(proxy + 0x00) == NULL && lua_gettop(L) == 0,
+            "STARVEJIT-2R Luna Retire: same-tick slot-reuse mismatch blocked & proxy nulled");
+
+      /* 4. Live entity WITH extra args + stack reallocation inside fn_ent_retire! */
+      *(void **)(proxy + 0x00) = ent;
+      *(uint32_t *)(ent + 0x08) = 42u;
+      g_w12_grow_L = L; g_w12_saw_self_rooted = 0;
+      lua_getglobal(L, "test_retire");
+      lua_getglobal(L, "test_ent");
+      lua_pushinteger(L, 7);
+      lua_call(L, 2, 0);
+      g_w12_grow_L = NULL;
+      CHECK(g_w12_retire_calls == 1 && g_w12_fallback_calls == 0 &&
+            g_w12_retire_last_ent == (void *)ent && g_w12_saw_self_rooted == 1 &&
+            lua_gettop(L) == 0,
+            "STARVEJIT-2R Luna Retire: live extra-arg call roots self & survives stack growth");
+
+      lua_close(L);
+    }
+  }
+
+  /* --- 39D: STARVEJIT-2R Opt 30 PostUpdateComponents skips retired/freed filter entry --- */
+  {
+    void *se_vtbl[6]  = { NULL, NULL, NULL, NULL, (void *)w12_mock_se_pu, NULL };
+    void *fol_vtbl[6] = { NULL, NULL, NULL, NULL, (void *)w12_mock_fol_pu, NULL };
+    void *se_comp_obj[2] = { se_vtbl, NULL };
+    void *se_arr[64];
+    uint8_t pool_se[0x60];
+    void *pools[1] = { pool_se };
+    uint8_t mgr[0x280];
+    uint8_t freed_ent[0x240], live_ent[0x240];
+    void *live_comps[1] = { se_comp_obj };
+    void *filter_ents[2] = { freed_ent, live_ent };
+    SjMsvcPtrVec filter_vec;
+    int i;
+
+    for (i = 0; i < 64; i++) se_arr[i] = se_comp_obj;
+    memset(pool_se, 0, sizeof(pool_se));
+    *(void ***)(pool_se + 0x10) = se_arr;
+    *(void ***)(pool_se + 0x18) = se_arr + 64;
+    memset(mgr, 0, sizeof(mgr));
+    *(void ***)(mgr + 0xa0) = pools;
+    *(void ***)(mgr + 0xa8) = pools + 1;
+
+    memset(freed_ent, 0, sizeof(freed_ent));
+    *(uint32_t *)(freed_ent + 0x08) = 0xffffffffu;
+    /* Poison freed_ent+0x100/+0x108 — any dereference would crash immediately! */
+    *(uintptr_t *)(freed_ent + 0x100) = (uintptr_t)0xdeadbeefULL;
+    *(uintptr_t *)(freed_ent + 0x108) = (uintptr_t)0xdeadbef7ULL;
+
+    memset(live_ent, 0, sizeof(live_ent));
+    *(uint32_t *)(live_ent + 0x08) = 55u;
+    *(void ***)(live_ent + 0x100) = live_comps;
+    *(void ***)(live_ent + 0x108) = live_comps + 1;
+
+    memset(&filter_vec, 0, sizeof(filter_vec));
+    filter_vec.begin = filter_ents;
+    filter_vec.end   = filter_ents + 2;
+    filter_vec.cap   = filter_ents + 2;
+
+    g_w12_se_pu_calls = 0; g_w12_se_pu_last_comp = NULL;
+    sj_srv_ut_call_post_update_components(mgr, &filter_vec,
+                                          (void *)w12_mock_noop_pu, se_vtbl, fol_vtbl);
+    CHECK(g_w12_se_pu_calls == 1 && g_w12_se_pu_last_comp == (void *)se_comp_obj &&
+          mgr[0x268] == 1u,
+          "STARVEJIT-2R Opt 30: skips mGUID==0xffffffff filter entry & updates live entity");
+  }
+
+  sj_srv_ut_setup_phys_mocks(NULL);
+}
+
 int main(void)
 {
   printf("=== StarveJIT Win64 Dedicated Server Opt Wave 1–8 Unit Tests ===\n");
@@ -4379,6 +4658,7 @@ int main(void)
   test_sjshape_opt64a_and_table_helpers();
   test_starvejit_n_fol_stop_and_starvejit_31_guards();
   test_v117_verifier3_abi_and_reentry_fixes();
+  test_wave12_setpos_mworldpos_and_retire_uaf();
 
   printf("\n=== Summary: %d/%d assertions passed (%d failed) ===\n",
          g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);

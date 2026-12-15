@@ -5772,6 +5772,56 @@ static inline int32_t sj_dir_ent_flush_local_dirty_nv_impl(void *proxy)
       ent ? ent[0x1b3] : 0u);
 }
 
+/* STARVEJIT-2R: Shared Linux Direct-Bridge Entity:Retire implementation with
+   same-tick stale-proxy GUID verification (ent+0x08 == proxy+0x10). */
+static inline int32_t sj_dir_ent_retire_impl_linux(void *proxy,
+                                                   void (*fn_ent_retire)(void *))
+{
+  uint8_t *ent;
+  SJ_RESOLVE_ENTITY_PROXY(proxy, ent);
+  if (!ent) return 0; /* Dead entity -> stock Retire returns immediately. */
+  if (*(const uint32_t *)(ent + 0x08) !=
+      *(const uint32_t *)((const uint8_t *)proxy + 0x10)) {
+    *(void **)proxy = NULL;
+    return 0;
+  }
+  /* CRITICAL SOUNDNESS GUARD: cEntity::Retire (0x1acac0) can re-enter Lua
+     via cNetworkComponent (+0x1b8), children (+0x70/+0x78), followers
+     (+0xb0/+0xb8), or cPhysicsWaker::Disable (0x1439d0 -> OnPhysicsSleep). */
+  if (!sj_dir_ent_retire_check_linux(ent))
+    return -1;
+  fn_ent_retire(ent);
+  return 0;
+}
+
+/* STARVEJIT-2R: Shared Linux Luna-thunk Entity:Retire implementation with
+   same-tick stale-proxy GUID verification and stack-reallocation-safe pop. */
+static inline int sj_luna_ent_retire_impl_linux(lua_State *L, void *proxy,
+                                                void (*fn_ent_retire)(void *))
+{
+  uint8_t *ent;
+  uint8_t *sim = *(uint8_t **)((uint8_t *)proxy + 0x08);
+  SJ_RESOLVE_ENTITY_PROXY(proxy, ent);
+  if (ent) {
+    /* Klei increments sim->current_tick (+0xa8) only AFTER cEntityManager::PostUpdate
+       returns; always verify ent->mGUID (+0x08) == proxy->expected_guid (+0x10) so
+       same-tick PostUpdate stale proxies cannot double-free or retire a reused slot. */
+    if (*(const uint32_t *)(ent + 0x08) !=
+        *(const uint32_t *)((const uint8_t *)proxy + 0x10)) {
+      *(void **)proxy = NULL;
+    } else {
+      /* Match Entity::Retire (0x1af115): skip if sim->mGameState (sim+0xe0)->+0x38 == 2. */
+      uint8_t *st = sim ? *(uint8_t **)(sim + 0xe0) : NULL;
+      if (!st || *(const uint32_t *)(st + 0x38) != 2u)
+        fn_ent_retire(ent);
+    }
+  }
+  /* Pop after fn_ent_retire using live L->base (stack-reallocation safe,
+     keeps self userdata rooted across Lua re-entry). */
+  L->top = L->base;
+  return 0;
+}
+
 SJ_OPT_API uint8_t sj_tagset_has_tag_u32(const uint32_t *arr, uint32_t n,
                                          uint32_t tag);
 
@@ -5950,6 +6000,17 @@ SJ_OPT_API int sj_opt_ut_setfaced_decide_linux(const uint8_t *tr, int faced)
 SJ_OPT_API int32_t sj_opt_ut_dir_ent_flush_local_dirty_nv(void *proxy)
 {
   return sj_dir_ent_flush_local_dirty_nv_impl(proxy);
+}
+
+SJ_OPT_API int32_t sj_opt_ut_dir_ent_retire(void *proxy, void (*fn_ent_retire)(void *))
+{
+  return sj_dir_ent_retire_impl_linux(proxy, fn_ent_retire);
+}
+
+SJ_OPT_API int sj_opt_ut_luna_ent_retire(lua_State *L, void *proxy,
+                                         void (*fn_ent_retire)(void *))
+{
+  return sj_luna_ent_retire_impl_linux(L, proxy, fn_ent_retire);
 }
 #endif
 
@@ -6296,7 +6357,7 @@ static void sj_post_update_components(void *mgr, const SjPtrVec *filter)
         for (fi = 0u; fi < fcnt; fi++) {
           uint8_t *ent = (uint8_t *)fbegin[fi];
           void **cb, **ce;
-          if (!ent) continue;
+          if (!ent || *(const uint32_t *)(ent + 0x08) == 0xffffffffu) continue;
           cb = *(void ***)(ent + 0xd0);
           ce = *(void ***)(ent + 0xd8);
           for (; cb < ce; cb++) {
@@ -19426,16 +19487,8 @@ static int32_t sj_dir_anim_set_cs_build_override_r27(void *proxy,
 static int32_t sj_dir_ent_retire_r27(void *proxy)
 {
   typedef void (*ent_retire_fn)(void *ent);
-  uint8_t *ent;
-  SJ_RESOLVE_ENTITY_PROXY(proxy, ent);
-  if (!ent) return 0; /* Dead entity -> stock Retire returns immediately. */
-  /* CRITICAL SOUNDNESS GUARD: cEntity::Retire (0x1acac0) can re-enter Lua
-     via cNetworkComponent (+0x1b8), children (+0x70/+0x78), followers
-     (+0xb0/+0xb8), or cPhysicsWaker::Disable (0x1439d0 -> OnPhysicsSleep). */
-  if (!sj_dir_ent_retire_check_linux(ent))
-    return -1;
-  ((ent_retire_fn)(g_opt_pie + DST_OFF_DB_ENTITY_RETIRE_FN))(ent);
-  return 0;
+  return sj_dir_ent_retire_impl_linux(
+      proxy, (ent_retire_fn)(g_opt_pie + DST_OFF_DB_ENTITY_RETIRE_FN));
 }
 
 static int32_t sj_dir_ent_set_parent_nil_r27(void *proxy, const char *opt_str)
@@ -27714,19 +27767,10 @@ static int sj_luna_thunk_dispatch(lua_State *L, int idx)
           }
         }
       }
-    } else if (reg_off == DST_OFF_DB_ENTITY_RETIRE && top == base + 1) {
+    } else if (reg_off == DST_OFF_DB_ENTITY_RETIRE && top >= base + 1) {
       typedef void (*ent_retire_fn)(void *ent);
-      uint8_t *ent;
-      uint8_t *sim = *(uint8_t **)((uint8_t *)proxy + 0x08);
-      SJ_RESOLVE_ENTITY_PROXY(proxy, ent);
-      L->top = base;
-      if (ent) {
-        /* Match Entity::Retire (0x1af115): skip if sim->mGameState (sim+0xe0)->+0x38 == 2. */
-        uint8_t *st = sim ? *(uint8_t **)(sim + 0xe0) : NULL;
-        if (!st || *(const uint32_t *)(st + 0x38) != 2u)
-          ((ent_retire_fn)(g_opt_pie + DST_OFF_DB_ENTITY_RETIRE_FN))(ent);
-      }
-      return 0;
+      return sj_luna_ent_retire_impl_linux(
+          L, proxy, (ent_retire_fn)(g_opt_pie + DST_OFF_DB_ENTITY_RETIRE_FN));
     } else if (g_opt_opt75d_r34 && top == base + 1 &&
                (reg_off == DST_OFF_DB_ENTITY_GETPARENT ||
                 reg_off == DST_OFF_DB_ENTITY_GETPLATFORM) &&

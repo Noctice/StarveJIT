@@ -22,11 +22,13 @@ Win64 Client, Win64 Server, Linux Server, and compiled StarveJIT libraries
 
   Check C — Transitive Lua Re-Entry Reachability BFS & C-Guard Cross-Check:
     Builds whole-binary direct + tail-call + devirtualized component-vtable
-    call graphs for Win64 Client, Win64 Server, and Linux Server; runs BFS
-    from every Direct-Bridge target RVA to Lua re-entry sinks (lua_pcall,
-    lua_call, lua_cpcall, lua_error, luaL_error, etc.); extracts dominating
-    branch-guard struct offsets for every distinct sink-reaching path; and
-    cross-checks against our C wrapper & guard helpers.
+    and sleep-predicate-vtable (`TrySleepEntity -> vcall [rax]`) call graphs
+    for Win64 Client, Win64 Server, and Linux Server; runs BFS from every
+    Direct-Bridge target RVA to Lua re-entry sinks (lua_pcall, lua_call,
+    lua_cpcall, lua_error, luaL_error, etc.); extracts dominating branch-guard
+    struct offsets (and `UpdateEntityPosition` distance-guard position offsets)
+    for every distinct sink-reaching path; and cross-checks against our C
+    wrapper & guard helpers.
 
 Zero repository working-tree edits: supports --rev <git-rev> via `git show`
 for empirical recall testing against historical releases (e.g. v1.1.5).
@@ -630,6 +632,7 @@ class EngineCallSite:
     has_reentry_guard: bool
     guard_offsets: Set[int]
     guard_helpers: List[str]
+    has_float_dist_guard: bool = False
 
 
 def extract_typedefs_in_text(text: str) -> Dict[str, Tuple[str, str]]:
@@ -674,11 +677,12 @@ def analyze_c_guard_for_wrapper(
     wrapper_name: str,
     target_rva_token: str,
     all_funcs: Dict[str, CFuncDef],
-) -> Tuple[bool, Set[int], List[str]]:
+) -> Tuple[bool, Set[int], List[str], bool]:
     """
     Determine whether `wrapper_name` has a non-trivial pre-call Lua-reentry bailout
-    guard before invoking `target_rva_token`, and collect all struct field offsets
-    inspected by the wrapper and its transitive C guard helpers.
+    guard before invoking `target_rva_token`, collect all struct field offsets
+    inspected by the wrapper and its transitive C guard helpers, and detect whether
+    the guard uses a float squared-distance bypass (e.g. `dx*dx + dy*dy + dz*dz`).
 
     A trivial null-proxy/null-comp/NaN check (`if (!comp) return -1;`,
     `if (!ent) return 0;`, `if (!(fabsf(fx) <= FLT_MAX)) return -1;`) is NOT
@@ -686,7 +690,7 @@ def analyze_c_guard_for_wrapper(
     """
     fdef = all_funcs.get(wrapper_name)
     if not fdef:
-        return False, set(), []
+        return False, set(), [], False
 
     body = fdef.body
     # Locate the part of the wrapper BEFORE the LAST occurrence of target_rva_token
@@ -704,6 +708,8 @@ def analyze_c_guard_for_wrapper(
 
     # Track whether a genuine re-entry guard exists
     has_guard = False
+    has_float_dist = False
+    dist_guard_pat = re.compile(r"\bdx\s*\*\s*dx\b|\bdist_?sq\b")
 
     # Collect offsets from wrapper's pre_body first
     all_guard_offsets |= extract_struct_offsets_from_c(pre_body)
@@ -711,7 +717,7 @@ def analyze_c_guard_for_wrapper(
     # Check direct statements in pre_body for non-trivial `return -1` or `return 0`
     # Look for guard helper calls OR direct field checks gating return -1 / return dec
     guard_name_pat = re.compile(
-        r"\b(safe|nonreentrant|decide|leaf|waker|wake|sleep|guard|check|should_be_active|plat_children)\b",
+        r"(?:^|_)(safe|nonreentrant|decide|leaf|waker|guard|check|should_be_active|plat_children)(?:_|$)",
         re.I,
     )
 
@@ -722,6 +728,8 @@ def analyze_c_guard_for_wrapper(
             continue
         scan_txt = pre_body if cur == wrapper_name else cf.body
         all_guard_offsets |= extract_struct_offsets_from_c(scan_txt)
+        if dist_guard_pat.search(scan_txt):
+            has_float_dist = True
 
         # Find called static/internal C functions
         for m in re.finditer(r"\b([a-zA-Z_]\w*)\s*\(", scan_txt):
@@ -765,7 +773,7 @@ def analyze_c_guard_for_wrapper(
         if re.search(r"luaSJ_in_jit|phys_direct_action_decide|phys_vel_.*safe|setpos_.*safe|setrot_.*safe|setfaced_decide|retire_.*nonreentrant|retire_check|setparent_.*decide|setparent_check", pre_body):
             has_guard = True
 
-    return has_guard, all_guard_offsets, helpers
+    return has_guard, all_guard_offsets, helpers, has_float_dist
 
 
 def parse_win64_specs_and_calls(
@@ -913,7 +921,7 @@ def parse_win64_specs_and_calls(
                 is_dis = bool(meths) and all(
                     s.disabled for s in specs if f"{s.class_name}:{s.method_name}" in meths
                 )
-                has_g, g_offs, g_hlp = analyze_c_guard_for_wrapper(owner, rva_field, all_funcs)
+                has_g, g_offs, g_hlp, has_fdist = analyze_c_guard_for_wrapper(owner, rva_field, all_funcs)
                 engine_calls.append(
                     EngineCallSite(
                         platform="win64",
@@ -935,6 +943,7 @@ def parse_win64_specs_and_calls(
                         has_reentry_guard=has_g,
                         guard_offsets=g_offs,
                         guard_helpers=g_hlp,
+                        has_float_dist_guard=has_fdist,
                     )
                 )
 
@@ -1060,6 +1069,11 @@ def parse_linux_specs_and_calls(
     inline_call_re = re.compile(
         r"\(\(\s*([^()]+?\(\s*\*\s*\)\s*\([^()]*\))\s*\)\s*\(\s*g_opt_pie\s*\+\s*(DST_OFF_\w+)\s*\)\)\s*\("
     )
+    # Also catch function-pointer-passed engine targets (e.g. sj_dir_ent_retire_r27
+    # passing `(ent_retire_fn)(g_opt_pie + DST_OFF_DB_ENTITY_RETIRE_FN)` to a shared impl helper).
+    fnptr_arg_re = re.compile(
+        r"(?<!\()\(\s*(\w+)\s*\)\s*\(\s*g_opt_pie\s*\+\s*(DST_OFF_\w+)\s*\)"
+    )
 
     for fname, fdef in all_funcs.items():
         is_db_caller = fname in helper_to_wrappers
@@ -1069,10 +1083,17 @@ def parse_linux_specs_and_calls(
         local_typedefs.update(extract_typedefs_in_text(fdef.body))
 
         matches = []
+        matched_macro_pos: Set[Tuple[int, str]] = set()
         for m in call_re.finditer(fdef.body):
             matches.append((m.start(), m.group(1), m.group(2), None))
+            matched_macro_pos.add((m.start(2), m.group(2)))
         for m in inline_call_re.finditer(fdef.body):
             matches.append((m.start(), "<inline>", m.group(2), m.group(1)))
+            matched_macro_pos.add((m.start(2), m.group(2)))
+        for m in fnptr_arg_re.finditer(fdef.body):
+            if (m.start(2), m.group(2)) not in matched_macro_pos and m.group(1) in local_typedefs:
+                matches.append((m.start(), m.group(1), m.group(2), None))
+                matched_macro_pos.add((m.start(2), m.group(2)))
 
         for offset_in_body, td_name, rva_macro, inline_sig in matches:
             if rva_macro not in defines:
@@ -1095,7 +1116,7 @@ def parse_linux_specs_and_calls(
                     continue
                 seen_sites.add(key)
                 meths = wrapper_to_methods.get(owner, [])
-                has_g, g_offs, g_hlp = analyze_c_guard_for_wrapper(owner, rva_macro, all_funcs)
+                has_g, g_offs, g_hlp, has_fdist = analyze_c_guard_for_wrapper(owner, rva_macro, all_funcs)
                 engine_calls.append(
                     EngineCallSite(
                         platform="linux",
@@ -1117,6 +1138,7 @@ def parse_linux_specs_and_calls(
                         has_reentry_guard=has_g,
                         guard_offsets=g_offs,
                         guard_helpers=g_hlp,
+                        has_float_dist_guard=has_fdist,
                     )
                 )
 
@@ -1214,6 +1236,15 @@ class BinaryImage:
         # Component vtables (populated by discover_component_vtables)
         self.comp_vtables: List[int] = []
         self.comp_vslot_targets: Dict[int, Set[int]] = collections.defaultdict(set)
+
+        # Sleep-predicate vtables & dispatchers (populated by discover_sleep_predicate_vtables)
+        # Devirtualizes TrySleepEntity -> vcall [rax] (slot +0x00) across Win64 Client
+        # (global 0x1405faaf0), Win64 Server (0x140564400), and Linux Server (0x57dda8).
+        self.sleep_singleton_rvas: List[int] = []
+        self.sleep_vtables: List[int] = []
+        self.sleep_vslot0_targets: Set[int] = set()
+        self.sleep_vcall_fns: Set[int] = set()
+        self.sleep_init_fns: Set[int] = set()
 
         # Symbols (for DLL/SO Check B)
         self.sym_to_rva: Dict[str, int] = {}
@@ -1735,6 +1766,200 @@ class BinaryImage:
                     tgt = rel_map.get(vb + s, 0)
                     if self.text_va <= tgt < self.text_end:
                         self.comp_vslot_targets[s].add(tgt)
+
+    def discover_sleep_predicate_vtables(self) -> None:
+        """
+        Automatically discover the global sleep-predicate singleton (e.g. Win64 Client
+        0x1405faaf0, Win64 Server 0x140564400, Linux Server 0x57dda8), its three embedded
+        sleep-predicate vtables (Host/Server +0x08, Client +0x28, Offline +0x48), their
+        slot +0x00 targets (`operator()` -> `SetEntitySleeping` -> `cEntity::SetSleeping` ->
+        `Sim::CallLua("OnEntityWake"/"OnEntitySleep")`), and all sleep-predicate vcall
+        dispatchers (including recursive `TrySleepEntity` entity-tree visitors).
+        """
+        rel_map: Dict[int, int] = {}
+        if not self.is_pe and ".rela.dyn" in self.sections:
+            _, rsz, roff, _ = self.sections[".rela.dyn"]
+            for pos in range(roff, roff + rsz, 24):
+                r_offset, r_info, r_addend = struct.unpack_from("<QQq", self.data, pos)
+                if (r_info & 0xFFFFFFFF) == 8:  # R_X86_64_RELATIVE
+                    rel_map[r_offset] = r_addend
+
+        def read_vslot0(vtbl_rva: int) -> Optional[int]:
+            if self.is_pe:
+                pv = self.read_u64_rva(vtbl_rva)
+                if pv is None:
+                    return None
+                tgt = pv - self.img_base
+                return tgt if self.text_va <= tgt < self.text_end else None
+            tgt = rel_map.get(vtbl_rva, 0)
+            return tgt if self.text_va <= tgt < self.text_end else None
+
+        # Step 1: Identify small self-recursive slot-0 vcall visitors (`TrySleepEntity`),
+        # which call `QWORD PTR [rax]` (slot +0x00) and recurse over `entity->mChildren`.
+        cand_visitors: List[int] = []
+        for fn, vcs in self.vcalls.items():
+            if {sl for _, sl, _ in vcs} != {0}:
+                continue
+            callees = {t for _, t, _ in self.cg_direct.get(fn, ())}
+            if callees != {fn}:
+                continue
+            insns = self.get_function_insns(fn)
+            if len(insns) <= 45:
+                cand_visitors.append(fn)
+
+        if not cand_visitors:
+            return
+
+        re_rip_comment = re.compile(r"#\s*(?:0x)?([0-9a-fA-F]+)\b")
+        re_call_tgt = re.compile(r"^(?:0x)?([0-9a-f]+)(?:\s|$)")
+        re_store_off = re.compile(r"QWORD PTR \[([a-z0-9]+)([+-]0x[0-9a-fA-F]+)\],\s*([a-z0-9]+)")
+
+        # Step 2: Inspect callers of candidate visitors for the 3-way embedded sleep-predicate
+        # selector ([singleton+0x8], [singleton+0x28], [singleton+0x48]) + InitSleepPredicate call.
+        confirmed_visitors: Set[int] = set()
+        singleton_rvas: Set[int] = set()
+        init_fns: Set[int] = set()
+
+        for vis in cand_visitors:
+            for caller, edges in self.cg_direct.items():
+                if caller == vis:
+                    continue
+                call_sites = [r for r, t, _ in edges if t == vis]
+                if not call_sites:
+                    continue
+                c_ins = self.get_function_insns(caller)
+                for cr in call_sites:
+                    idx = next((i for i, x in enumerate(c_ins) if x.rva == cr), -1)
+                    if idx < 0:
+                        continue
+                    win = c_ins[max(0, idx - 35) : idx]
+                    sel_indices = [
+                        i
+                        for i, w in enumerate(win)
+                        if w.mn == "lea" and any(o in w.op for o in ("+0x8]", "+0x28]", "+0x48]"))
+                    ]
+                    sel_offs = {
+                        o
+                        for i in sel_indices
+                        for o in ("+0x8]", "+0x28]", "+0x48]")
+                        if o in win[i].op
+                    }
+                    if len(sel_offs) != 3:
+                        continue
+                    confirmed_visitors.add(vis)
+                    first_sel = min(sel_indices)
+                    last_sel = max(sel_indices)
+                    # Singleton load immediately precedes the +0x8/+0x28/+0x48 selection
+                    for w in win[max(0, first_sel - 8) : last_sel + 1]:
+                        if w.mn == "mov" and "[rip+" in w.op:
+                            mc = re_rip_comment.search(w.op)
+                            if mc:
+                                singleton_rvas.add(int(mc.group(1), 16) - self.img_base)
+                    # InitSleepPredicate is a small leaf called strictly after the 3-way selector
+                    for w in win[last_sel + 1 :]:
+                        if w.mn == "call":
+                            om = w.op.split("#", 1)[0].strip()
+                            mt = re_call_tgt.match(om)
+                            if mt:
+                                tgt = int(mt.group(1), 16) - self.img_base
+                                if self.text_va <= tgt < self.text_end and len(self.get_function_insns(tgt)) <= 12:
+                                    init_fns.add(tgt)
+
+        if not singleton_rvas:
+            return
+
+        # Step 3: Find the singleton constructor writing to `singleton_rva` and storing 3
+        # RIP-relative vtables at consecutive +0x20-spaced offsets (o, o+0x20, o+0x40).
+        vtbls_set: Set[int] = set()
+        targets_set: Set[int] = set()
+        for fn, insns in self.fn_insns.items():
+            writes_singleton = False
+            for ins in insns:
+                if ins.mn == "mov" and ins.op.startswith("QWORD PTR [rip"):
+                    mc = re_rip_comment.search(ins.op)
+                    if mc and (int(mc.group(1), 16) - self.img_base) in singleton_rvas:
+                        writes_singleton = True
+                        break
+            if not writes_singleton:
+                continue
+
+            reg_val: Dict[str, int] = {}
+            by_base: Dict[str, Dict[int, int]] = collections.defaultdict(dict)
+            for ins in insns[:120]:
+                if ins.mn == "lea" and "[rip+" in ins.op:
+                    dst = ins.op.split(",", 1)[0].strip()
+                    mc = re_rip_comment.search(ins.op)
+                    if mc:
+                        reg_val[dst] = int(mc.group(1), 16) - self.img_base
+                    else:
+                        reg_val.pop(dst, None)
+                    continue
+                if ins.mn == "mov":
+                    ms = re_store_off.match(ins.op)
+                    if ms and ms.group(3) in reg_val:
+                        base_r = ms.group(1)
+                        off = int(ms.group(2), 16)
+                        vrva = reg_val[ms.group(3)]
+                        if read_vslot0(vrva) is not None:
+                            by_base[base_r][off] = vrva
+                        continue
+                # Invalidate reg_val if destination register is overwritten by another instruction
+                if ins.op:
+                    dst = ins.op.split(",", 1)[0].strip()
+                    if dst in reg_val and "[" not in dst:
+                        reg_val.pop(dst, None)
+                if ins.mn == "call":
+                    reg_val.clear()
+
+            for omap in by_base.values():
+                for o in sorted(omap):
+                    if (o + 0x20) in omap and (o + 0x40) in omap:
+                        for oo in (o, o + 0x20, o + 0x40):
+                            vrva = omap[oo]
+                            tgt = read_vslot0(vrva)
+                            if tgt is not None:
+                                vtbls_set.add(vrva)
+                                targets_set.add(tgt)
+
+        if not targets_set:
+            return
+
+        # Step 4: Collect all sleep-predicate slot-0 vcall dispatchers:
+        #   (a) Confirmed recursive `TrySleepEntity` visitors,
+        #   (b) Direct callers of `InitSleepPredicate` that execute a slot-0 vcall directly
+        #       (or load slot-0 via `mov reg, QWORD PTR [reg]` and tail-jump `jmp reg`), and
+        #   (c) Direct callees invoked immediately after `InitSleepPredicate` whose vcalls
+        #       exclusively target slot +0x00 (e.g. spatial-grid sleep visitors).
+        dispatchers: Set[int] = set(confirmed_visitors)
+        for fn, edges in self.cg_direct.items():
+            init_call_rvas = [r for r, t, _ in edges if t in init_fns]
+            if not init_call_rvas:
+                continue
+            if any(sl == 0 for _, sl, _ in self.vcalls.get(fn, ())):
+                dispatchers.add(fn)
+            elif fn in self.indirect_calls:
+                f_ins = self.get_function_insns(fn)
+                for irva, iop in self.indirect_calls[fn]:
+                    if any(0 < irva - cr < 0x40 for cr in init_call_rvas):
+                        # e.g. Linux 0xc3c20: `mov rax, QWORD PTR [rax]; ... jmp rax`
+                        if any(
+                            cr < w.rva < irva and w.mn == "mov" and f"{iop},QWORD PTR [{iop}]" in w.op
+                            for cr in init_call_rvas
+                            for w in f_ins
+                        ):
+                            dispatchers.add(fn)
+            for cr in init_call_rvas:
+                for r2, t2, _ in edges:
+                    if 0 < r2 - cr < 0x80 and t2 not in init_fns:
+                        v2 = self.vcalls.get(t2, ())
+                        if v2 and {sl for _, sl, _ in v2} == {0}:
+                            dispatchers.add(t2)
+
+        self.sleep_singleton_rvas = sorted(singleton_rvas)
+        self.sleep_vtables = sorted(vtbls_set)
+        self.sleep_vslot0_targets = targets_set
+        self.sleep_vcall_fns = dispatchers
+        self.sleep_init_fns = init_fns
 
 
 # ---------------------------------------------------------------------------
@@ -2692,6 +2917,8 @@ class SinkPathInfo:
     branch_callee_fn: int
     guard_offsets: Set[int]  # Binary struct offsets controlling reachability to this sink branch
     qword_vec_pairs: List[Tuple[int, int]]  # Exact QWORD PTR std::vector (begin, end) pairs guarding this path
+    via_sleep_vcall: bool = False
+    distance_pos_offset: Optional[int] = None  # Struct offset of position Vector3 passed to UpdateEntityPosition's comiss distance guard (e.g. 0x50 mWorldPos)
 
 
 @dataclasses.dataclass
@@ -2716,7 +2943,11 @@ class CheckCFinding:
 
 
 def extract_branch_guard_info(
-    bin_img: BinaryImage, fn_rva: int, target_callee_rva: int, is_vcall_slot: Optional[int] = None
+    bin_img: BinaryImage,
+    fn_rva: int,
+    target_callee_rva: int,
+    is_vcall_slot: Optional[int] = None,
+    include_uncond_pre: bool = True,
 ) -> Tuple[Set[Tuple[int, int]], Set[int]]:
     """
     Given function `fn_rva` that calls `target_callee_rva` (or a virtual slot `is_vcall_slot`),
@@ -2735,10 +2966,16 @@ def extract_branch_guard_info(
 
     call_indices: List[int] = []
     re_t = re.compile(r"^(?:0x)?([0-9a-f]+)(?:\s|$)")
+    re_vcall_slot0 = re.compile(r"QWORD PTR \[([a-z0-9]+)(?:\+0x0)?\]")
     for idx, ins in enumerate(insns):
         if is_vcall_slot is not None:
-            if ins.mn in ("call", "jmp") and f"+0x{is_vcall_slot:x}]" in ins.op:
-                call_indices.append(idx)
+            if ins.mn in ("call", "jmp"):
+                if is_vcall_slot == 0:
+                    mv0 = re_vcall_slot0.search(ins.op)
+                    if mv0 and mv0.group(1) != "rip":
+                        call_indices.append(idx)
+                elif f"+0x{is_vcall_slot:x}]" in ins.op:
+                    call_indices.append(idx)
         else:
             if ins.mn in ("call", "jmp"):
                 op_main = ins.op.split("#", 1)[0].strip()
@@ -2847,11 +3084,57 @@ def extract_branch_guard_info(
         return False
 
     cur_rbp_fp = fn_uses_rbp_fp(insns)
+    rva_to_idx = {ins.rva: i for i, ins in enumerate(insns)}
+
+    def is_cold_bounce_back(tgt_rva: int, call_rva: int) -> bool:
+        """Return True if a forward cold stub (`tgt_rva > call_rva`) immediately jumps back before `call_rva`."""
+        ti = rva_to_idx.get(tgt_rva)
+        if ti is None:
+            return False
+        for k in range(ti, min(len(insns), ti + 4)):
+            ki = insns[k]
+            if ki.mn == "jmp":
+                om = ki.op.split("#", 1)[0].strip()
+                mk = re_t.match(om)
+                if mk and int(mk.group(1), 16) - bin_img.img_base <= call_rva:
+                    return True
+                return False
+            if ki.mn in ("ret", "retq", "call"):
+                return False
+        return False
+
+    def is_epilogue_block(tgt_rva: int, call_rva: int) -> bool:
+        """Return True if a backward target (`tgt_rva < call_rva`) is a shared early-exit epilogue hitting `ret`."""
+        ti = rva_to_idx.get(tgt_rva)
+        if ti is None:
+            return False
+        for k in range(ti, min(len(insns), ti + 12)):
+            ki = insns[k]
+            if ki.rva >= call_rva:
+                return False
+            if ki.mn in ("ret", "retq"):
+                return True
+            if ki.mn == "jmp":
+                return False
+        return False
+
+    def fallthrough_hits_ret(branch_idx: int, tgt_rva: int) -> bool:
+        """Return True if falling through after a conditional branch immediately hits `ret` before `tgt_rva`."""
+        for k in range(branch_idx + 1, min(len(insns), branch_idx + 7)):
+            ki = insns[k]
+            if ki.rva >= tgt_rva:
+                return False
+            if ki.mn in ("ret", "retq"):
+                return True
+            if ki.mn in ("call", "jmp") or ki.mn.startswith("j"):
+                return False
+        return False
+
     for cidx in call_indices:
         call_rva = insns[cidx].rva
         guard_branches: List[int] = []
-        # Scan all preceding conditional jumps that skip PAST call_rva (true dominating
-        # guards, including loop-empty checks >48 insns above a call inside the loop body).
+        # Scan all preceding conditional jumps that skip PAST call_rva, jump backward to
+        # a GCC shared early-exit epilogue block, or fall through to an inline early `ret`.
         for j in range(0, cidx):
             jins = insns[j]
             if jins.mn.startswith("j") and jins.mn != "jmp":
@@ -2859,13 +3142,21 @@ def extract_branch_guard_info(
                 mt = re_t.match(op_main)
                 if mt:
                     jtgt = int(mt.group(1), 16) - bin_img.img_base
-                    if jtgt > call_rva:
+                    if jtgt > call_rva and not is_cold_bounce_back(jtgt, call_rva):
+                        guard_branches.append(j)
+                    elif jtgt < call_rva and is_epilogue_block(jtgt, call_rva):
+                        guard_branches.append(j)
+                    elif jins.rva < jtgt <= call_rva and fallthrough_hits_ret(j, jtgt):
                         guard_branches.append(j)
                     elif j + 1 < cidx and insns[j + 1].mn == "jmp":
                         om2 = insns[j + 1].op.split("#", 1)[0].strip()
                         mt2 = re_t.match(om2)
-                        if mt2 and int(mt2.group(1), 16) - bin_img.img_base > call_rva:
-                            guard_branches.append(j)
+                        if mt2:
+                            jtgt2 = int(mt2.group(1), 16) - bin_img.img_base
+                            if (jtgt2 > call_rva and not is_cold_bounce_back(jtgt2, call_rva)) or (
+                                jtgt2 < call_rva and is_epilogue_block(jtgt2, call_rva)
+                            ):
+                                guard_branches.append(j)
         for jb in guard_branches:
             win = insns[max(0, jb - 9) : jb + 1]
             p_w, o_w = scan_window(win, cur_rbp_fp)
@@ -2883,13 +3174,60 @@ def extract_branch_guard_info(
                                 p_h, o_h = scan_window(hlp_ins[:25], fn_uses_rbp_fp(hlp_ins))
                                 qword_pairs |= p_h
                                 cond_offsets |= o_h
-        if not guard_branches:
+        if not guard_branches and include_uncond_pre:
             win_pre = insns[max(0, cidx - 8) : cidx]
             p_pre, o_pre = scan_window(win_pre, cur_rbp_fp)
             qword_pairs |= p_pre
             cond_offsets |= o_pre
 
     return qword_pairs, cond_offsets
+
+
+def extract_distance_pos_offset(
+    bin_img: BinaryImage, caller_fn: int, update_fn: int, sleep_fn: int
+) -> Optional[int]:
+    """
+    If `update_fn` (e.g. UpdateEntityPosition) gates its call to `sleep_fn` (TrySleepEntity)
+    behind a float squared-distance comparison (`mulss` + `comiss` + skip branch), extract the
+    struct byte offset passed by `caller_fn` (e.g. `lea r9/rcx, [tr+0x50]` for `mWorldPos`)
+    as the 4th argument to `update_fn`. Returns None if no such distance guard exists.
+    """
+    u_ins = bin_img.get_function_insns(update_fn)
+    c_ins = bin_img.get_function_insns(caller_fn)
+    if not u_ins or not c_ins:
+        return None
+    re_t = re.compile(r"^(?:0x)?([0-9a-f]+)(?:\s|$)")
+
+    # 1. Confirm `update_fn` executes `mulss` + `comiss` shortly before calling `sleep_fn`.
+    has_dist_cmp = False
+    for idx, ins in enumerate(u_ins):
+        if ins.mn in ("call", "jmp"):
+            om = ins.op.split("#", 1)[0].strip()
+            mt = re_t.match(om)
+            if mt and int(mt.group(1), 16) - bin_img.img_base == sleep_fn:
+                win = u_ins[max(0, idx - 32) : idx]
+                if any(w.mn == "mulss" for w in win) and any(w.mn in ("comiss", "ucomiss") for w in win):
+                    has_dist_cmp = True
+                    break
+    if not has_dist_cmp:
+        return None
+
+    # 2. Find `lea <arg4>, [<reg>+0xNN]` shortly before `caller_fn` calls `update_fn`.
+    #    Win64 4th integer/pointer arg = r9; SysV 4th integer/pointer arg = rcx.
+    arg4_reg = "r9" if bin_img.abi == "win64" else "rcx"
+    re_lea_arg4 = re.compile(rf"^{arg4_reg},\[([a-z0-9]+)\+(0x[0-9a-fA-F]+)\]$")
+    for idx, ins in enumerate(c_ins):
+        if ins.mn in ("call", "jmp"):
+            om = ins.op.split("#", 1)[0].strip()
+            mt = re_t.match(om)
+            if mt and int(mt.group(1), 16) - bin_img.img_base == update_fn:
+                win = c_ins[max(0, idx - 10) : idx]
+                for w in reversed(win):
+                    if w.mn == "lea":
+                        ml = re_lea_arg4.match(w.op.split("#", 1)[0].strip())
+                        if ml and ml.group(1) not in ("rsp", "rbp", "rip"):
+                            return int(ml.group(2), 16)
+    return None
 
 
 def discover_internal_lua_sinks(bin_img: BinaryImage, base_sinks: Dict[int, str]) -> Dict[int, str]:
@@ -2958,14 +3296,17 @@ def run_check_c(
                 can_reach_t1_direct[u] = (dv + 1, v, sname)
                 q_rev.append(u)
 
-    # Also build component-vtable-augmented reverse reachability (devirtualizing known component slots!)
-    # Only devirtualize component vtable slots where slot_off in [0x00..0xa0] and slot has <= 55 targets
-    # (excludes generic slot +0x00 destructor unless it's a known functor/component call)
+    # Also build component-vtable + sleep-predicate-vtable augmented reverse reachability.
+    # Component vtables devirtualize slots 0x08..0xa0 on genuine cEntityComponent dispatchers;
+    # sleep-predicate vtables devirtualize slot +0x00 (`vcall [rax]`) on discovered sleep-predicate
+    # dispatchers (e.g. `TrySleepEntity` 0x11a2f0/0x11a1f0 CLI, 0x10d4b0/0x10d3b0 SRV,
+    # 0x1b3280/0x1b2fa0 Linux -> SetEntitySleeping -> cEntity::SetSleeping -> OnEntityWake/Sleep).
     devirt_slots = {
         sl: tgts
         for sl, tgts in bin_img.comp_vslot_targets.items()
         if 0x08 <= sl <= 0xA0 and len(tgts) > 0
     }
+    sleep_targets = sorted(bin_img.sleep_vslot0_targets)
     rev_devirt: Dict[int, List[Tuple[int, Optional[int]]]] = collections.defaultdict(list)
     for u, edges in bin_img.cg_direct.items():
         for _, v, _ in edges:
@@ -2977,6 +3318,10 @@ def run_check_c(
             if slot_off in devirt_slots:
                 for tgt in devirt_slots[slot_off]:
                     rev_devirt[tgt].append((u, slot_off))
+    if sleep_targets:
+        for u in bin_img.sleep_vcall_fns:
+            for tgt in sleep_targets:
+                rev_devirt[tgt].append((u, 0))
 
     can_reach_t1_devirt: Dict[int, Tuple[int, int, Optional[int], str]] = {}
     q_rev2 = collections.deque()
@@ -2992,6 +3337,38 @@ def run_check_c(
             if u not in can_reach_t1_devirt:
                 can_reach_t1_devirt[u] = (dv + 1, v, vslot, sname)
                 q_rev2.append(u)
+
+    # Reverse reachability specifically for functions that can reach a Tier-1 sink through
+    # at least one devirtualized vcall (component vcall OR sleep-predicate vcall).
+    # Keeping this separate from `can_reach_t1_direct` ensures hub functions like
+    # `UpdateEntityPosition` expose BOTH their direct mPlatformChildren path AND their
+    # distinct `TrySleepEntity -> [vcall+0x0] -> OnEntityWake/OnEntitySleep` path!
+    can_reach_t1_via_vcall: Set[int] = set()
+    q_rev_vc: collections.deque = collections.deque()
+    for u, vcs in bin_img.vcalls.items():
+        if not bin_img.is_component_vcall_fn(u):
+            continue
+        for _, slot_off, _ in vcs:
+            if slot_off in devirt_slots and any(
+                tgt in can_reach_t1_direct for tgt in devirt_slots[slot_off]
+            ):
+                if u not in can_reach_t1_via_vcall:
+                    can_reach_t1_via_vcall.add(u)
+                    q_rev_vc.append((u, 0))
+                break
+    if sleep_targets and any(tgt in can_reach_t1_direct for tgt in sleep_targets):
+        for u in bin_img.sleep_vcall_fns:
+            if u not in can_reach_t1_via_vcall:
+                can_reach_t1_via_vcall.add(u)
+                q_rev_vc.append((u, 0))
+    while q_rev_vc:
+        v, dv = q_rev_vc.popleft()
+        if dv >= 10:
+            continue
+        for u in rev_direct.get(v, ()):
+            if u not in can_reach_t1_via_vcall:
+                can_reach_t1_via_vcall.add(u)
+                q_rev_vc.append((u, dv + 1))
 
     def reconstruct_direct_path(start: int) -> List[int]:
         path = [start]
@@ -3080,27 +3457,53 @@ def run_check_c(
         seen_branch_keys: Set[Tuple[int, int, Optional[int]]] = set()
 
         def collect_path_guards(
-            nodes: List[Tuple[int, Optional[int]]]
-        ) -> Tuple[List[Tuple[int, int]], Set[int]]:
+            nodes: List[Tuple[int, Optional[int]]],
+            is_sleep_path: bool = False,
+        ) -> Tuple[List[Tuple[int, int]], Set[int], Optional[int]]:
             """
-            Walk up to 5 hops along a sink-reaching path, collecting ALL genuine
+            Walk up to 7 hops along a sink-reaching path, collecting ALL genuine
             QWORD PTR std::vector guard pairs (e.g. mComponents, mPlatformChildren,
-            mChildren, mFollowers) and controlling branch condition offsets.
+            mChildren, mFollowers), controlling branch condition offsets, and (for
+            sleep-predicate paths through UpdateEntityPosition) any float-distance
+            position Vector3 struct offset (`mWorldPos +0x50`).
             """
             all_vp: Set[Tuple[int, int]] = set()
             all_go: Set[int] = set()
-            # Walk up to 7 edges before hitting the Lua sink (covers e.g. SetPosition ->
-            # inner -> UpdateEntityPosition -> helper -> OffsetPosition -> UpdateActiveState)
-            limit = min(len(nodes) - 1, 7)
+            dist_pos_off: Optional[int] = None
+            # Walk up to 8 edges before hitting the Lua sink (covers e.g. SetPosition ->
+            # inner -> UpdateEntityPosition -> TrySleepEntity -> [vcall+0x0]->SleepPred ->
+            # SetEntitySleeping -> cEntity::SetSleeping -> Sim::CallLua -> lua_pcall).
+            limit = min(len(nodes) - 1, 8)
+            past_sleep_vcall = False
             for idx in range(limit):
                 u_n, _ = nodes[idx]
                 v_n, v_slot = nodes[idx + 1]
                 if v_n in tier1_rvas:
                     break
-                vp, go = extract_branch_guard_info(bin_img, u_n, v_n, is_vcall_slot=v_slot)
+                vp, go = extract_branch_guard_info(
+                    bin_img,
+                    u_n,
+                    v_n,
+                    is_vcall_slot=v_slot,
+                    include_uncond_pre=not is_sleep_path,
+                )
+                # After the sleep-predicate vcall (`[vcall+0x0] -> SleepPredicate ->
+                # cEntityManager::SetEntitySleeping -> cEntity::SetSleeping`), vector
+                # loops belong to cEntityManager's internal awake-entity list (+0x10/+0x18),
+                # NOT caller-checkable child-entity vectors, and small offsets (< 0x80) inside
+                # SleepPredicate/SetEntitySleeping belong to internal predicate/manager structs
+                # (e.g. predicate->mForceUpdate +0x18), NOT cTransformComponent->mEntity (+0x18).
+                if is_sleep_path and past_sleep_vcall:
+                    vp = set()
+                    go = {o for o in go if o >= 0x80}
                 all_vp |= vp
                 all_go |= go
-            return sorted(all_vp), all_go
+                if is_sleep_path and v_slot == 0 and u_n in bin_img.sleep_vcall_fns:
+                    past_sleep_vcall = True
+                if is_sleep_path and dist_pos_off is None and v_n in bin_img.sleep_vcall_fns and idx >= 1:
+                    caller_fn = nodes[idx - 1][0]
+                    dist_pos_off = extract_distance_pos_offset(bin_img, caller_fn, u_n, v_n)
+            return sorted(all_vp), all_go, dist_pos_off
 
         def explore_branches(u: int, prefix: List[int], depth: int) -> None:
             if depth > 3:
@@ -3127,7 +3530,7 @@ def run_check_c(
                             tail = reconstruct_direct_path(v)
                             full = prefix + tail
                             full_nodes: List[Tuple[int, Optional[int]]] = [(x, None) for x in full]
-                            vp_all, go_all = collect_path_guards(full_nodes)
+                            vp_all, go_all, _ = collect_path_guards(full_nodes)
                             sname = all_sinks.get(full[-1], can_reach_t1_direct[v][2])
                             direct_t1_paths.append(
                                 SinkPathInfo(
@@ -3141,10 +3544,18 @@ def run_check_c(
                                     qword_vec_pairs=vp_all,
                                 )
                             )
-                elif v in can_reach_t1_devirt and depth < 2:
-                    explore_branches(v, prefix + [v], depth + 1)
 
-            # Component vcall edges at u (ONLY for genuine cEntityComponent dispatchers!)
+        def explore_vcall_branches(u: int, prefix: List[int], depth: int, visited_vc: Set[int]) -> None:
+            """
+            Explore devirtualized component-vcall AND sleep-predicate vcall paths (up to depth 5)
+            independently of `can_reach_t1_direct`, so hubs like `UpdateEntityPosition` expose
+            `TrySleepEntity -> [vcall+0x0] -> SleepPredicate -> SetEntitySleeping -> SetSleeping -> lua_pcall`.
+            """
+            if depth > 5:
+                return
+            bin_img.get_function_insns(u)
+
+            # 1. Component vcall edges at u (ONLY for genuine cEntityComponent dispatchers!)
             if bin_img.is_component_vcall_fn(u):
                 seen_slots: Set[int] = set()
                 for _, slot_off, _ in bin_img.vcalls.get(u, ()):
@@ -3161,7 +3572,7 @@ def run_check_c(
                                 full_dev.append((tgt, slot_off))
                                 for x in tail[1:]:
                                     full_dev.append((x, None))
-                                vp_all, go_all = collect_path_guards(full_dev)
+                                vp_all, go_all, _ = collect_path_guards(full_dev, is_sleep_path=False)
                                 sname = all_sinks.get(tail[-1], can_reach_t1_direct[tgt][2])
                                 vcall_t1_paths.append(
                                     SinkPathInfo(
@@ -3173,14 +3584,54 @@ def run_check_c(
                                         branch_callee_fn=tgt,
                                         guard_offsets=go_all,
                                         qword_vec_pairs=vp_all,
+                                        via_sleep_vcall=False,
                                     )
                                 )
 
+            # 2. Sleep-predicate slot +0x00 vcall edges at u (e.g. TrySleepEntity -> vcall [rax])
+            if u in bin_img.sleep_vcall_fns and sleep_targets:
+                for tgt in sleep_targets:
+                    if tgt in can_reach_t1_direct:
+                        bkey = (u, tgt, 0)
+                        if bkey not in seen_branch_keys:
+                            seen_branch_keys.add(bkey)
+                            tail = reconstruct_direct_path(tgt)
+                            full_dev = [(x, None) for x in prefix]
+                            full_dev.append((tgt, 0))
+                            for x in tail[1:]:
+                                full_dev.append((x, None))
+                            vp_all, go_all, dist_off = collect_path_guards(full_dev, is_sleep_path=True)
+                            sname = all_sinks.get(tail[-1], can_reach_t1_direct[tgt][2])
+                            vcall_t1_paths.append(
+                                SinkPathInfo(
+                                    sink_name=sname,
+                                    sink_tier=1,
+                                    via_vcall=True,
+                                    path_str=fmt_devirt_path(full_dev),
+                                    branch_root_fn=u,
+                                    branch_callee_fn=tgt,
+                                    guard_offsets=go_all,
+                                    qword_vec_pairs=vp_all,
+                                    via_sleep_vcall=True,
+                                    distance_pos_offset=dist_off,
+                                )
+                            )
+
+            if depth >= 5:
+                return
+            for _, v, _ in bin_img.cg_direct.get(u, ()):
+                if v in can_reach_t1_via_vcall and v not in prefix and v not in visited_vc:
+                    # Only mark `v` visited along the current call chain (and skip re-exploring
+                    # already-saturated vcall hubs once all their vcalls have been emitted).
+                    explore_vcall_branches(v, prefix + [v], depth + 1, visited_vc)
+
         explore_branches(rva, [rva], 0)
+        if rva in can_reach_t1_via_vcall:
+            explore_vcall_branches(rva, [rva], 0, set())
         if rva in can_reach_t1_direct and not direct_t1_paths:
             full = reconstruct_direct_path(rva)
             full_nodes = [(x, None) for x in full]
-            vp_all, go_all = collect_path_guards(full_nodes)
+            vp_all, go_all, _ = collect_path_guards(full_nodes)
             direct_t1_paths.append(
                 SinkPathInfo(
                     sink_name=all_sinks.get(full[-1], can_reach_t1_direct[rva][2]),
@@ -3208,6 +3659,8 @@ def run_check_c(
             comp_vec_pair = (0x100, 0x108) if bin_img.abi == "win64" else (0xD0, 0xD8)
             # Conjunctive cPhysicsWaker leaf guard (phys->mWaker +0x20 and waker->mEnabled).
             waker_guard_offs = {0x20, 0x50} if bin_img.abi == "win64" else {0x20, 0x68}
+            # Conjunctive sleep-manager leaf guard (ent->mInWorld + em->mSleepEnabled).
+            sleep_guard_offs = {0x1C9, 0x268} if bin_img.abi == "win64" else {0x1B1, 0x220}
 
             # First-order path-condition coverage:
             #   Along ONE path P (v0 -> v1 -> ... -> sink), all guards are CONJUNCTIVE (AND):
@@ -3230,13 +3683,39 @@ def run_check_c(
                         and waker_guard_offs.issubset(c_offs)
                     ):
                         continue
+                    # For sleep-predicate vcall paths whose ONLY vector pair is mComponents
+                    # (e.g. cEntity::SetParent's GetComponent<cInventoryComponent> check),
+                    # a downstream sleep-manager guard ({mInWorld, mSleepEnabled}) conjunctively
+                    # blocks TrySleepEntity -> OnEntityWake/OnEntitySleep.
+                    if (
+                        p.via_sleep_vcall
+                        and set(p.qword_vec_pairs) == {comp_vec_pair}
+                        and sleep_guard_offs.issubset(p.guard_offsets)
+                        and sleep_guard_offs.issubset(c_offs)
+                    ):
+                        continue
                     bad.append(
                         f"MISSING_VEC_GUARD({','.join(f'+0x{a:x}/+0x{b:x}' for a, b in p.qword_vec_pairs)}): {p.path_str}"
                     )
-                elif p.guard_offsets:
-                    if not (p.guard_offsets & c_offs):
+                else:
+                    if p.guard_offsets and not (p.guard_offsets & c_offs):
                         bad.append(
                             f"MISSING_FIELD_GUARD({','.join(f'+0x{o:x}' for o in sorted(p.guard_offsets)[:6])}): {p.path_str}"
+                        )
+                        continue
+                    # STARVEJIT-63 guard audit: when UpdateEntityPosition gates TrySleepEntity
+                    # behind a float squared-distance check on `tr + distance_pos_offset`
+                    # (mWorldPos +0x50) and the C guard uses a float distance bypass (allowing
+                    # mInWorld && mSleepEnabled to proceed when dsq <= 1.0f), the C guard MUST
+                    # read `distance_pos_offset` (not mLocalPos +0x38)!
+                    if (
+                        p.via_sleep_vcall
+                        and p.distance_pos_offset is not None
+                        and cs.has_float_dist_guard
+                        and p.distance_pos_offset not in c_offs
+                    ):
+                        bad.append(
+                            f"MISSING_WORLDPOS_GUARD(+0x{p.distance_pos_offset:x}): {p.path_str}"
                         )
             return bad
 
@@ -3343,6 +3822,13 @@ def run_verification_for_rev(
         )
     if not bin_lin.comp_vtables:
         bin_lin.discover_component_vtables()
+    # Ensure sleep-predicate vtables & TrySleepEntity dispatchers discovered on all 3 binaries
+    if not bin_srv.sleep_vtables:
+        bin_srv.discover_sleep_predicate_vtables()
+    if not bin_cli.sleep_vtables:
+        bin_cli.discover_sleep_predicate_vtables()
+    if not bin_lin.sleep_vtables:
+        bin_lin.discover_sleep_predicate_vtables()
 
     t_parse = time.perf_counter() - t0
     res: Dict = {
@@ -3358,6 +3844,12 @@ def run_verification_for_rev(
             "win64_srv_comp_vtables": len(bin_srv.comp_vtables),
             "win64_cli_comp_vtables": len(bin_cli.comp_vtables),
             "linux_srv_comp_vtables": len(bin_lin.comp_vtables),
+            "win64_srv_sleep_vtables": len(bin_srv.sleep_vtables),
+            "win64_cli_sleep_vtables": len(bin_cli.sleep_vtables),
+            "linux_srv_sleep_vtables": len(bin_lin.sleep_vtables),
+            "win64_srv_sleep_dispatchers": len(bin_srv.sleep_vcall_fns),
+            "win64_cli_sleep_dispatchers": len(bin_cli.sleep_vcall_fns),
+            "linux_srv_sleep_dispatchers": len(bin_lin.sleep_vcall_fns),
         },
     }
 
@@ -3471,6 +3963,12 @@ def print_summary(res: Dict) -> None:
         f"Component vtables discovered: win64_srv={c['win64_srv_comp_vtables']}, "
         f"win64_cli={c['win64_cli_comp_vtables']}, linux_srv={c['linux_srv_comp_vtables']}"
     )
+    print(
+        f"Sleep-predicate vtables discovered: win64_srv={c['win64_srv_sleep_vtables']} "
+        f"(dispatchers={c['win64_srv_sleep_dispatchers']}), "
+        f"win64_cli={c['win64_cli_sleep_vtables']} (dispatchers={c['win64_cli_sleep_dispatchers']}), "
+        f"linux_srv={c['linux_srv_sleep_vtables']} (dispatchers={c['linux_srv_sleep_dispatchers']})"
+    )
 
     if "check_a" in res:
         print(f"\n--- CHECK A: ABI Arg-Count & Live-In Registers ({res['check_a_seconds']:.2f}s) ---")
@@ -3536,8 +4034,11 @@ def print_summary(res: Dict) -> None:
                     for up in x["uncovered_paths"][:5]:
                         print(f"      UNCOVERED: {up}")
                     if tag in ("GUARDED", "DISABLED_IN_SPEC"):
-                        for p in (x["direct_tier1_paths"] + x["vcall_tier1_paths"])[:3]:
+                        for p in x["direct_tier1_paths"][:3]:
                             print(f"      path: {p['path_str']} (vec_pairs={p['qword_vec_pairs']})")
+                        for p in x["vcall_tier1_paths"][:3]:
+                            extra = f" dist_pos=0x{p['distance_pos_offset']:x}" if p.get("distance_pos_offset") is not None else ""
+                            print(f"      vcall: {p['path_str']} (vec_pairs={p['qword_vec_pairs']}{extra})")
 
 
 def evaluate_strict_failures(res: Dict) -> List[str]:

@@ -723,6 +723,57 @@ static void test_side_trace_unloaded_call_args_3c(void)
   printf("  [PASS] test_side_trace_unloaded_call_args_3c (BC_FUNCC Direct-Bridge/recff_stitch + BC_FUNCF MJIT)\n");
 }
 
+/* Test 7 (STARVEJIT-63 Live Bug #2): Unexpected C-API re-entry from an
+** IR_CALLXS direct leaf (was_direct == 1) MUST unconditionally arm deferred
+** trace flush on exit even when the callback itself does NOT call
+** debug.setupvalue or trigger any explicit flush.
+*/
+static void test_direct_reentry_always_arms_flush(void)
+{
+  lua_State *L = make_vm();
+  SJRuntimeSnapshot s_before, s_after;
+
+  reset_state(L, 1, 200);
+  memset(&s_before, 0, sizeof(s_before));
+  assert(starvejit_get_runtime_snapshot(L, &s_before) == 1);
+
+  const char *script =
+    "function __sj_cb()\n"
+    "  probe_inside_cb()\n"
+    "end\n"
+    "local sum = 0\n"
+    "for i = 1, 400 do\n"
+    "  direct_trigger(i)\n"
+    "  sum = sum + i\n"
+    "end\n"
+    "return sum\n";
+
+  if (luaL_dostring(L, script) != 0) {
+    fprintf(stderr, "FAIL test_direct_reentry_always_arms_flush: %s\n", lua_tostring(L, -1));
+    abort();
+  }
+  double sum = lua_tonumber(L, -1);
+  lua_pop(L, 1);
+
+  assert(sum == 80200.0);
+  assert(g_reentry_fired == 1);
+  assert(g_in_jit_before_pcall == 1);
+  assert(g_in_jit_inside_pcall == 0);
+  assert(g_in_jit_after_pcall == 1);
+  assert(g_live_traces_inside_cb > 0);
+  assert(g_flushes_inside_cb == s_before.traces_flushed);
+
+  memset(&s_after, 0, sizeof(s_after));
+  assert(starvejit_get_runtime_snapshot(L, &s_after) == 1);
+  assert(s_after.traces_flushed > s_before.traces_flushed);
+
+  assert_can_still_compile_and_flush(L, "direct_reentry_always_flushes");
+  lua_close(L);
+  printf("  [PASS] test_direct_reentry_always_arms_flush (flushes %llu->%llu)\n",
+         (unsigned long long)s_before.traces_flushed,
+         (unsigned long long)s_after.traces_flushed);
+}
+
 int main(void)
 {
   printf("Running StarveJIT VM Direct-Reentry & luaSJ_in_jit tests...\n");
@@ -731,6 +782,7 @@ int main(void)
   test_deferred_flush_on_vm_exit_interp();
   test_unwind_depth_no_leak();
   test_side_trace_unloaded_call_args_3c();
+  test_direct_reentry_always_arms_flush();
   printf("VM_DIRECT_REENTRY_OK\n");
   return 0;
 }
