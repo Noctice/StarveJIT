@@ -272,7 +272,7 @@ static int monitor(Process &process, const fs::path &telemetry)
             } else if (code == 0xcfffffffu && site.dump.empty() && !s.dump_written && !s.telemetry.crash_recorded) {
                 emit("GameHang","Application hang terminated (0xcfffffff)",s.role+":STATUS_APPLICATION_HANG");
             } else if (!site.reason.empty() || s.dump_written || s.telemetry.crash_recorded ||
-                       ((code & 0xc0000000u)==0xc0000000u && code!=0xc000013au && code!=0xcfffffffu)) {
+                       ((code & 0xc0000000u)==0xc0000000u && code!=0xc000013au && code!=0xcfffffffu && code!=0xffffffffu)) {
                 string msg = !site.reason.empty() ? site.reason : code ? s.exit_code : "DST crash dump";
                 emit("NativeCrash",msg,native_key(site,s.telemetry,s.role,code,msg));
             } else if (!s.pending.empty() && s.sent_lua_keys.size()<6) flush_lua();

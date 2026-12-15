@@ -657,6 +657,128 @@ LUA ERROR stack traceback:
         e5, _ = self.single("LuaError", body=c5)
         self.assertEqual(e5["exception"]["values"][0]["value"], "attempt to index field 'Transform' (a nil value)")
 
+        # 6. Verbatim STARVEJIT-4N/4P pattern: multiline inCaseOfPanic local var
+        # inside scripts/stacktrace.lua must NOT split into a second raw [string "..."] error
+        # or duplicate the embedded tab-indented frames.
+        c6 = """[00:16:49]: [string "../mods/workshop-3680356206/modmain.lua"]:98: attempt to call method 'IsValid' (a nil value)
+LUA ERROR stack traceback:
+scripts/stacktrace.lua:125 in (method) IsValid (Lua) <122-127>
+   err = [string "../mods/workshop-3680356206/modmain.lua"]:98: attempt to call method 'IsValid' (a nil value)
+   inCaseOfPanic = [string "../mods/workshop-3680356206/modmain.lua"]:98: attempt to call method 'IsValid' (a nil value)
+LUA ERROR stack traceback:
+\tscripts/stacktrace.lua:124 in (method) IsValid (Lua) <122-127>
+\t../mods/workshop-3680356206/modmain.lua:98 in (upvalue) IsOwnedCasket (Lua) <96-112>
+\t../mods/worksho [**truncated**]
+../mods/workshop-3680356206/modmain.lua:98 in (upvalue) IsOwnedCasket (Lua) <96-112>
+   self = table: 0x9f2bc3d8
+../mods/workshop-3680356206/modmain.lua:116 in (upvalue) FindOwnedCasket (Lua) <114-135>
+"""
+        e6, _ = self.single("LuaError", body=c6)
+        ex6 = e6["exception"]["values"][0]
+        self.assertEqual(ex6["value"], "attempt to call method 'IsValid' (a nil value)")
+        frames6 = ex6["stacktrace"]["frames"]
+        linenos6 = [(f["filename"], f["lineno"]) for f in frames6]
+        self.assertNotIn(("scripts/stacktrace.lua", 124), linenos6)
+        self.assertIn(("scripts/stacktrace.lua", 125), linenos6)
+        self.assertIn(("../mods/workshop-3680356206/modmain.lua", 116), linenos6)
+
+        # 7. Verbatim STARVEJIT-4C/4D pattern: Insight SetGlobalErrorWidget re-dump
+        # must NOT emit a duplicate [workshop-... (Insight)]-prefixed Sentry issue.
+        c7 = """[00:33:50]: [string "scripts/widgets/widget.lua"]:364: attempt to index field 'inst' (a nil value)
+LUA ERROR stack traceback:
+scripts/widgets/widget.lua:364 in (method) Kill (Lua) <352-375>
+../mods/workshop-3846094815/modmain.lua:3277 in (local) FitEquipmentTooltip (Lua) <3250-3300>
+[00:33:50]: [workshop-2189004162 (Insight)]:\tA crash has occured (THIS DOES NOT MEAN IT WAS INSIGHT, this is just Insight logging the crash)
+[00:33:50]: [workshop-2189004162 (Insight)]:\t\tTitle:\t警告！
+[00:33:50]: [workshop-2189004162 (Insight)]:\t\tText:\t[string "scripts/widgets/widget.lua"]:364: attempt to index field 'inst' (a nil value)
+LUA ERROR stack traceback:
+scripts/widgets/widget.lua:364 in (method) Kill (Lua) <352-375>
+../mods/workshop-3846094815/modmain.lua:3277 in (local) FitEquipmentTooltip (Lua) <3250-3300>
+"""
+        e7, _ = self.single("LuaError", body=c7)
+        self.assertEqual(e7["exception"]["values"][0]["value"], "attempt to index field 'inst' (a nil value)")
+        self.assertNotIn("traceback_count", e7["extra"])
+
+        # 8. Standalone Insight Text:\t prefix without the wrapper header must still
+        # strip the prefix and dedup with Klei's original error via identical fingerprint.
+        c8 = """[00:33:50]: [string "scripts/widgets/widget.lua"]:364: attempt to index field 'inst' (a nil value)
+LUA ERROR stack traceback:
+scripts/widgets/widget.lua:364 in (method) Kill (Lua) <352-375>
+[00:33:51]: [workshop-2189004162 (Insight)]:\t\tText:\t[string "scripts/widgets/widget.lua"]:364: attempt to index field 'inst' (a nil value)
+LUA ERROR stack traceback:
+scripts/widgets/widget.lua:364 in (method) Kill (Lua) <352-375>
+"""
+        e8, _ = self.single("LuaError", body=c8)
+        self.assertEqual(e8["exception"]["values"][0]["value"], "attempt to index field 'inst' (a nil value)")
+        self.assertEqual(e8["extra"]["traceback_count"], 2)
+
+    def test_post_header_lua_error_and_stale_prev_body(self):
+        # STARVEJIT-48..4K: an unrelated stamped line from an earlier second MUST NOT
+        # poison LUA ERROR stack traceback:, and the actual error message printed on
+        # the line immediately after LUA ERROR stack traceback: MUST be captured.
+        c_a = (
+            "[00:18:03]: Cheak FNC\t\n"
+            "[00:18:21]: LUA ERROR stack traceback:\n"
+            "bad argument #3 to 'OverrideSkinSymbol' (string expected, got nil)\t\n"
+        )
+        c_b = (
+            "[00:37:02]: [hslot][perf] scroll-open prefab=hslot_container ctor=0.00ms\n"
+            "[00:37:11]: LUA ERROR stack traceback:\n"
+            "bad argument #3 to 'OverrideSkinSymbol' (string expected, got nil)\t\n"
+        )
+        e_a, _ = self.single("LuaError", body=c_a)
+        e_b, _ = self.single("LuaError", body=c_b)
+        expected = "bad argument #3 to 'OverrideSkinSymbol' (string expected, got nil)"
+        self.assertEqual(e_a["exception"]["values"][0]["value"], expected)
+        self.assertEqual(e_b["exception"]["values"][0]["value"], expected)
+        self.assertEqual(e_a["fingerprint"], e_b["fingerprint"])
+
+        # Even if an unrelated log line shares the exact same timestamp, the
+        # post-header error line must override the speculative fallback.
+        c_same_sec = (
+            "[00:18:21]: [hslot][perf] scroll-open prefab=hslot_container ctor=0.00ms\n"
+            "[00:18:21]: LUA ERROR stack traceback:\n"
+            "bad argument #3 to 'OverrideSkinSymbol' (string expected, got nil)\n"
+            "=[C]:-1 in (method) OverrideSkinSymbol (C) <-1--1>\n"
+            "../mods/workshop-345692228/scripts/musha.lua:204 in (local) apply (Lua) <190-220>\n"
+        )
+        e_same, _ = self.single("LuaError", body=c_same_sec)
+        self.assertEqual(e_same["exception"]["values"][0]["value"], expected)
+        self.assertIn("../mods/workshop-345692228/scripts/musha.lua",
+                      [f["filename"] for f in e_same["exception"]["values"][0]["stacktrace"]["frames"]])
+
+        # A genuine same-second non-location error message BEFORE the traceback
+        # (with frames immediately following) must still be preserved.
+        c_pre = (
+            "[00:10:05]: not enough memory\n"
+            "LUA ERROR stack traceback:\n"
+            "scripts/foo.lua:12 in (local) bar (Lua) <10-20>\n"
+        )
+        e_pre, _ = self.single("LuaError", body=c_pre)
+        self.assertEqual(e_pre["exception"]["values"][0]["value"], "not enough memory")
+
+        # A stale earlier-second line with NO post-header error message must NOT
+        # leak into the LuaError message.
+        c_stale_only = (
+            "[00:10:01]: unrelated mod print\n"
+            "[00:10:05]: LUA ERROR stack traceback:\n"
+            "scripts/foo.lua:12 in (local) bar (Lua) <10-20>\n"
+        )
+        e_stale, _ = self.single("LuaError", body=c_stale_only)
+        self.assertEqual(e_stale["exception"]["values"][0]["value"], "Lua runtime error")
+
+    def test_exit_minus_one_is_unexpected_exit(self):
+        # STARVEJIT-50/51: external TerminateProcess(-1) (0xffffffff) with no dump
+        # and no recorded native crash must classify as UnexpectedExit, NOT NativeCrash.
+        self.env["SJ_TEST_EXIT_CODE"] = "0xffffffff"
+        try:
+            e, _ = self.single("UnexpectedExit", "exit_one", body="")
+            self.assertEqual(e["contexts"]["dst"]["exit_code"], "0xffffffff")
+            self.assertEqual(e["fingerprint"], ["UnexpectedExit", f"{ROLE}:in-game:exit-ffffffff"])
+            self.assertNotIn("0x", e["fingerprint"][1])
+        finally:
+            self.env.pop("SJ_TEST_EXIT_CODE", None)
+
     def test_teardown_exit_one_and_tabbed_load_fe(self):
         # STARVEJIT-1J: post-lua_close + auth-ticket-cancelled exit(1) must be suppressed.
         teardown = (
@@ -956,12 +1078,30 @@ LUA ERROR stack traceback:
 
         # A proxy DLL actually loaded from bin64/ MUST be detected while unloaded
         # siblings (dinput8.dll / winmm.dll) remain excluded.
-        sys_dbghelp = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "dbghelp.dll"
+        sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        sys_dbghelp = sys_root / "dbghelp.dll"
         if sys_dbghelp.exists():
             shutil.copy2(sys_dbghelp, local_bin / "dbghelp.dll")
             e_loaded, _ = self.single("LuaError", body=LUA, fixture_bin=local_fix)
             self.assertEqual(e_loaded["tags"]["third_party_dlls"], "dbghelp.dll")
             self.assertEqual(e_loaded["contexts"]["dst"]["third_party_dlls"], "dbghelp.dll")
+
+        # Co-loaded DontStarveLuaJIT2 DLLs (e.g. Injector.dll loaded from a workshop
+        # mod directory outside bin64/) MUST also surface in third_party_dlls.
+        sys_version = sys_root / "version.dll"
+        if sys_version.exists():
+            mod_dir = self.cwd / "workshop-3444078585"
+            mod_dir.mkdir()
+            injected = mod_dir / "Injector.dll"
+            shutil.copy2(sys_version, injected)
+            self.env["SJ_TEST_LOAD_DLL"] = str(injected)
+            try:
+                e_inj, _ = self.single("LuaError", body=LUA, fixture_bin=local_fix)
+                expected = "dbghelp.dll,Injector.dll" if sys_dbghelp.exists() else "Injector.dll"
+                self.assertEqual(e_inj["tags"]["third_party_dlls"], expected)
+                self.assertEqual(e_inj["contexts"]["dst"]["third_party_dlls"], expected)
+            finally:
+                self.env.pop("SJ_TEST_LOAD_DLL", None)
 
     def test_panic_and_exit(self):
         e,_=self.single("UnexpectedExit","startup_cold",prefix="")

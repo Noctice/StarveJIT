@@ -222,11 +222,14 @@ struct Diagnostics {
 
 private:
     std::string stamp;
+    std::string prev_stamp;
     std::string prev_stamped_body;
     bool prev_was_lifecycle = false;
     LuaFault current;
     bool collecting = false;
     bool first_frame_seen = false;
+    bool speculative_message = false;
+    bool in_panic_var = false;
     bool header_pending = false;
     bool in_crsm_summary = false;
     std::string crsm_stamp;

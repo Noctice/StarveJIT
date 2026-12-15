@@ -85,6 +85,9 @@ int main(int argc, char **argv)
     std::string mode=argv[1];
 #ifdef _WIN32
     SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+    if (const wchar_t *extra_dll = _wgetenv(L"SJ_TEST_LOAD_DLL")) {
+        if (*extra_dll) LoadLibraryW(extra_dll);
+    }
     DWORD pid=GetCurrentProcessId();
     HANDLE file=CreateFileW(L"telemetry.bin",GENERIC_WRITE|GENERIC_READ,
         FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,CREATE_ALWAYS,0,nullptr);

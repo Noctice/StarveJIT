@@ -250,7 +250,7 @@ void Diagnostics::finish_trace()
             const auto key = current.fingerprint_key();
             if (sent_lua_keys.count(key)) {
                 current = {};
-                collecting = header_pending = false;
+                collecting = first_frame_seen = speculative_message = in_panic_var = header_pending = false;
                 return;
             }
             const string norm_msg = normalize_for_fingerprint(current.reason());
@@ -279,6 +279,9 @@ void Diagnostics::finish_trace()
     }
     current = {};
     collecting = false;
+    first_frame_seen = false;
+    speculative_message = false;
+    in_panic_var = false;
     header_pending = false;
 }
 
@@ -348,6 +351,20 @@ static bool location(string_view &text, Frame &frame, bool traceback)
 static bool parse_lua_error_header(string_view body, Frame &frame, string &msg)
 {
     if (body.substr(0, 6) == "ERROR\t") body.remove_prefix(6);
+    // Strip mod crash-logger wrappers such as:
+    //   "[workshop-2189004162 (Insight)]:\t\tText:\t[string \"...\"]:364: ..."
+    if (!body.empty() && body.front() == '[') {
+        auto close = body.find("]:");
+        if (close != string_view::npos) {
+            string_view rest = body.substr(close + 2);
+            auto p = rest.find_first_not_of(" \t");
+            if (p != string_view::npos && rest.substr(p, 5) == "Text:") {
+                rest.remove_prefix(p + 5);
+                auto q = rest.find_first_not_of(" \t");
+                if (q != string_view::npos) body = rest.substr(q);
+            }
+        }
+    }
     if (!location(body,frame,false) || body.empty() || body.front() != ':') return false;
     body.remove_prefix(1);
     if (!body.empty() && body.front() == ' ') body.remove_prefix(1);
@@ -419,10 +436,12 @@ void Diagnostics::parse(const string &line)
 
     const string tbody = trim(body);
 
-    // Ignore CRSM (crash_recovery mod) formatted re-dump blocks so one error
-    // never splits into duplicate header-only or local-variable Sentry issues.
+    // Ignore CRSM (crash_recovery mod) and Insight formatted re-dump blocks so
+    // one error never splits into duplicate header-only or mod-prefixed issues.
     if (stamped && (tbody == "----------Lua Error Start----------" ||
-                    tbody.find("TRACEBACK\t#") == 0)) {
+                    tbody.find("TRACEBACK\t#") == 0 ||
+                    tbody.find("A crash has occured (THIS DOES NOT MEAN IT WAS INSIGHT") != string::npos ||
+                    tbody.find("A crash has occurred (THIS DOES NOT MEAN IT WAS INSIGHT") != string::npos)) {
         if (collecting || header_pending) finish_trace();
         in_crsm_summary = true;
         crsm_stamp = stamp;
@@ -447,6 +466,7 @@ void Diagnostics::parse(const string &line)
                 body.find("TRACEBACK\t") == 0 ||
                 body.find("----------") == 0 ||
                 tbody.find("[涉及模组") == 0 ||
+                body.find(" (Insight)]:") != string::npos ||
                 parse_lua_error_header(body, crsm_f, crsm_msg);
         }
         if (crsm_line) {
@@ -456,12 +476,26 @@ void Diagnostics::parse(const string &line)
         in_crsm_summary = false;
     }
 
+    // Ignore multiline embedded debug.traceback() printed inside stacktrace.lua's
+    // own "inCaseOfPanic = ..." local variable so one traceback never splits into two.
+    if (collecting && !stamped && in_panic_var) {
+        if (body.find("LUA ERROR stack traceback:") == 0 ||
+            (!body.empty() && body[0] == '\t')) {
+            return;
+        }
+        in_panic_var = false;
+    }
+
     if (body.find("LUA ERROR stack traceback:") == 0) {
         if (collecting) finish_trace();
         collecting = true;
         first_frame_seen = false;
-        if (!header_pending && current.message.empty() && !prev_stamped_body.empty() && !prev_was_lifecycle) {
+        speculative_message = false;
+        in_panic_var = false;
+        if (!header_pending && current.message.empty() && !prev_stamped_body.empty() &&
+            !prev_was_lifecycle && !stamp.empty() && prev_stamp == stamp) {
             current.message = prev_stamped_body;
+            speculative_message = true;
         }
         header_pending = false;
         return;
@@ -479,8 +513,10 @@ void Diagnostics::parse(const string &line)
             string t = first == string::npos ? "" : body.substr(first);
             auto eq = t.find(" = ");
             if (eq != string::npos && eq > 0) {
+                string var_name = t.substr(0, eq);
                 auto &vars = current.frames.back().vars;
-                vars.emplace_back(t.substr(0, eq), t.substr(eq+3));
+                vars.emplace_back(var_name, t.substr(eq+3));
+                in_panic_var = (var_name == "inCaseOfPanic");
                 return;
             }
         }
@@ -493,6 +529,22 @@ void Diagnostics::parse(const string &line)
                 current.frames.push_back(move(f));
             }
             first_frame_seen = true;
+            speculative_message = false;
+            return;
+        }
+        // Capture an error message printed immediately after "LUA ERROR stack traceback:"
+        // before any stack frames, overriding any speculative same-second fallback.
+        if (!first_frame_seen && current.frames.empty() && !tbody.empty() &&
+            tbody != "stack traceback:" &&
+            (current.message.empty() || speculative_message)) {
+            string msg;
+            if (parse_lua_error_header(body, f, msg)) {
+                current.message = move(msg);
+                current.frames.push_back(move(f));
+            } else {
+                current.message = tbody;
+            }
+            speculative_message = false;
             return;
         }
         return;
@@ -530,8 +582,9 @@ void Diagnostics::parse(const string &line)
             current.message = move(msg);
             current.frames.push_back(move(f));
             header_pending = true;
-            prev_stamped_body = body;
-            prev_was_lifecycle = false;
+            prev_stamped_body.clear();
+            prev_stamp.clear();
+            prev_was_lifecycle = true;
             return;
         }
     }
@@ -549,6 +602,7 @@ void Diagnostics::parse(const string &line)
     if (non_error_dump) {
         prev_was_lifecycle = true;
     } else {
+        prev_stamp = stamp;
         prev_stamped_body = tbody;
         prev_was_lifecycle = false;
     }

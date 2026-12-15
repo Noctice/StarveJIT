@@ -303,8 +303,14 @@ static void capture_live_minidump(HANDLE process, DWORD pid, NativeSite &site,
 
 static constexpr const wchar_t *kThirdPartyProxies[] = {
     L"d3d9.dll", L"d3d11.dll", L"dinput8.dll", L"dsound.dll",
-    L"dxgi.dll", L"opengl32.dll", L"version.dll", L"winhttp.dll",
-    L"winmm.dll", L"xinput1_3.dll", L"xinput1_4.dll"
+    L"dxgi.dll", L"iphlpapi.dll", L"opengl32.dll", L"version.dll",
+    L"winhttp.dll", L"winmm.dll", L"xinput1_3.dll", L"xinput1_4.dll"
+};
+
+// Non-system injector/runtime DLLs (e.g. DontStarveLuaJIT2) that are typically
+// loaded from workshop mod directories outside bin64/.
+static constexpr const wchar_t *kThirdPartyInjected[] = {
+    L"Injector.dll", L"frida-gum.dll"
 };
 
 static vector<wstring> third_party_proxy_list()
@@ -312,6 +318,17 @@ static vector<wstring> third_party_proxy_list()
     vector<wstring> list(begin(kThirdPartyProxies), end(kThirdPartyProxies));
 #ifdef SJ_TEST_FIXTURES
     if (const wchar_t *extra = _wgetenv(L"SJ_TEST_PROXY_DLL")) {
+        if (*extra) list.emplace_back(extra);
+    }
+#endif
+    return list;
+}
+
+static vector<wstring> third_party_injected_list()
+{
+    vector<wstring> list(begin(kThirdPartyInjected), end(kThirdPartyInjected));
+#ifdef SJ_TEST_FIXTURES
+    if (const wchar_t *extra = _wgetenv(L"SJ_TEST_INJECTED_DLL")) {
         if (*extra) list.emplace_back(extra);
     }
 #endif
@@ -348,18 +365,35 @@ static bool scan_loaded_third_party_dlls(DWORD pid, HANDLE process, bool can_rea
 {
     const wstring target_dir = normalize_win32_dir(dir);
     if (target_dir.empty()) return false;
+    wchar_t sys_buf[MAX_PATH]{};
+    wstring sys_dir;
+    UINT sys_len = GetSystemDirectoryW(sys_buf, MAX_PATH);
+    if (sys_len && sys_len < MAX_PATH) sys_dir = normalize_win32_dir(fs::path(sys_buf));
+
     const auto proxies = third_party_proxy_list();
-    vector<bool> found(proxies.size(), false);
+    const auto injected = third_party_injected_list();
+    vector<bool> found_proxy(proxies.size(), false);
+    vector<bool> found_injected(injected.size(), false);
     auto consider = [&](const wchar_t *full_path) {
         if (!full_path || !*full_path) return;
         fs::path mp(full_path);
         wstring mod_dir = normalize_win32_dir(mp.parent_path());
-        if (mod_dir.empty() || _wcsicmp(mod_dir.c_str(), target_dir.c_str()) != 0) return;
+        if (mod_dir.empty()) return;
         wstring leaf = mp.filename().wstring();
-        for (size_t i = 0; i < proxies.size(); ++i) {
-            if (_wcsicmp(leaf.c_str(), proxies[i].c_str()) == 0) {
-                found[i] = true;
-                break;
+        if (_wcsicmp(mod_dir.c_str(), target_dir.c_str()) == 0) {
+            for (size_t i = 0; i < proxies.size(); ++i) {
+                if (_wcsicmp(leaf.c_str(), proxies[i].c_str()) == 0) {
+                    found_proxy[i] = true;
+                    break;
+                }
+            }
+        }
+        if (sys_dir.empty() || _wcsicmp(mod_dir.c_str(), sys_dir.c_str()) != 0) {
+            for (size_t i = 0; i < injected.size(); ++i) {
+                if (_wcsicmp(leaf.c_str(), injected[i].c_str()) == 0) {
+                    found_injected[i] = true;
+                    break;
+                }
             }
         }
     };
@@ -402,11 +436,15 @@ static bool scan_loaded_third_party_dlls(DWORD pid, HANDLE process, bool can_rea
 
     if (!enumerated) return false;
     out.clear();
+    auto append = [&](const wstring &name) {
+        if (!out.empty()) out += ',';
+        out += fs::path(name).u8string();
+    };
     for (size_t i = 0; i < proxies.size(); ++i) {
-        if (found[i]) {
-            if (!out.empty()) out += ',';
-            out += fs::path(proxies[i]).u8string();
-        }
+        if (found_proxy[i]) append(proxies[i]);
+    }
+    for (size_t i = 0; i < injected.size(); ++i) {
+        if (found_injected[i]) append(injected[i]);
     }
     return true;
 }
