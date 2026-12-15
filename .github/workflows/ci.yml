@@ -38,10 +38,13 @@ jobs:
       - name: Run PUC-Rio Lua 5.1 differential test suite
         run: make diff-test
 
-      - name: Run VM Verifiers (#1 MCode + #2 High-VA/Poison/Asserts)
+      - name: Run VM Verifiers (#1 MCode + #2 High-VA/Asserts + #5 GC + #6 IR/SINK + #7 Bytecode)
         run: make verify-vm
 
-      - name: Run Differential Lua 5.1 Fuzzer (Verifier #4)
+      - name: Run ASan + UBSan Host Sanitizer Suite (Verifier #8)
+        run: make verify-san
+
+      - name: Run Differential Lua 5.1 & FFI Fuzzer (Verifier #4)
         run: make fuzz-diff FUZZ_COUNT=300
 
       - name: Cross-compile Windows x86-64 VM, dbghelp.dll proxy & Win64 tests

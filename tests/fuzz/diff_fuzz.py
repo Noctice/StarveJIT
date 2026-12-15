@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """StarveJIT Verifier #4: Structured Grammar-Based Differential Lua 5.1 Fuzzer.
 
-Generates diverse, adversarial Lua 5.1 programs across 22 grammar families:
+Generates diverse, adversarial Lua 5.1 programs across 26 grammar families +
+an internal FFI cdata 3-way differential mode (MJIT=1 vs MJIT=0 vs -joff):
   1. Polymorphic SJPIC dispatch (warmed monomorphic -> multi-way hub -> closures,
      C funcs, __call tables, non-callables inside pcall, GC anchor churn)
   2. Polymorphic OOP method dispatch (obj:act() across SJShape classes, __index
@@ -31,6 +32,11 @@ Generates diverse, adversarial Lua 5.1 programs across 22 grammar families:
  20. Store-separated SJPIC hubs (kind=1 & kind=2) + closure factories
  21. Wide-frame polymorphic callees (55..110 locals) + fresh coroutines
  22. Nested-arg calls f(obj, stdlib()) + BC_FNEW closure callees + coroutines
+ 23. Nested 2-3 level closures + shared grandparent upvalues + GC churn
+ 24. Polymorphic OOP metatable + own-key mutation + exact pairs()/next() order
+ 25. string.dump round-trip + starvejit.flush() + debug.sethook("c")
+ 26. Borderline giant-jump (~32,767 insns) + custom iterator for + while/repeat
+ 27. [FFI 3-way] cdata ptr/nil/64-bit/enum/metatype __eq/JIT loops/callbacks
 
 Differential oracle compares PUC-Rio Lua 5.1 (`lua5.1`) against StarveJIT:
   - MJIT1   (default Tier-1 + Tier-2 + Verifier #1/#2 if compiled with SJ_VERIFIER)
@@ -1134,6 +1140,309 @@ def gen_nested_arg_stitch_bridge(rng: random.Random, idx: int) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Generator 23: Nested 2-3 level closures + shared grandparent upvalues + GC churn
+# ---------------------------------------------------------------------------
+def gen_nested_closure_gc_churn(rng: random.Random, idx: int) -> str:
+    """Directly exercises nested closures mutating grandparent upvalues with
+    freshly allocated white tables/strings under incremental/full GC churn
+    (catches missed IR_OBAR / non-local upvalue write-barrier UAF bugs)."""
+    n_outer = rng.randint(60, 140)
+    gc_every = rng.choice([7, 13, 19])
+    three_level = rng.random() < 0.55
+    lines = [f"do -- nclgc_{idx}"]
+    lines.append("  local function make_gp(seed)")
+    lines.append("    local shared = { tag = 'init', id = seed, sub = { 0 } }")
+    lines.append("    local acc = 0")
+    lines.append("    local function gp(n)")
+    lines.append("      for i = 1, n do")
+    lines.append("        local outer = function(k)")
+    if three_level:
+        lines.append("          local mid = function(v)")
+        lines.append("            local inner = function(obj)")
+        lines.append("              shared = obj")
+        lines.append("              acc = (acc + obj.id + obj.sub[1]) % 1000003")
+        lines.append("            end")
+        lines.append("            inner(v)")
+        lines.append("          end")
+        lines.append("          mid({ tag = 't' .. tostring(k % 11), id = k * 3 + seed, sub = { k % 17 } })")
+    else:
+        lines.append("          local inner = function(obj)")
+        lines.append("            shared = obj")
+        lines.append("            acc = (acc + obj.id + obj.sub[1]) % 1000003")
+        lines.append("          end")
+        lines.append("          inner({ tag = 't' .. tostring(k % 11), id = k * 3 + seed, sub = { k % 17 } })")
+    lines.append("        end")
+    lines.append("        outer(i)")
+    lines.append(f"        if i % {gc_every} == 0 then")
+    lines.append("          collectgarbage('step', 4)")
+    lines.append("          local junk = {}; for j = 1, 24 do junk[j] = { tag = 'POISON', id = 999999, sub = { j } } end")
+    lines.append("        end")
+    lines.append("      end")
+    lines.append("      return shared.tag, shared.id, shared.sub[1], acc")
+    lines.append("    end")
+    lines.append("    return gp, function() return shared.tag, shared.id, acc end")
+    lines.append("  end")
+    lines.append(f"  local gp, rd = make_gp({rng.randint(1, 29)})")
+    lines.append("  collectgarbage('collect')")
+    lines.append(f"  local t1, id1, sub1, a1 = gp({n_outer})")
+    lines.append("  collectgarbage('collect')")
+    lines.append(f"  local t2, id2, sub2, a2 = gp({n_outer // 2})")
+    lines.append("  local rt, rid, racc = rd()")
+    lines.append(f"  emit('ncg{idx}', t1, id1, sub1, a1, t2, id2, sub2, a2, rt, rid, racc)")
+    lines.append("end")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Generator 24: Polymorphic OOP metatable + own-key mutation + exact pairs()/next() order
+# ---------------------------------------------------------------------------
+def gen_oop_mutation_pairs_order(rng: random.Random, idx: int) -> str:
+    """Exercises polymorphic OOP classes, own-key shadowing/deletion/rawset,
+    and asserts exact Lua 5.1 pairs()/next() key iteration order."""
+    n_cls = rng.randint(3, 6)
+    n_obj = rng.randint(18, 36)
+    keys = rng.sample(["alpha", "beta", "gamma", "delta", "eps", "zeta", "eta"], k=5)
+    lines = [f"do -- oopp_{idx}"]
+    lines.append("  local cls = {}")
+    for c in range(n_cls):
+        lines.append(f"  local C{c} = {{}}")
+        lines.append(f"  C{c}.__index = C{c}")
+        lines.append(f"  function C{c}:score(x) return (self.{keys[0]} or 0) + (self.{keys[1]} or 0) + x + {c*7+1} end")
+        lines.append(f"  cls[#cls+1] = C{c}")
+    lines.append("  local objs = {}")
+    lines.append(f"  for i = 1, {n_obj} do")
+    lines.append("    local o = setmetatable({}, cls[((i - 1) % #cls) + 1])")
+    lines.append(f"    o.{keys[0]} = i")
+    lines.append(f"    o.{keys[1]} = i * 2")
+    lines.append(f"    o.{keys[2]} = 'k' .. tostring(i % 5)")
+    lines.append("    if i % 3 == 0 then")
+    lines.append(f"      o.{keys[3]} = i + 10")
+    lines.append("    end")
+    lines.append("    objs[i] = o")
+    lines.append("  end")
+    lines.append("  local tot = 0")
+    lines.append("  for r = 1, 10 do")
+    lines.append("    for i = 1, #objs do")
+    lines.append("      local o = objs[i]")
+    lines.append("      tot = (tot + o:score(r)) % 1000003")
+    lines.append("      if r == 4 and i % 4 == 0 then")
+    lines.append("        o.score = function(self, x) return x * 5 + 3 end")
+    lines.append("      elseif r == 7 and i % 4 == 0 then")
+    lines.append("        rawset(o, 'score', nil)")
+    lines.append(f"        o.{keys[4]} = i * 3")
+    lines.append(f"        o.{keys[2]} = nil")
+    lines.append(f"        o.{keys[2]} = 're' .. tostring(i)")
+    lines.append("      end")
+    lines.append("    end")
+    lines.append("  end")
+    lines.append("  local pord = {}")
+    lines.append("  for i = 1, math.min(8, #objs) do")
+    lines.append("    local ks = {}")
+    lines.append("    for k, v in pairs(objs[i]) do ks[#ks+1] = tostring(k) .. '=' .. tostring(v) end")
+    lines.append("    local nk, nv = next(objs[i])")
+    lines.append("    local nks = {}")
+    lines.append("    while nk ~= nil do nks[#nks+1] = tostring(nk); nk, nv = next(objs[i], nk) end")
+    lines.append("    pord[#pord+1] = table.concat(ks, ',') .. ';' .. table.concat(nks, ',')")
+    lines.append("  end")
+    lines.append(f"  emit('oopp{idx}', tot, table.concat(pord, '/'))")
+    lines.append("end")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Generator 25: string.dump round-trip + starvejit.flush() + debug.sethook("c")
+# ---------------------------------------------------------------------------
+def gen_dump_flush_callhook(rng: random.Random, idx: int) -> str:
+    """Tests string.dump -> loadstring round-trip across hot loops, mid-run
+    starvejit.flush() (no-op on lua5.1), and debug.sethook('c') call-hook parity."""
+    n_iter = rng.randint(45, 95)
+    lines = [f"do -- dfch_{idx}"]
+    lines.append("  local function src_fn(n)")
+    lines.append("    local function step(a, b)")
+    lines.append("      if b <= 0 then return a end")
+    lines.append("      return step((a * 3 + b) % 99991, b - 1)")
+    lines.append("    end")
+    lines.append("    local t = { 1, 2, (function() return 3, 4, 5 end)() }")
+    lines.append("    local acc = t[1] + t[3] + t[5]")
+    lines.append("    for i = 1, n do")
+    lines.append("      acc = (acc + step(i, (i % 4) + 1)) % 1000003")
+    lines.append("    end")
+    lines.append("    return acc")
+    lines.append("  end")
+    lines.append("  local bc = string.dump(src_fn)")
+    lines.append("  local fn2 = assert(loadstring(bc))")
+    lines.append(f"  local r1 = src_fn({n_iter})")
+    lines.append("  if starvejit and starvejit.flush then starvejit.flush() end")
+    lines.append(f"  local r2 = fn2({n_iter})")
+    lines.append("  local hcnt = 0")
+    lines.append("  local function helper(x) return x * 2 + 1 end")
+    lines.append("  local function driver(m)")
+    lines.append("    local s = 0")
+    lines.append("    for i = 1, m do s = (s + helper(i)) % 1000003 end")
+    lines.append("    return s")
+    lines.append("  end")
+    lines.append("  driver(50)")
+    lines.append("  debug.sethook(function() local inf = debug.getinfo(2, 'S'); if inf and inf.what == 'Lua' then hcnt = hcnt + 1 end end, 'c')")
+    lines.append("  local r3 = driver(20)")
+    lines.append("  debug.sethook()")
+    lines.append("  if starvejit and starvejit.flush then starvejit.flush() end")
+    lines.append("  local r4 = driver(40)")
+    lines.append(f"  emit('dfch{idx}', r1, r2, r3, r4, hcnt)")
+    lines.append("end")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Generator 26: Borderline giant-jump (~32,767 insns) + custom iterator + while/repeat
+# ---------------------------------------------------------------------------
+def gen_borderline_giant_jump(rng: random.Random, idx: int) -> str:
+    """Exercises the 32,767 signed-int16 jump-offset boundary (STARVEJIT-3Z
+    jump-island relaxation) combined with custom-iterator for, while, and repeat."""
+    n_pad = rng.randint(32755, 33080)
+    mode = rng.choice(["if_skip", "for_custom", "while_repeat"])
+    lines = [f"do -- gjmp_{idx}"]
+    lines.append("  local function giant(flag, lim)")
+    lines.append("    local function my_iter(st, k)")
+    lines.append("      local nk = k + 1")
+    lines.append("      if nk > st.lim then return nil end")
+    lines.append("      return nk, nk * 3 + 1")
+    lines.append("    end")
+    lines.append("    local x = 0")
+    pad_chunk = "    x = x + 1\n" * 64
+    full_chunks, rem = divmod(n_pad, 64)
+    if mode == "if_skip":
+        lines.append("    if flag then")
+        lines.append(pad_chunk * full_chunks + ("    x = x + 1\n" * rem))
+        lines.append("    else")
+        lines.append("      x = 77")
+        lines.append("    end")
+        lines.append("    for k, v in my_iter, { lim = lim }, 0 do x = (x + v) % 1000003 end")
+        lines.append("    local w = 0; while w < 5 do w = w + 1; x = x + w end")
+        lines.append("    local r = 0; repeat r = r + 1; x = x + r until r >= 4")
+    elif mode == "for_custom":
+        lines.append("    for k, v in my_iter, { lim = lim }, 0 do")
+        lines.append("      if flag then")
+        lines.append(pad_chunk * full_chunks + ("      x = x + 1\n" * rem))
+        lines.append("      end")
+        lines.append("      x = (x + v) % 1000003")
+        lines.append("    end")
+        lines.append("    local w = 0; while w < 4 do w = w + 1; x = x + w end")
+    else:
+        lines.append("    local w = 0")
+        lines.append("    while w < 2 do")
+        lines.append("      w = w + 1")
+        lines.append("      if flag then")
+        lines.append(pad_chunk * full_chunks + ("      x = x + 1\n" * rem))
+        lines.append("      end")
+        lines.append("    end")
+        lines.append("    local r = 0; repeat r = r + 1; x = x + r until r >= 3")
+        lines.append("    for k, v in my_iter, { lim = lim }, 0 do x = (x + v) % 1000003 end")
+    lines.append("    return x")
+    lines.append("  end")
+    lines.append("  local a = giant(false, 6)")
+    lines.append("  local b = giant(true, 2)")
+    lines.append("  local bc = string.dump(giant)")
+    lines.append("  local giant2 = assert(loadstring(bc))")
+    lines.append("  local c = giant2(false, 6)")
+    lines.append("  local d = giant2(true, 2)")
+    lines.append(f"  emit('gjmp{idx}', a, b, c, d)")
+    lines.append("end")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Internal FFI cdata 3-Way Differential Generator (MJIT=1 vs MJIT=0 vs -joff)
+# ---------------------------------------------------------------------------
+def gen_ffi_cdata_program(seed: int) -> str:
+    """Generates standalone FFI cdata stress programs exercising ptr==nil,
+    0LL==0, 1LL==1LL, ptr1==ptr2, enum-to-string, ffi.metatype __eq/__add/
+    __index/__gc, 64-bit lj_carith_* JIT loops, and FFI callbacks."""
+    rng = random.Random(seed + 9000001)
+    n_loop = rng.randint(80, 180)
+    k_val = rng.randint(1, 31)
+    tag_id = seed
+    lines = [PRELUDE]
+    lines.append("local ffi = require('ffi')")
+    lines.append("ffi.cdef[[")
+    lines.append(f"  typedef enum {{ SJ_E_ZERO_{tag_id} = 0, SJ_E_ONE_{tag_id} = 1, SJ_E_TWO_{tag_id} = 2 }} sj_enum_{tag_id}_t;")
+    lines.append(f"  typedef struct {{ int32_t x; int32_t y; int64_t z; }} sj_vec_{tag_id}_t;")
+    lines.append(f"  typedef int (*sj_cb_{tag_id}_t)(int a, int b);")
+    lines.append("]]")
+    lines.append("do")
+    lines.append("  local nullp = ffi.cast('void*', 0)")
+    lines.append("  local p1 = ffi.new('int32_t[4]', { 10, 20, 30, 40 })")
+    lines.append("  local p2 = ffi.cast('int32_t*', p1)")
+    lines.append("  local p3 = p2 + 1")
+    lines.append("  local z64 = 0LL; local o64 = 1LL; local u64 = 1ULL")
+    lines.append(f"  local e1 = ffi.new('sj_enum_{tag_id}_t', 1)")
+    lines.append(f"  local e2 = ffi.new('sj_enum_{tag_id}_t', 2)")
+    lines.append("  local function check_eq(a, b, c, d, en)")
+    lines.append("    local acc = 0")
+    lines.append("    if a == nil then acc = acc + 1 end")
+    lines.append("    if b == nil then acc = acc + 2 end")
+    lines.append("    if b == c then acc = acc + 4 end")
+    lines.append("    if b == d then acc = acc + 8 end")
+    lines.append("    if z64 == 0 then acc = acc + 16 end")
+    lines.append("    if o64 == 1LL then acc = acc + 32 end")
+    lines.append("    if o64 == u64 then acc = acc + 64 end")
+    lines.append("    if o64 == 2LL then acc = acc + 128 end")
+    lines.append(f"    if en == 'SJ_E_ONE_{tag_id}' then acc = acc + 256 end")
+    lines.append(f"    if en == 'SJ_E_TWO_{tag_id}' then acc = acc + 512 end")
+    lines.append("    return acc")
+    lines.append("  end")
+    lines.append("  local eq_sum = 0")
+    lines.append(f"  for i = 1, {n_loop} do")
+    lines.append("    local en = (i % 2 == 0) and e1 or e2")
+    lines.append("    eq_sum = (eq_sum + check_eq(nullp, p1, p2, p3, en)) % 1000003")
+    lines.append("  end")
+    lines.append("  emit('ffi_eq', eq_sum)")
+
+    lines.append(f"  local Vec = ffi.metatype('sj_vec_{tag_id}_t', {{")
+    lines.append("    __eq = function(a, b) return a.x == b.x and a.y == b.y and a.z == b.z end,")
+    lines.append(f"    __add = function(a, b) return ffi.new('sj_vec_{tag_id}_t', a.x + b.x, a.y + b.y, a.z + b.z) end,")
+    lines.append("    __index = { mag = function(self) return tonumber(self.x * self.x + self.y * self.y) end },")
+    lines.append("  })")
+    lines.append("  local v1 = Vec(3, 4, 100LL)")
+    lines.append("  local v2 = Vec(3, 4, 100LL)")
+    lines.append(f"  local v3 = Vec({k_val}, 2, 7LL)")
+    lines.append("  local mt_sum, mt_eq = 0, 0")
+    lines.append(f"  for i = 1, {n_loop} do")
+    lines.append("    if v1 == v2 then mt_eq = mt_eq + 1 end")
+    lines.append("    if v1 == v3 then mt_eq = mt_eq + 1000 end")
+    lines.append("    local v4 = v1 + v3")
+    lines.append("    mt_sum = (mt_sum + v4:mag() + tonumber(v4.z)) % 1000003")
+    lines.append("    if i % 40 == 0 then collectgarbage('step', 2) end")
+    lines.append("  end")
+    lines.append("  emit('ffi_mt', mt_eq, mt_sum)")
+
+    lines.append("  local arr = ffi.new('int64_t[32]')")
+    lines.append("  local fin_cnt = 0")
+    lines.append("  for i = 0, 31 do arr[i] = ffi.cast('int64_t', i * 13 + 5) end")
+    lines.append("  local acc64 = 0LL")
+    lines.append(f"  for i = 1, {n_loop} do")
+    lines.append("    local idx = i % 32")
+    lines.append("    local v = arr[idx]")
+    lines.append("    acc64 = (acc64 + (v * 3LL) + (v / 2LL) + (v % 7LL)) % 1000003LL")
+    lines.append("    if i % 30 == 0 then")
+    lines.append("      local tmp = ffi.gc(ffi.new('int32_t[1]', i), function() fin_cnt = fin_cnt + 1 end)")
+    lines.append("      arr[idx] = arr[idx] + tmp[0]")
+    lines.append("    end")
+    lines.append("  end")
+    lines.append("  collectgarbage('collect')")
+    lines.append("  collectgarbage('collect')")
+    lines.append("  emit('ffi_64', tonumber(acc64), fin_cnt)")
+
+    lines.append(f"  local cb = ffi.cast('sj_cb_{tag_id}_t', function(a, b) return a * 3 + b end)")
+    lines.append("  local cb_sum = 0")
+    lines.append("  for i = 1, 60 do cb_sum = (cb_sum + cb(i, i % 7)) % 1000003 end")
+    lines.append("  cb:free()")
+    lines.append("  emit('ffi_cb', cb_sum)")
+    lines.append("end")
+    lines.append(EPILOGUE)
+    return "\n".join(lines)
+
+
 GENERATORS = [
     gen_sjpic_hub_storm,
     gen_oop_method_dispatch,
@@ -1157,16 +1466,23 @@ GENERATORS = [
     gen_store_sep_pic_poly,
     gen_wide_frame_poly_coro,
     gen_nested_arg_stitch_bridge,
+    gen_nested_closure_gc_churn,
+    gen_oop_mutation_pairs_order,
+    gen_dump_flush_callhook,
 ]
 
 
 def generate_program(seed: int) -> str:
     rng = random.Random(seed)
-    k = rng.randint(2, 4)
-    chosen = rng.choices(GENERATORS, k=k)
     blocks = [PRELUDE]
-    for idx, gen in enumerate(chosen):
-        blocks.append(gen(rng, idx))
+    if seed % 20 == 0:
+        blocks.append(gen_borderline_giant_jump(rng, 0))
+        blocks.append(rng.choice(GENERATORS)(rng, 1))
+    else:
+        k = rng.randint(2, 4)
+        chosen = rng.choices(GENERATORS, k=k)
+        for idx, gen in enumerate(chosen):
+            blocks.append(gen(rng, idx))
     blocks.append(EPILOGUE)
     return "\n".join(blocks)
 
@@ -1175,6 +1491,15 @@ def classify_failure(mode: str, rc: int, stdout: str, stderr: str, ref_out: str)
     if "[SJ-MCODE-VERIFY FAIL]" in stderr:
         m = re.search(r"\[SJ-MCODE-VERIFY FAIL\]\s+(\S+)", stderr)
         return f"MCODE_VERIFY:{m.group(1) if m else 'UNKNOWN'}"
+    if "[SJ-GC-VERIFY FAIL]" in stderr:
+        m = re.search(r"\[SJ-GC-VERIFY FAIL\]\s+mode=\S+\s+kind=(\S+)", stderr)
+        return f"GC_VERIFY:{m.group(1) if m else 'UNKNOWN'}"
+    if "[SJ-IR-VERIFY FAIL]" in stderr:
+        m = re.search(r"\[SJ-IR-VERIFY FAIL\]\s+(\S+)", stderr)
+        return f"IR_VERIFY:{m.group(1) if m else 'UNKNOWN'}"
+    if "[SJ-BC-VERIFY FAIL]" in stderr:
+        m = re.search(r"\[SJ-BC-VERIFY FAIL\]\s+origin=\S+\s+kind=(\S+)", stderr)
+        return f"BC_VERIFY:{m.group(1) if m else 'UNKNOWN'}"
     if "LuaJIT ASSERT" in stderr:
         m = re.search(r"LuaJIT ASSERT\s+([^\n]+)", stderr)
         return f"ASSERT:{m.group(1).strip() if m else 'UNKNOWN'}"
@@ -1187,6 +1512,67 @@ def classify_failure(mode: str, rc: int, stdout: str, stderr: str, ref_out: str)
     if stdout != ref_out:
         return f"DIFF_STDOUT:{mode}"
     return "OK"
+
+
+def run_one_ffi(args_tuple):
+    """Internal 3-way FFI cdata oracle: -joff vs MJIT=1 vs MJIT=0 (+ HOT variants)."""
+    seed, sj_bin, timeout_s = args_tuple
+    code = gen_ffi_cdata_program(seed)
+    with tempfile.NamedTemporaryFile("w", suffix=".lua", delete=False, encoding="utf-8") as tf:
+        tf.write(code)
+        path = tf.name
+    try:
+        base_env = dict(
+            os.environ,
+            STARVEJIT_REPORTS="0",
+            SJ_VERIFIER_ENABLE_FFI="1",
+            SJ_MCODE_VERIFY="1",
+            SJ_MCODE_VERIFY_LOG="1",
+            SJ_GC_VERIFY="1",
+            SJ_IR_VERIFY="1",
+            SJ_BC_VERIFY="1",
+            SJ_FORCE_HIGH_VA="1",
+        )
+        try:
+            ref = subprocess.run([sj_bin, "-joff", path], capture_output=True, text=True,
+                                 timeout=timeout_s, env=base_env)
+        except subprocess.TimeoutExpired:
+            return (seed, "TIMEOUT:FFI_JOFF", -1, "timeout", 0, ("FFI_JOFF", ["-joff"], {"SJ_VERIFIER_ENABLE_FFI": "1"}, code))
+        sig_ref = classify_failure("FFI_JOFF", ref.returncode, ref.stdout, ref.stderr, ref.stdout)
+        if sig_ref != "OK":
+            detail = f"rc={ref.returncode}\nSTDERR:\n{ref.stderr[-600:]}"
+            return (seed, sig_ref, ref.returncode, detail, 0, ("FFI_JOFF", ["-joff"], {"SJ_VERIFIER_ENABLE_FFI": "1"}, code))
+        ref_out = ref.stdout
+
+        configs = [
+            ("FFI_MJIT1", [], {"STARVEJIT_MJIT": "1"}),
+            ("FFI_MJIT0", [], {"STARVEJIT_MJIT": "0"}),
+            ("FFI_HOTMJIT", ["-Ohotloop=4", "-Ohotexit=2"], {"STARVEJIT_MJIT": "1"}),
+            ("FFI_HOTPIC", ["-Ohotloop=4", "-Ohotexit=2"], {"STARVEJIT_MJIT": "0"}),
+        ]
+        traces_total = 0
+        for mode, flags, extra_env in configs:
+            env = dict(base_env, **extra_env)
+            try:
+                r = subprocess.run([sj_bin] + flags + [path], capture_output=True, text=True,
+                                   timeout=timeout_s, env=env)
+            except subprocess.TimeoutExpired:
+                return (seed, f"TIMEOUT:{mode}", -1, "timeout", traces_total,
+                        (mode, flags, dict(SJ_VERIFIER_ENABLE_FFI="1", **extra_env), code))
+            m = re.search(r"traces=(\d+)", r.stderr)
+            if m:
+                traces_total += int(m.group(1))
+            sig = classify_failure(mode, r.returncode, r.stdout, r.stderr, ref_out)
+            if sig != "OK":
+                detail = f"rc={r.returncode}\nSTDERR:\n{r.stderr[-600:]}\nREF_OUT_HEAD:{ref_out[:200]!r}\nGOT_OUT_HEAD:{r.stdout[:200]!r}"
+                return (seed, sig, r.returncode, detail, traces_total,
+                        (mode, flags, dict(SJ_VERIFIER_ENABLE_FFI="1", **extra_env), code))
+        return (seed, "OK", 0, "", traces_total, None)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def run_one(args_tuple):
@@ -1215,7 +1601,9 @@ def run_one(args_tuple):
         traces_total = 0
         for mode, flags, extra_env in configs:
             env = dict(os.environ, STARVEJIT_REPORTS="0", SJ_MCODE_VERIFY="1",
-                       SJ_MCODE_VERIFY_LOG="1", SJ_FORCE_HIGH_VA="1", **extra_env)
+                       SJ_MCODE_VERIFY_LOG="1", SJ_GC_VERIFY="1",
+                       SJ_IR_VERIFY="1", SJ_BC_VERIFY="1",
+                       SJ_FORCE_HIGH_VA="1", **extra_env)
             try:
                 r = subprocess.run([sj_bin] + flags + [path], capture_output=True, text=True,
                                    timeout=timeout_s, env=env)
@@ -1247,11 +1635,20 @@ def minimize_repro(sj_bin: str, lua51_bin: str, mode: str, flags: list[str], ext
             tf.write(txt)
             p = tf.name
         try:
-            ref = subprocess.run([lua51_bin, p], capture_output=True, text=True, timeout=timeout_s)
-            if ref.returncode != 0:
-                return False
             env = dict(os.environ, STARVEJIT_REPORTS="0", SJ_MCODE_VERIFY="1",
+                       SJ_GC_VERIFY="1", SJ_IR_VERIFY="1", SJ_BC_VERIFY="1",
                        SJ_FORCE_HIGH_VA="1", **extra_env)
+            if mode.startswith("FFI_"):
+                ref = subprocess.run([sj_bin, "-joff", p], capture_output=True, text=True,
+                                     timeout=timeout_s, env=env)
+                if mode == "FFI_JOFF":
+                    return classify_failure(mode, ref.returncode, ref.stdout, ref.stderr, ref.stdout) == target_sig
+                if ref.returncode != 0:
+                    return False
+            else:
+                ref = subprocess.run([lua51_bin, p], capture_output=True, text=True, timeout=timeout_s)
+                if ref.returncode != 0:
+                    return False
             r = subprocess.run([sj_bin] + flags + [p], capture_output=True, text=True,
                                timeout=timeout_s, env=env)
             sig = classify_failure(mode, r.returncode, r.stdout, r.stderr, ref.stdout)
@@ -1291,22 +1688,28 @@ def minimize_repro(sj_bin: str, lua51_bin: str, mode: str, flags: list[str], ext
                 lines = cand
                 break
 
-    # Phase 2: ddmin chunks over lines
-    n = 2
-    while len(lines) >= 2 and n <= len(lines):
-        step = max(1, len(lines) // n)
-        reduced = False
-        for start in range(0, len(lines), step):
-            cand = lines[:start] + lines[start + step:]
-            if cand and reproduces(cand):
-                lines = cand
-                n = max(2, n - 1)
-                reduced = True
-                break
-        if not reduced:
-            if n >= len(lines):
-                break
-            n = min(len(lines), n * 2)
+    # Phase 2: ddmin chunks over lines (bounded to avoid O(N) hang on giant-jump scripts)
+    if len(lines) <= 400:
+        probes = 0
+        max_probes = 120
+        n = 2
+        while len(lines) >= 2 and n <= len(lines) and probes < max_probes:
+            step = max(1, len(lines) // n)
+            reduced = False
+            for start in range(0, len(lines), step):
+                if probes >= max_probes:
+                    break
+                cand = lines[:start] + lines[start + step:]
+                probes += 1
+                if cand and reproduces(cand):
+                    lines = cand
+                    n = max(2, n - 1)
+                    reduced = True
+                    break
+            if not reduced:
+                if n >= len(lines):
+                    break
+                n = min(len(lines), n * 2)
     return "\n".join(lines) + "\n"
 
 
@@ -1314,7 +1717,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sj", default=DEFAULT_SJ, help="Path to StarveJIT binary to test")
     ap.add_argument("--lua51", default=LUA51, help="Path to reference PUC-Rio lua5.1 binary")
-    ap.add_argument("--count", type=int, default=500, help="Number of generated programs to run")
+    ap.add_argument("--count", type=int, default=500, help="Number of generated Lua 5.1 programs to run")
+    ap.add_argument("--ffi-count", type=int, default=-1, help="Number of FFI 3-way programs (default: max(20, count//10), 0 to skip)")
     ap.add_argument("--seed-start", type=int, default=1, help="First PRNG seed")
     ap.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 4))
     ap.add_argument("--timeout", type=float, default=15.0)
@@ -1333,9 +1737,13 @@ def main():
 
     t0 = time.monotonic()
     seeds = list(range(args.seed_start, args.seed_start + args.count))
+    ffi_count = max(20, args.count // 10) if args.ffi_count < 0 else args.ffi_count
+    ffi_seeds = list(range(args.seed_start, args.seed_start + ffi_count))
     total_ok = 0
     total_ref_err = 0
     total_traces = 0
+    ffi_ok = 0
+    ffi_traces = 0
     failures_by_sig: dict[str, dict] = {}
 
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
@@ -1367,11 +1775,39 @@ def main():
                     flush=True,
                 )
 
+        if ffi_seeds:
+            ffi_futs = [pool.submit(run_one_ffi, (s, args.sj, args.timeout)) for s in ffi_seeds]
+            for done_i, fut in enumerate(as_completed(ffi_futs), 1):
+                seed, sig, rc, detail, tr_cnt, payload = fut.result()
+                ffi_traces += tr_cnt
+                total_traces += tr_cnt
+                if sig == "OK":
+                    ffi_ok += 1
+                else:
+                    if sig not in failures_by_sig:
+                        failures_by_sig[sig] = {
+                            "count": 0,
+                            "first_seed": seed,
+                            "rc": rc,
+                            "detail": detail,
+                            "payload": payload,
+                        }
+                        print(f"  [NEW FFI FAILURE] seed={seed} sig={sig} rc={rc}", flush=True)
+                    failures_by_sig[sig]["count"] += 1
+            dt = time.monotonic() - t0
+            print(
+                f"  [FFI 3-WAY] {ffi_ok}/{len(ffi_seeds)} ok ({ffi_traces} traces, elapsed={dt:.1f}s) "
+                f"unique_failures={len(failures_by_sig)}",
+                flush=True,
+            )
+
     dt = time.monotonic() - t0
     summary = {
         "programs": len(seeds),
+        "ffi_programs": len(ffi_seeds),
+        "ffi_ok": ffi_ok,
         "elapsed_s": round(dt, 2),
-        "programs_per_sec": round(len(seeds) / max(dt, 1e-6), 2),
+        "programs_per_sec": round((len(seeds) + len(ffi_seeds)) / max(dt, 1e-6), 2),
         "traces_verified": total_traces,
         "traces_per_sec": round(total_traces / max(dt, 1e-6), 1),
         "ok": total_ok,
