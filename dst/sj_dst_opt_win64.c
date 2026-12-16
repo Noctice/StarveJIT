@@ -2803,6 +2803,8 @@ static inline void sj_set_fastanim_bone_count(int count)
     TlsSetValue(g_fastanim_tls_idx, (LPVOID)(intptr_t)count);
 }
 
+#include "sj_anim_mesh_win64.h"
+
 static void sj_draw_anim_frame_hook(
   void *a1, const uint8_t *frame, uintptr_t a3, uintptr_t a4,
   uintptr_t a5,  uintptr_t a6,  uintptr_t a7,  uintptr_t a8,
@@ -2814,6 +2816,18 @@ static void sj_draw_anim_frame_hook(
 {
   int prev = sj_get_fastanim_bone_count();
   int next = 0;
+
+  /* LookupFastAnim normally returns NULL with this option. Reject any
+     unexpected native batch, recursive attachments, extra transforms,
+     fade/float uniforms and multiple passes. Win64 bools use one byte. */
+  if (g_mesh_enabled && a26) sj_mesh_maintain(a1);
+  if (g_mesh_enabled && a26 && !a24 && !a13 && !a14 &&
+      !(uint8_t)a19 && !(uint8_t)a20 && (uint32_t)a22 == 1 &&
+      sj_mesh_draw(a1, frame, (const void *)a3, (const uint32_t *)a4,
+                   (const uint8_t *)a5, (const void *)a6, (const void *)a7,
+                   (void *)a8, (void **)a9, (const void *)a10, (void *)a16,
+                   (uint8_t)a17, (uint32_t *)a23))
+    return;
 
   if (frame) {
     uint32_t n = *(const uint32_t *)(frame + 0x20);
@@ -3071,7 +3085,7 @@ static void sj_apply_uniforms_hook(void *shader, void *utable, void *render_stat
                             (uint8_t *)utable, render_state);
 }
 
-static int sj_install_opt8_uniform_cache(int *out_bones_trim)
+static int sj_install_opt8_uniform_cache(void)
 {
   static const uint8_t sig_apply_uniforms[16] = {
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c,
@@ -3081,13 +3095,7 @@ static int sj_install_opt8_uniform_cache(int *out_bones_trim)
     0x48, 0x8b, 0xc4, 0x4c, 0x89, 0x40, 0x18, 0x48,
     0x89, 0x50, 0x10, 0x53, 0x57, 0x48, 0x81, 0xec
   };
-  static const uint8_t sig_draw_anim[16] = {
-    0x4c, 0x89, 0x4c, 0x24, 0x20, 0x4c, 0x89, 0x44,
-    0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48
-  };
-  uintptr_t o_apply = 0, o_apply2 = 0, o_draw = 0;
-
-  *out_bones_trim = 0;
+  uintptr_t o_apply = 0, o_apply2 = 0;
 
   if (!sj_opt_verify_bytes(0x387610UL, sig_apply_uniforms, sizeof(sig_apply_uniforms), "cShader::ApplyUniforms") ||
       !sj_opt_verify_bytes(0x386f90UL, sig_apply_list, sizeof(sig_apply_list), "cShader::ApplyUniformList") ||
@@ -3131,20 +3139,31 @@ static int sj_install_opt8_uniform_cache(int *out_bones_trim)
                              "cShader::ApplyUniforms_vt2");
   }
 
-  /* Opt 8B: DrawAnimFrame prologue detour to trim fastanim_bones vec4 upload. */
-  if (sj_opt_verify_bytes(0x0f30e0UL, sig_draw_anim, sizeof(sig_draw_anim), "DrawAnimFrame")) {
-    g_fastanim_tls_idx = TlsAlloc();
-    if (g_fastanim_tls_idx != TLS_OUT_OF_INDEXES) {
-      if (sj_opt_install_detour(0x0f30e0UL, sig_draw_anim, sizeof(sig_draw_anim), 5,
-                                (uintptr_t)sj_draw_anim_frame_hook, &o_draw,
-                                "DrawAnimFrame")) {
-        g_orig_draw_anim_frame = (draw_anim_frame_fn)o_draw;
-        *out_bones_trim = 1;
-      }
-    }
-  }
-
   return 1;
+}
+
+/* Opt 8B and AnimMeshCache share one detour and can run independently. */
+static int sj_install_draw_anim(int trim, int mesh)
+{
+  static const uint8_t sig[16] = {
+    0x4c, 0x89, 0x4c, 0x24, 0x20, 0x4c, 0x89, 0x44,
+    0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48
+  };
+  uintptr_t orig = 0;
+  if (!sj_opt_verify_bytes(0x0f30e0, sig, sizeof(sig), "DrawAnimFrame"))
+    return 0;
+  if (mesh) mesh = sj_mesh_install();
+  if (trim) g_fastanim_tls_idx = TlsAlloc();
+  if (!mesh && g_fastanim_tls_idx == TLS_OUT_OF_INDEXES) return 0;
+  if (!sj_opt_install_detour(0x0f30e0, sig, sizeof(sig), 5,
+                             (uintptr_t)sj_draw_anim_frame_hook, &orig, "DrawAnimFrame")) {
+    if (g_fastanim_tls_idx != TLS_OUT_OF_INDEXES) TlsFree(g_fastanim_tls_idx);
+    g_fastanim_tls_idx = TLS_OUT_OF_INDEXES;
+    return 0;
+  }
+  g_orig_draw_anim_frame = (draw_anim_frame_fn)orig;
+  g_mesh_enabled = mesh;
+  return g_fastanim_tls_idx != TLS_OUT_OF_INDEXES;
 }
 
 /* =========================================================================
@@ -3178,6 +3197,8 @@ void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
   int opt7_bloom = 0;
   int opt8_uc = 0, opt8_bones = 0;
   int want_opt3, want_opt7, want_opt8;
+  const char *mesh_env;
+  int want_mesh;
   const char *budget_env;
 
   if (!exe_base || !is_client)
@@ -3197,6 +3218,8 @@ void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
 
   want_opt7 = !sj_opt_env_is_disabled("STARVEJIT_DST_OPT_BLOOM_CULL");
   want_opt8 = !sj_opt_env_is_disabled("STARVEJIT_DST_OPT_UNIFORM_CACHE");
+  mesh_env = getenv("STARVEJIT_DST_OPT_ANIM_MESH_CACHE");
+  want_mesh = mesh_env && strcmp(mesh_env, "1") == 0;
 
   g_client_net_budget_ms = 5.0;
   budget_env = getenv("STARVEJIT_DST_CLIENT_NET_BUDGET_MS");
@@ -3218,7 +3241,9 @@ void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
   if (want_opt7)
     opt7_bloom = sj_install_opt7_bloom_cull();
   if (want_opt8)
-    opt8_uc = sj_install_opt8_uniform_cache(&opt8_bones);
+    opt8_uc = sj_install_opt8_uniform_cache();
+  if (opt8_uc || want_mesh)
+    opt8_bones = sj_install_draw_anim(opt8_uc, want_mesh);
 
   sj_opt_seal_island();
 
@@ -3232,11 +3257,12 @@ void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
     else
       snprintf(pace_buf, sizeof(pace_buf), "SKIP");
 
-    g_opt_log("Client render/net opts: NetPace=%s BloomCull=%s UniformCache=%s%s",
+    g_opt_log("Client render/net opts: NetPace=%s BloomCull=%s UniformCache=%s%s AnimMeshCache=%s",
               pace_buf,
               !want_opt7 ? "OFF" : (opt7_bloom ? "ON" : "SKIP"),
               !want_opt8 ? "OFF" : (opt8_uc    ? "ON" : "SKIP"),
-              (want_opt8 && opt8_uc && opt8_bones) ? "+BoneTrim" : "");
+              (want_opt8 && opt8_uc && opt8_bones) ? "+BoneTrim" : "",
+              !want_mesh ? "OFF" : (g_mesh_enabled ? "ON" : "SKIP"));
   }
 }
 

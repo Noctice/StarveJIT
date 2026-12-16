@@ -12,6 +12,7 @@
 **          CONSTRUCT..SERIALIZE per packet + packet-boundary pacing + PhysDefer)
 **   Opt 7: 100%-bit-identical Bloom Occluder Culling
 **   Opt 8: Shader Uniform Cache + FastAnim Bone Trim
+**   AnimMeshCache: optional local-space mesh baking in place of FastAnim
 **
 ** Call sj_dst_opt_win64_engine_init() FIRST, then sj_dst_opt_win64_install().
 **
@@ -20,6 +21,7 @@
 **   STARVEJIT_DST_CLIENT_NET_BUDGET_MS=N  Opt 3 budget in ms (default 5.0; 0 disables)
 **   STARVEJIT_DST_OPT_BLOOM_CULL=0        Disable Opt 7 (Bloom occluder culling)
 **   STARVEJIT_DST_OPT_UNIFORM_CACHE=0     Disable Opt 8 (Shader uniform cache)
+**   STARVEJIT_DST_OPT_ANIM_MESH_CACHE=1  Enable experimental frame mesh caching
 */
 
 #ifndef SJ_DST_OPT_WIN64_H

@@ -1716,9 +1716,392 @@ static void test_budget_zero_and_phys_defer_off(void)
   }
 }
 
+/* A fixed, single-atlas frame. Use the real DrawAnimFrame detour so that
+** both cache hits and rejected frames exercise the argument mapping. */
+static struct {
+  uint8_t renderer[0x200], buffer[32], build[0xc0], frame[40], state[0x220];
+  uint32_t elements[33][12], order[8], range[6];
+  uint8_t owner[0x58], alias[0x58];
+  uint8_t replacement[0xc0], third[0xc0];
+  uint32_t secondary_texture, bindings;
+  float raw[3][6];
+  float expected_u;
+  uint32_t shader, tick, draws, drawn, lookups, releases, submissions, depth;
+  uint32_t uploads, fallback, invalid_upload, passes, queued;
+  void *bound;
+  float world[16], last_x;
+} mesh;
+
+static uint8_t mesh_can_upload(void) { return !mesh.queued; }
+
+static void *mesh_resource(void *manager, uint32_t id)
+{
+  CHECK(manager == mesh.buffer && id == 13);
+  return mesh.buffer;
+}
+
+static const uint32_t *mesh_symbol(void *build, const void *symbol, uint32_t index)
+{
+  ++mesh.lookups;
+  CHECK(index == 0);
+  if (build == mesh.third)
+    CHECK(sj_mesh_u32(symbol, 0) == 57);
+  else if (build == mesh.replacement)
+    CHECK(sj_mesh_u32(symbol, 0) == 55 || sj_mesh_u32(symbol, 0) == 56);
+  else
+    CHECK(build == mesh.build && sj_mesh_u32(symbol, 0) == 42);
+  return mesh.range;
+}
+
+static void mesh_matrix(void *out, const uint8_t *el, void *a, void *b, const void *offset)
+{
+  float *m = out;
+  CHECK(!a && !b && offset);
+  m[0] = 0; m[1] = -2; m[3] = (float)sj_mesh_u32(el, 0);
+  m[4] = 3; m[5] = 0; m[7] = -1;
+}
+
+static uint32_t mesh_create(void *r, uint32_t fmt, uint32_t n, uint32_t stride,
+                            const void *data, int shadow)
+{
+  const SjMeshVertex *v = data;
+  CHECK(r == mesh.renderer && fmt == 9 && n == 3u*mesh.frame[32] && stride == 16 && !shadow);
+  CHECK(v[0].x == mesh.frame[32]-5 && v[0].y == 2 && v[n-3].x == -4);
+  CHECK(v[0].u == mesh.expected_u && v[0].v == 0.75f);
+  if (mesh.secondary_texture) CHECK(v[3].u == mesh.expected_u + 2.f);
+  if (mesh.invalid_upload) return UINT32_MAX;
+  return 100 + ++mesh.uploads;
+}
+
+static void mesh_release(void *manager, uint32_t id)
+{
+  CHECK(manager == mesh.buffer && id > 100);
+  ++mesh.releases;
+}
+
+static void mesh_push(void *r, uint32_t slot, uint32_t n, const void *data)
+{
+  CHECK(r == mesh.renderer && slot == 11 && n == 3 && data && !mesh.depth);
+  ++mesh.depth;
+}
+
+static void *mesh_colour(void *v) { return v; }
+static void mesh_push_matrix(void *r, uint32_t slot, const void *data)
+{
+  CHECK(r == mesh.renderer && slot == 0 && data && mesh.depth == 1);
+  ++mesh.depth;
+}
+
+static void mesh_textures(void *build, void *r, uint32_t a, uint32_t b)
+{
+  CHECK(build == mesh.build && r == mesh.renderer && a == 1 && b == 2);
+}
+
+static void mesh_bind_texture(void *r, uint32_t slot, uint32_t texture)
+{
+  CHECK(r == mesh.renderer && slot == 1 && texture == mesh.secondary_texture);
+  ++mesh.bindings;
+}
+
+static void mesh_filter(void *r, uint32_t slot, uint32_t min, uint32_t mag, uint32_t mip)
+{
+  CHECK(r == mesh.renderer && slot == 1 && min == 1 && mag == 1 && mip == 2);
+}
+
+static void mesh_submit(void *r, const void *world, uint32_t first, uint32_t n, uint32_t mode)
+{
+  CHECK(mesh.depth == 2 && !first && n == 3u*mesh.frame[32] && mode == 6);
+  CHECK(sj_mesh_u32(r, 0x14) == 100 + mesh.uploads);
+  mesh.last_x = ((const float *)world)[3];
+  ++mesh.submissions;
+}
+
+static void mesh_pop(void *r, uint32_t slot)
+{
+  CHECK(r == mesh.renderer && slot == (mesh.depth == 2 ? 0 : 11));
+  --mesh.depth;
+}
+
+static void mesh_shutdown(void *r) { CHECK(r == mesh.renderer); }
+static void mesh_unload(void *m, void *a) { CHECK(!m && (!a || a == mesh.owner || a == mesh.alias)); }
+static void mesh_upload(void *build, void *r, int count, const float *raw)
+{
+  CHECK((build == mesh.build || build == mesh.replacement) &&
+        r == mesh.renderer && count > 0 && raw == mesh.raw[0]);
+  ((uint8_t *)build)[0x80] = 13;
+}
+static void *mesh_lookup(void *build, void *anim, void *r)
+{
+  CHECK(build == mesh.build && anim == mesh.frame && r == mesh.renderer);
+  return anim;
+}
+
+static void mesh_capture(void)
+{
+  sj_mesh_upload_hook(mesh.build, mesh.renderer, 3, mesh.raw[0]);
+}
+
+static void mesh_original(void *r, const uint8_t *f,
+  uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7,
+  uintptr_t a8, uintptr_t a9, uintptr_t a10, uintptr_t a11, uintptr_t a12,
+  uintptr_t a13, uintptr_t a14, uintptr_t a15, uintptr_t a16, uintptr_t a17,
+  uintptr_t a18, uintptr_t a19, uintptr_t a20, uintptr_t a21, uintptr_t a22,
+  uintptr_t a23, uintptr_t a24, uintptr_t a25, uintptr_t a26)
+{
+  CHECK(r == mesh.renderer && f == mesh.frame && !mesh.depth);
+  CHECK(a3 && a4 && a5 && a6 && a7 && a8 && a9 && a10 && a16 && a22 && a23 && a26);
+  CHECK(!(a11 | a12 | a13 | a14 | a15 | a17 | a18 | a19 | a20 | a21 | a24 | a25));
+  ++mesh.fallback;
+}
+
+static void mesh_render(int expected)
+{
+  uint32_t submissions = mesh.submissions, fallback = mesh.fallback;
+  mesh.bound = NULL;
+  mesh.drawn = 0;
+  sj_draw_anim_frame_hook(mesh.renderer, mesh.frame,
+      (uintptr_t)mesh.state, (uintptr_t)mesh.order, (uintptr_t)mesh.state + 0x140,
+      (uintptr_t)mesh.state + 0x160, (uintptr_t)mesh.state + 0x1e8,
+      (uintptr_t)mesh.build, (uintptr_t)&mesh.bound, (uintptr_t)mesh.world,
+      0, 0, 0, 0, 0, (uintptr_t)mesh.state, 0, 0, 0, 0, 0, mesh.passes,
+      (uintptr_t)&mesh.drawn, 0, 0, (uintptr_t)mesh.frame);
+  CHECK_EQ(mesh.submissions, submissions + expected);
+  CHECK_EQ(mesh.draws, mesh.submissions);
+  CHECK_EQ(mesh.fallback, fallback + !expected);
+  CHECK_EQ(mesh.drawn, expected ? mesh.frame[32] : 0);
+  CHECK_EQ(mesh.depth, 0);
+  CHECK(mesh.bound == (expected ? mesh.build : NULL));
+  if (expected) CHECK_EQ(sj_mesh_u32(mesh.renderer, 0x14), 13);
+}
+
+static void test_mesh_rectangles(void)
+{
+  SjMeshSource *src = calloc(1, sizeof(*src) + 6*sizeof(SjMeshVertex));
+  SjMeshVertex box[2], q[6];
+  float raw[36] = {0};
+  uint32_t budget = 64;
+  unsigned i;
+  CHECK(src != NULL);
+  if (!src) return;
+  src->count = 18;
+  src->vertices[0] = (SjMeshVertex){0, 0, 0, 1};
+  src->vertices[1] = (SjMeshVertex){2.0015f, 4, .25f, .5f};
+  src->vertices[2] = (SjMeshVertex){1.9985f, 1, .25f, .875f};
+  src->vertices[3] = (SjMeshVertex){4, 3, .5f, .625f};
+  src->vertices[4] = (SjMeshVertex){0, 0, .75f, 1};
+  src->vertices[5] = (SjMeshVertex){1, 1, 1, .875f};
+  CHECK(sj_mesh_rectangle(src, 0, 12, &budget, box));
+  CHECK(box[0].x == 0 && box[0].y == 0 && box[0].u == 0 && box[0].v == 1);
+  CHECK(box[1].x == 4 && box[1].y == 4 && box[1].u == .5f && box[1].v == .5f);
+  sj_mesh_expand(q, box[0], box[1]);
+  for (i = 0; i < 6; ++i) {
+    raw[i*6] = q[i].x;
+    raw[i*6+1] = q[i].y;
+    raw[i*6+3] = q[i].u;
+    raw[i*6+4] = q[i].v;
+  }
+  CHECK(sj_mesh_quads(raw, 6));
+  raw[9] = .1f;
+  CHECK(!sj_mesh_quads(raw, 6));
+  src->vertices[2].u = .3f; /* Discontinuous mapping. */
+  CHECK(!sj_mesh_rectangle(src, 0, 12, &budget, box));
+  src->vertices[2].u = .25f;
+  src->vertices[4].u = .375f; /* Another sprite inside the trimmed corner. */
+  CHECK(!sj_mesh_rectangle(src, 0, 12, &budget, box));
+  src->vertices[4].u = .75f;
+  budget = 2;
+  CHECK(!sj_mesh_rectangle(src, 0, 12, &budget, box));
+  free(src);
+}
+
+static void test_anim_mesh_cache(void)
+{
+  unsigned i;
+  g_sj_test_qpc_override = 1;
+  g_qpc_freq = MOCK_QPC_FREQ;
+  g_mesh_api = (SjMeshRenderer){mesh_can_upload, mesh_resource, mesh_symbol, mesh_matrix, mesh_create,
+      mesh_release, mesh_push, mesh_colour, mesh_push_matrix, mesh_textures,
+      mesh_submit, mesh_pop, &mesh.shader, &mesh.tick, &mesh.draws, mesh_bind_texture, mesh_filter};
+  g_mesh_fast = mesh_lookup;
+  g_mesh_upload = mesh_upload;
+  g_mesh_shutdown = mesh_shutdown;
+  g_mesh_unload = mesh_unload;
+  g_orig_draw_anim_frame = mesh_original;
+  mesh.shader = 3;
+  mesh.passes = 1;
+  memset(mesh.order, 0xff, sizeof(mesh.order));
+  for (i = 0; i < 33; ++i) {
+    mesh.elements[i][0] = i;
+    mesh.elements[i][4] = 42;
+  }
+  mesh.range[3] = 3;
+  mesh.raw[0][0] = 1;
+  mesh.raw[0][1] = 2;
+  mesh.raw[0][2] = 99; /* z is not part of POS2D_UV */
+  mesh.raw[0][3] = mesh.expected_u = 0.25f;
+  mesh.raw[0][4] = 0.75f;
+#define PUT_PTR(base, off, val) do { uintptr_t p_ = (uintptr_t)(val); \
+  memcpy((base) + (off), &p_, sizeof(p_)); } while (0)
+  PUT_PTR(mesh.frame, 24, mesh.elements);
+  PUT_PTR(mesh.renderer, 0x1a8, mesh.buffer);
+  PUT_PTR(mesh.build, 0x58, mesh.state);
+  PUT_PTR(mesh.build, 0x60, mesh.state + 4);
+  PUT_PTR(mesh.owner, 0x50, mesh.build);
+  PUT_PTR(mesh.alias, 0x50, mesh.build);
+  PUT_PTR(mesh.build, 0, mesh.owner);
+#undef PUT_PTR
+  mesh.buffer[8] = 3;
+  mesh.buffer[12] = 16;
+  mesh.buffer[20] = 9;
+  mesh.renderer[0x2c] = 3;
+  mesh.frame[32] = 33;
+  CHECK(sj_mesh_fast_hook(mesh.build, mesh.frame, mesh.renderer) == mesh.frame);
+  mesh_capture();
+  CHECK(!g_source_bytes);
+  g_mesh_enabled = 1;
+  CHECK(!sj_mesh_fast_hook(mesh.build, mesh.frame, mesh.renderer));
+  mesh_render(0); /* Missing upload, no native CPU shadow. */
+  mesh.lookups = 0;
+  mesh_capture();
+  CHECK(g_source_bytes == sizeof(SjMeshSource) + 3*sizeof(SjMeshVertex));
+  mesh.raw[0][3] = 0.5f; /* The input can be reused immediately. */
+  mesh.frame[32] = 1;
+  mesh_render(0);
+  mesh.frame[32] = 33;
+  mesh_render(1);
+  mesh.world[3] = 75;
+  mesh_render(1);
+  CHECK(mesh.last_x == 75 && mesh.uploads == 1 && mesh.lookups == 33);
+  CHECK(g_mesh.hits == 1 && g_mesh.saved == 64);
+
+  /* Re-check mutable state even when the exact same key is warm. */
+  mesh.passes = 2; mesh_render(0); mesh.passes = 1;
+  mesh.order[0] = 1; mesh_render(0); mesh.order[0] = UINT32_MAX;
+  mesh.state[0x170] = 1; mesh_render(0); mesh.state[0x170] = 0;
+  mesh.state[0x1f8] = 1; mesh_render(0); mesh.state[0x1f8] = 0;
+  mesh.state[0x88] = 1; mesh_render(0); mesh.state[0x88] = 0;
+  mesh.shader = 4; mesh_render(0); mesh.shader = 3;
+  mesh.queued = 1; mesh_render(0); mesh.queued = 0;
+  mesh_render(1);
+  CHECK_EQ(mesh.uploads, 1);
+
+  sj_mesh_unload_hook(NULL, NULL);
+  g_mesh.spent = g_qpc_freq;
+  mesh_render(0);
+  ++mesh.tick;
+  mesh_render(1);
+  CHECK_EQ(mesh.uploads, 2);
+  sj_mesh_unload_hook(NULL, NULL);
+  mesh.range[2] = UINT32_MAX;
+  mesh_render(0);
+  mesh_render(0);
+  CHECK_EQ(g_mesh.rejected, 1);
+  mesh.range[2] = 0;
+  sj_mesh_unload_hook(NULL, NULL);
+  mesh.range[5] = 3; mesh_render(0); mesh.range[5] = 0;
+  sj_mesh_unload_hook(NULL, NULL);
+  mesh.invalid_upload = 1; mesh_render(0); mesh.invalid_upload = 0;
+  mesh_render(1);
+  for (i = 0; i < SJ_MESH_WAYS; ++i) {
+    sj_mesh_unload_hook(NULL, NULL);
+    mesh_render(1);
+  }
+  CHECK(mesh.releases > 0);
+  mesh.expected_u = 0.5f;
+  mesh_capture(); /* Same Build, frame, VBO ID and vertex count, new UV. */
+  mesh_render(1);
+  mesh.frame[32] = 32; mesh_render(1);
+  mesh.frame[32] = 2; mesh_render(1);
+  sj_mesh_unload_hook(NULL, mesh.alias);
+  CHECK(g_source_bytes > 0);
+  mesh_render(1);
+  sj_mesh_unload_hook(NULL, mesh.owner);
+  CHECK(!g_source_bytes);
+  mesh_render(0);
+  mesh.raw[0][5] = 1; /* Atlas index changes packed U. */
+  mesh_capture(); mesh_render(0);
+  mesh.raw[0][5] = 0;
+  mesh.buffer[8] = 4;
+  mesh_capture(); mesh_render(0);
+  mesh.buffer[8] = 3;
+  sj_mesh_upload_hook(mesh.build, mesh.renderer, INT_MAX, mesh.raw[0]);
+  CHECK(!g_source_bytes && g_source_skipped == 1);
+  mesh_render(0);
+  mesh_capture(); mesh_render(1);
+  {
+    uint8_t head[0xb0] = {0}, one[0xb0] = {0}, two[0xb0] = {0};
+    uint32_t uploads = mesh.uploads;
+#define STORE_PTR(base, off, val) do { uintptr_t p_ = (uintptr_t)(val); \
+  memcpy((base) + (off), &p_, sizeof(p_)); } while (0)
+    mesh.secondary_texture = 71;
+    memcpy(mesh.replacement, mesh.build, sizeof(mesh.build));
+    STORE_PTR(mesh.replacement, 0x58, &mesh.secondary_texture);
+    STORE_PTR(mesh.replacement, 0x60, &mesh.secondary_texture + 1);
+    mesh.replacement[0xa8] = 1;
+    sj_mesh_upload_hook(mesh.replacement, mesh.renderer, 3, mesh.raw[0]);
+    STORE_PTR(mesh.state, 0x168, head);
+    STORE_PTR(head, 8, one);
+    STORE_PTR(one, 0, head);
+    STORE_PTR(one, 16, head);
+    STORE_PTR(one, 0x80, mesh.replacement);
+    one[0x18] = 43;
+    one[0x98] = 55;
+    one[0x28] = 0x10;
+    mesh.state[0x170] = 1;
+    mesh.elements[0][4] = 43;
+    mesh_render(1); mesh_render(1);
+    CHECK(mesh.uploads == uploads + 1 && mesh.bindings == 2 && g_mesh.dual == 2);
+    one[0x98] = 56;
+    mesh_render(1);
+    CHECK_EQ(mesh.uploads, uploads + 2);
+    one[0x28] |= 8; mesh_render(0); one[0x28] = 0x10;
+    STORE_PTR(one, 16, two);
+    STORE_PTR(two, 0, head);
+    STORE_PTR(two, 16, head);
+    STORE_PTR(two, 0x80, mesh.third);
+    two[0x18] = 44;
+    two[0x98] = 57;
+    two[0x28] = 0x10;
+    mesh.state[0x170] = 2;
+    mesh.frame[32] = 3;
+    mesh.elements[1][4] = 43;
+    mesh.elements[0][4] = 44;
+    mesh_render(0); mesh_render(0);
+    CHECK(g_mesh.over_limit == 1 && mesh.uploads == uploads+2 && mesh.bindings == 3);
+    mesh.state[0x170] = 0;
+    mesh.elements[0][4] = mesh.elements[1][4] = 42;
+    mesh.frame[32] = 2;
+    mesh.secondary_texture = 0;
+    mesh_capture();
+    mesh_render(1);
+    uploads = mesh.uploads;
+    g_sj_test_qpc_now += 59*g_qpc_freq;
+    ++mesh.tick;
+    mesh_render(1);
+    CHECK_EQ(mesh.uploads, uploads);
+    mesh.shader = 4;
+    g_sj_test_qpc_now += 2*g_qpc_freq;
+    for (i = 0; i < 16; ++i) { ++mesh.tick; mesh_render(0); }
+    CHECK(g_mesh.expired && mesh.uploads == mesh.releases+1);
+    g_sj_test_qpc_now += 60*g_qpc_freq;
+    for (i = 0; i < 16; ++i) { ++mesh.tick; mesh_render(0); }
+    CHECK_EQ(mesh.uploads, mesh.releases);
+    mesh.shader = 3;
+    mesh_render(1);
+    CHECK_EQ(mesh.uploads, uploads+1);
+#undef STORE_PTR
+  }
+  sj_mesh_shutdown_hook(mesh.renderer);
+  CHECK(!g_source_bytes);
+  CHECK_EQ(mesh.releases, mesh.uploads);
+  CHECK(!g_mesh.renderer);
+  g_mesh_enabled = 0;
+  g_orig_draw_anim_frame = NULL;
+}
+
 int main(void)
 {
-  printf("=== StarveJIT Win64 Client Opt 3 (NetPace+PhysDefer) Test Suite ===\n");
+  printf("=== StarveJIT Win64 Client NetPace, PhysDefer and AnimMeshCache ===\n");
   RUN_TEST(test_atomic_construct_serialize_starvejit10);
   RUN_TEST(test_phys_defer_budgeted_wake_and_fifo);
   RUN_TEST(test_phys_defer_mid_wake_mutations);
@@ -1729,6 +2112,8 @@ int main(void)
   RUN_TEST(test_teardown_safety);
   RUN_TEST(test_truncated_flow_and_secondary_peer);
   RUN_TEST(test_budget_zero_and_phys_defer_off);
+  RUN_TEST(test_anim_mesh_cache);
+  RUN_TEST(test_mesh_rectangles);
 
   if (g_test_L) {
     sj_dst_opt_win64_on_lua_close(g_test_L);
