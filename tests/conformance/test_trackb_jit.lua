@@ -412,12 +412,16 @@ do
   for i = 1, 300 do assert(neg_goto2() == 105) end
 
   -- B4.3: PROTO_UV_IMMUTABLE with pre-existing open upvalue (floater/useshield pattern)
+  -- Single-closure loop captures x (interpreter warmup opens L->openupval for x before
+  -- trace recording starts, exercising rec_fnew's preexist branch with 0 aborts), while
+  -- sibling multi-closure capture (VSTACK_UV_CAPM) preserves shared upvalue identity under
+  -- debug.setupvalue (VM P1-4).
   do
     local run_preexist = assert(loadstring([[
       return function(jit_on, prof)
         local x = 7
         local y = 0
-        local f_open = function(d) y = y + d; return x + y end
+        local f_open = function(d) y = y + d; return y end
         if jit_on and prof then prof.start({ sample_us = 0, alloc_bytes = 0 }) end
         local acc = 0
         for i = 1, 1500 do
@@ -431,7 +435,22 @@ do
           assert(sum.jit.compiles > 0 and sum.jit.aborts == 0,
             "B4.3 pre-existing open uv on immutable local should have 0 aborts")
         end
-        assert(f_open(3) == 10 and f_open(5) == 15)
+        assert(f_open(3) == 3 and f_open(5) == 8)
+
+        -- Sibling multi-closure capture (VSTACK_UV_CAPM): must share GCupval identity.
+        local sx = 11
+        local f_sib = function() return sx end
+        local last_g
+        local sacc = 0
+        for i = 1, 200 do
+          local g = function() return sx end
+          sacc = sacc + g()
+          last_g = g
+        end
+        assert(sacc == 200 * 11 and f_sib() == 11 and last_g() == 11)
+        debug.setupvalue(f_sib, 1, 99)
+        assert(f_sib() == 99 and last_g() == 99,
+          "B4.3/P1-4 sibling immutable upvalues must share identity under debug.setupvalue")
       end
     ]]))()
     run_preexist(jit_on, prof)

@@ -35,6 +35,38 @@
 #include "sj_dst_opt_linux.h"
 #include "sj_linux_crash.h"
 static char g_sj_telem_path[PATH_MAX] = {0};
+static int g_sj_session_log_fd = -1;
+
+static inline void sj_report_append_log_linux(const char *line)
+{
+  size_t len;
+  if (!line || !line[0]) return;
+  len = strlen(line);
+  if (g_sj_session_log_fd >= 0) {
+    ssize_t wr = write(g_sj_session_log_fd, line, len);
+    (void)wr;
+    return;
+  }
+  {
+    const char *env_path = getenv("STARVEJIT_DST_LOG");
+    const char *path = (env_path && env_path[0])
+                         ? env_path
+                         : ((g_sj_telem && g_sj_telem->starvejit_log_path[0])
+                              ? g_sj_telem->starvejit_log_path
+                              : NULL);
+    if (path && path[0] && strncmp(path, "/proc/", 6) != 0) {
+      int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+      if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+          ssize_t wr = write(fd, line, len);
+          (void)wr;
+        }
+        close(fd);
+      }
+    }
+  }
+}
 
 static int sj_report_env_disabled_linux(const char *v)
 {
@@ -380,6 +412,14 @@ static void sj_report_start_linux(int jit, int own_alloc, int auto_gc,
   } else if (p1 > 0) {
     int st = 0;
     while (waitpid(p1, &st, 0) < 0 && errno == EINTR) {}
+    if (log_fd >= 0) {
+      int dup_fd = fcntl(log_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+      if (dup_fd >= 0) {
+        int fl = fcntl(dup_fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(dup_fd, F_SETFL, fl | O_APPEND);
+        g_sj_session_log_fd = dup_fd;
+      }
+    }
   } else if (g_sj_telem_path[0]) unlink(g_sj_telem_path);
   free(env);
   if (session_log) fclose(session_log);

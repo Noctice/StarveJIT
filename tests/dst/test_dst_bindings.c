@@ -3,9 +3,19 @@
 */
 
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#define sj_test_getcwd _getcwd
+#define sj_test_chdir  _chdir
+#else
+#include <unistd.h>
+#define sj_test_getcwd getcwd
+#define sj_test_chdir  chdir
+#endif
 
 #include "lua.h"
 #include "lauxlib.h"
@@ -544,6 +554,83 @@ int main(int argc, char **argv)
     if (rc != 0) {
       fprintf(stderr, "preload_verify failed: %s\n", lua_tostring(L, -1));
       return 1;
+    }
+  }
+
+  /* 7. B20/B21/2B-12: Verify starvejit_dst_open() is idempotent, defaults NULL
+        cfg/mods_root to "../mods", and preserves explicit cfg->mods_root = ""
+        as the ../mods/ mapping disable sentinel. */
+  {
+    assert(starvejit_dst_open(L, &cfg) == 0);
+    rc = luaL_dostring(L,
+      "local rf = assert(io.open('scripts/hello.lua', 'r'))\n"
+      "local content = rf:read('*a'); rf:close()\n"
+      "assert(#content > 0)\n"
+      "local ok_abs, err_abs = pcall(io.open, '/etc/passwd', 'r')\n"
+      "assert(not ok_abs and tostring(err_abs):find('invalid filepath', 1, true))\n"
+    );
+    if (rc != 0) {
+      fprintf(stderr, "idempotent starvejit_dst_open failed: %s\n", lua_tostring(L, -1));
+      return 1;
+    }
+
+    {
+      char saved_cwd[PATH_MAX];
+      assert(sj_test_getcwd(saved_cwd, sizeof(saved_cwd)) != NULL);
+      assert(sj_test_chdir(data_root) == 0);
+
+      lua_State *L_def = luaL_newstate();
+      assert(L_def != NULL);
+      luaL_openlibs(L_def);
+      assert(starvejit_dst_open(L_def, NULL) == 0);
+      rc = luaL_dostring(L_def,
+        "assert(kleifileexists('scripts/hello.lua') == true)\n"
+        "assert(kleifileexists('../mods/testmod/modmain.lua') == true)\n"
+      );
+      if (rc != 0) {
+        sj_test_chdir(saved_cwd);
+        fprintf(stderr, "NULL cfg default mods_root failed: %s\n", lua_tostring(L_def, -1));
+        return 1;
+      }
+
+      StarveJITDSTConfig null_mods_cfg;
+      memset(&null_mods_cfg, 0, sizeof(null_mods_cfg));
+      null_mods_cfg.data_root = "";
+      null_mods_cfg.mods_root = NULL;
+      null_mods_cfg.sandbox_io_os = 1;
+      assert(starvejit_dst_open(L_def, &null_mods_cfg) == 0);
+      rc = luaL_dostring(L_def,
+        "assert(kleifileexists('scripts/hello.lua') == true)\n"
+        "assert(kleifileexists('../mods/testmod/modmain.lua') == true)\n"
+        "local rf = assert(io.open('scripts/hello.lua', 'r'))\n"
+        "assert(#rf:read('*a') > 0); rf:close()\n"
+      );
+      if (rc != 0) {
+        sj_test_chdir(saved_cwd);
+        fprintf(stderr, "NULL mods_root default failed: %s\n", lua_tostring(L_def, -1));
+        return 1;
+      }
+
+      StarveJITDSTConfig disabled_mods_cfg;
+      memset(&disabled_mods_cfg, 0, sizeof(disabled_mods_cfg));
+      disabled_mods_cfg.data_root = "";
+      disabled_mods_cfg.mods_root = "";
+      disabled_mods_cfg.sandbox_io_os = 1;
+      assert(starvejit_dst_open(L_def, &disabled_mods_cfg) == 0);
+      rc = luaL_dostring(L_def,
+        "assert(kleifileexists('scripts/hello.lua') == true)\n"
+        "assert(kleifileexists('../mods/testmod/modmain.lua') == false)\n"
+        "assert(kleiloadlua('../mods/testmod/modmain.lua') == nil)\n"
+        "local rf = assert(io.open('scripts/hello.lua', 'r'))\n"
+        "assert(#rf:read('*a') > 0); rf:close()\n"
+      );
+      if (rc != 0) {
+        sj_test_chdir(saved_cwd);
+        fprintf(stderr, "empty mods_root disable sentinel failed: %s\n", lua_tostring(L_def, -1));
+        return 1;
+      }
+      lua_close(L_def);
+      assert(sj_test_chdir(saved_cwd) == 0);
     }
   }
 

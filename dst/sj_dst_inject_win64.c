@@ -482,10 +482,56 @@ static int sj_dst_load_hook(lua_State *L, lua_Reader reader, void *dt,
 #else
   int rc = lua_load(L, reader, dt, chunkname);
 #endif
+  sj_telemetry_on_chunk_load(L);
   if (rc == 0 && sj_dst_has_error())
     rc = LUA_ERRRUN;
   return rc;
 }
+
+#ifndef STARVEJIT_ORACLE_TRACE
+static int sj_dst_loadbuffer_hook(lua_State *L, const char *buff, size_t sz,
+                                  const char *name)
+{
+  int rc = luaL_loadbuffer(L, buff, sz, name);
+  sj_telemetry_on_chunk_load(L);
+  return rc;
+}
+
+static int sj_dst_loadstring_hook(lua_State *L, const char *s)
+{
+  int rc = luaL_loadstring(L, s);
+  sj_telemetry_on_chunk_load(L);
+  return rc;
+}
+#endif
+
+#ifdef STARVEJIT_HAS_DIRECT_REENTRY_CB
+static void sj_direct_reentry_cb_win64(lua_State *L, void *retaddr)
+{
+  HMODULE mod = NULL;
+  char mod_path[MAX_PATH];
+  const char *mod_name = "<unknown>";
+  if (retaddr &&
+      GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                         GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         (LPCSTR)retaddr, &mod) && mod != NULL) {
+    DWORD n = GetModuleFileNameA(mod, mod_path, (DWORD)sizeof(mod_path));
+    if (n > 0 && n < sizeof(mod_path)) {
+      const char *slash = strrchr(mod_path, '\\');
+      const char *fslash = strrchr(mod_path, '/');
+      if (fslash && (!slash || fslash > slash)) slash = fslash;
+      mod_name = slash ? (slash + 1) : mod_path;
+    }
+    sj_log("WARNING [STARVEJIT-6S]: unexpected Lua C-API re-entry from Direct-Bridge leaf at %s+0x%llx (ra=%p, L=%p) — deferred trace flush armed",
+           mod_name, (unsigned long long)((uintptr_t)retaddr - (uintptr_t)mod),
+           retaddr, (void *)L);
+  } else {
+    sj_log("WARNING [STARVEJIT-6S]: unexpected Lua C-API re-entry from Direct-Bridge leaf at <unknown> (ra=%p, L=%p) — deferred trace flush armed",
+           retaddr, (void *)L);
+  }
+  sj_telemetry_sync_lua(L);
+}
+#endif
 
 static int sj_dst_lua_pcall(lua_State *L)
 {
@@ -625,6 +671,9 @@ static void sj_dst_openlibs(lua_State *L)
   if (jit_env && strcmp(jit_env, "0") == 0) {
     luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF);
   }
+#ifdef STARVEJIT_HAS_DIRECT_REENTRY_CB
+  starvejit_set_direct_reentry_cb(L, sj_direct_reentry_cb_win64);
+#endif
   sj_telemetry_set_lua_state_win64(L);
   sj_telemetry_sync_lua(L);
 
@@ -915,8 +964,8 @@ static const WinHookEntry g_hooks_765779[] = {
   { 0x484ee0, 0x41e060, {0x48, 0x83, 0xec, 0x38}, (void *)sj_trace_lual_loadbuffer, "luaL_loadbuffer" },
   { 0x484f10, 0x41e090, {0x40, 0x57, 0x48, 0x83}, (void *)sj_trace_lual_loadstring, "luaL_loadstring" },
 #else
-  { 0x484ee0, 0x41e060, {0x48, 0x83, 0xec, 0x38}, (void *)luaL_loadbuffer,       "luaL_loadbuffer" },
-  { 0x484f10, 0x41e090, {0x40, 0x57, 0x48, 0x83}, (void *)luaL_loadstring,       "luaL_loadstring" },
+  { 0x484ee0, 0x41e060, {0x48, 0x83, 0xec, 0x38}, (void *)sj_dst_loadbuffer_hook,  "luaL_loadbuffer" },
+  { 0x484f10, 0x41e090, {0x40, 0x57, 0x48, 0x83}, (void *)sj_dst_loadstring_hook,  "luaL_loadstring" },
 #endif
   { 0x484f60, 0x41e0e0, {0x40, 0x53, 0x55, 0x41}, (void *)luaL_argerror,         "luaL_argerror" },
   { 0x4850e0, 0x41e260, {0x48, 0x89, 0x5c, 0x24}, (void *)luaL_checkudata,       "luaL_checkudata" },
@@ -1227,6 +1276,7 @@ static void starvejit_dst_inject_init(void)
   /* 5. Install Win64 DST unified C++ engine optimizations FIRST (client & server),
         then client-only render & network-pacing hooks (Opt 3 / Opt 7 / Opt 8) SECOND. */
   sj_dst_opt_win64_engine_init(g_exe_base, prof->timestamp, prof->is_client, NULL, sj_log);
+  sj_dst_opt_win64_server_set_chunk_load_cb(sj_telemetry_on_chunk_load);
   if (prof->is_client)
     sj_dst_opt_win64_install(g_exe_base, prof->is_client, sj_log);
 

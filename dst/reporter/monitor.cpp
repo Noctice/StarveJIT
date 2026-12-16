@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 #ifndef _WIN32
@@ -86,41 +87,71 @@ template<size_t N> static string field(const char (&buf)[N])
 void Process::snapshot(Diagnostics &s) const
 {
     if (!valid_page()) return;
-    auto &t = s.telemetry;
     const auto &p = *page;
-    t.valid = true;
-#define COPY(key) t.key = p.key
-    COPY(pid); COPY(is_client); COPY(jit_requested); COPY(own_alloc); COPY(auto_gc);
-    COPY(mjit_enabled); COPY(mjit_active); COPY(exe_base); COPY(self_base); COPY(tick_count);
-    COPY(lua_states_created); COPY(gc_total_bytes); COPY(mcode_total_bytes); COPY(mcode_free_bytes);
-    COPY(traces_compiled); COPY(traces_aborted); COPY(traces_flushed); COPY(live_traces);
-    COPY(jit_flags); COPY(last_trace_no); COPY(last_abort_code); COPY(mjit_compiled_funcs);
-    COPY(mjit_failed_funcs); COPY(mjit_mcode_bytes); COPY(mjit_arenas);
-    t.engine_version = field(p.engine_version);
-    t.dst_build = field(p.dst_build);
-    t.active_patches = field(p.active_patches);
-    t.last_trace_loc = field(p.last_trace_loc);
-    t.starvejit_log_path = field(p.starvejit_log_path);
-    t.panic_msg = field(p.panic_msg);
-    const uint32_t n = p.num_ranges;
-    t.ranges.assign(p.ranges, p.ranges + min(n, SJ_TELEMETRY_MAX_RANGES));
-    if (p.crash_recorded
+    SJSharedTelemetry snap{};
+    bool consistent = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        uint32_t seq1 = sj_telem_load_acquire_u32(&p.seq);
+        if (seq1 & 1u) {
+            sj_telem_cpu_pause();
+            continue;
+        }
+        memcpy(static_cast<void *>(&snap), static_cast<const void *>(&p), sizeof(snap));
+        sj_telem_fence_acquire();
+        uint32_t seq2 = sj_telem_load_acquire_u32(&p.seq);
+        if (seq1 == seq2) {
+            consistent = true;
+            break;
+        }
+        sj_telem_cpu_pause();
+    }
+    auto &t = s.telemetry;
+    if (!consistent) {
+        // Never import torn live VM telemetry; wait for the next poll unless
+        // a fatal crash was recorded (target may have faulted mid-write).
+        if (!sj_telem_load_acquire_u32(&p.crash_recorded))
+            return;
+        memcpy(static_cast<void *>(&snap), static_cast<const void *>(&p), sizeof(snap));
+    }
+#define COPY(key) t.key = snap.key
+    if (consistent || !t.valid) {
+        // Immutable init metadata (populated once before the reporter starts).
+        COPY(pid); COPY(is_client); COPY(jit_requested); COPY(own_alloc); COPY(auto_gc);
+        COPY(exe_base); COPY(self_base);
+        t.engine_version = field(snap.engine_version);
+        t.dst_build = field(snap.dst_build);
+        t.active_patches = field(snap.active_patches);
+        t.starvejit_log_path = field(snap.starvejit_log_path);
+    }
+    if (consistent) {
+        t.valid = true;
+        COPY(mjit_enabled); COPY(mjit_active); COPY(tick_count);
+        COPY(lua_states_created); COPY(gc_total_bytes); COPY(mcode_total_bytes); COPY(mcode_free_bytes);
+        COPY(traces_compiled); COPY(traces_aborted); COPY(traces_flushed); COPY(live_traces);
+        COPY(jit_flags); COPY(last_trace_no); COPY(last_abort_code); COPY(mjit_compiled_funcs);
+        COPY(mjit_failed_funcs); COPY(mjit_mcode_bytes); COPY(mjit_arenas);
+        t.last_trace_loc = field(snap.last_trace_loc);
+        t.panic_msg = field(snap.panic_msg);
+        const uint32_t n = snap.num_ranges;
+        t.ranges.assign(snap.ranges, snap.ranges + min(n, SJ_TELEMETRY_MAX_RANGES));
+    }
+    if (snap.crash_recorded
 #ifdef _WIN32
-        && exit_code() && p.crash_signal == exit_code()
+        && exit_code() && snap.crash_signal == exit_code()
 #endif
     ) {
         t.crash_recorded = true;
         COPY(crash_signal); COPY(crash_si_code); COPY(crash_fault_addr);
         COPY(crash_rip); COPY(crash_rsp); COPY(crash_rbp);
-        t.crash_bt.assign(p.crash_bt, p.crash_bt + min(p.crash_bt_len, SJ_TELEMETRY_MAX_BT));
-        t.crash_has_regs = p.crash_has_regs != 0;
+        t.crash_bt.assign(snap.crash_bt, snap.crash_bt + min(snap.crash_bt_len, SJ_TELEMETRY_MAX_BT));
+        t.crash_has_regs = snap.crash_has_regs != 0;
         if (t.crash_has_regs)
-            copy(p.crash_regs, p.crash_regs + SJ_TELEMETRY_NUM_REGS, t.crash_regs);
-        uint32_t mlen = min(p.crash_mcode_len, SJ_TELEMETRY_MAX_MCODE);
-        t.crash_mcode.assign(p.crash_mcode, p.crash_mcode + mlen);
-        t.crash_mcode_off = p.crash_mcode_off;
+            copy(snap.crash_regs, snap.crash_regs + SJ_TELEMETRY_NUM_REGS, t.crash_regs);
+        uint32_t mlen = min(snap.crash_mcode_len, SJ_TELEMETRY_MAX_MCODE);
+        t.crash_mcode.assign(snap.crash_mcode, snap.crash_mcode + mlen);
+        t.crash_mcode_off = snap.crash_mcode_off;
         COPY(crash_trace_no);
-        t.crash_trace_loc = field(p.crash_trace_loc);
+        t.crash_trace_loc = field(snap.crash_trace_loc);
     }
 #undef COPY
 }
@@ -199,12 +230,14 @@ static int monitor(Process &process, const fs::path &telemetry)
         if (shard == "Master" || shard == "Caves") s.shard = shard.string();
     }
     if (!process.open(telemetry, s)) return 2;
-    string dsn;
-    auto file = executable().parent_path() / "dsn.txt";
-    if (fs::exists(file)) ifstream(file) >> dsn;
-    else if (auto value = getenv("SENTRY_DSN")) dsn = value;
     const bool development = getenv("SENTRY_ENVIRONMENT") &&
         string_view(getenv("SENTRY_ENVIRONMENT")) == "development";
+    string dsn;
+    auto env_dsn = getenv("SENTRY_DSN");
+    auto file = executable().parent_path() / "dsn.txt";
+    if (development && env_dsn && *env_dsn) dsn = env_dsn;
+    else if (fs::exists(file)) ifstream(file) >> dsn;
+    else if (env_dsn && *env_dsn) dsn = env_dsn;
     auto cache = cache_root() / (development ? "development" : "production") / "cache";
     if (!init_reporting(dsn, cache, development)) {
         process.cleanup();

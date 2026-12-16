@@ -529,6 +529,63 @@ do
 end
 
 -- =========================================================================
+-- VM P2-1: Huge decimal exponents (PUC-Rio Lua 5.1.4 strtod overflow/underflow)
+-- =========================================================================
+do
+  assert(assert(loadstring("return 1e1048576"))() == math.huge)
+  assert(assert(loadstring("return -1e1048576"))() == -math.huge)
+  assert(assert(loadstring("return 1e-1048576"))() == 0)
+  assert(assert(loadstring("return 0e1048576"))() == 0)
+  assert(assert(loadstring("return 1e999999999999"))() == math.huge)
+  assert(assert(loadstring("return 1e-999999999999"))() == 0)
+  assert(tonumber("1e1048576") == math.huge)
+  assert(tonumber("-1e1048576") == -math.huge)
+  assert(tonumber("1e-1048576") == 0)
+  assert(tonumber("0e1048576") == 0)
+  assert(loadstring("return 1e1048576abc") == nil)
+  assert(tonumber("1e1048576abc") == nil)
+  -- VM R2 P2-1: Huge cancelling displacements must not saturate into wrong finite values
+  assert(tonumber("0." .. string.rep("0", 1048574) .. "1e10485760") == math.huge)
+  assert(tonumber("-0." .. string.rep("0", 1048574) .. "1e10485760") == -math.huge)
+  assert(tonumber("0." .. string.rep("0", 1048574) .. "0e10485760") == 0)
+  do
+    local z_neg = tonumber("-0." .. string.rep("0", 1048574) .. "0e10485760")
+    assert(z_neg == 0 and 1 / z_neg == -math.huge)
+  end
+  assert(tonumber("1" .. string.rep("0", 1048574) .. "e-10485760") == 0)
+  do
+    local u_neg = tonumber("-1" .. string.rep("0", 1048574) .. "e-10485760")
+    assert(u_neg == 0 and 1 / u_neg == -math.huge)
+  end
+  assert(tonumber("0." .. string.rep("0", 1048574) .. "1e1048576") == 10)
+  assert(tonumber("0." .. string.rep("0", 1048574) .. "1e10485760abc") == nil)
+end
+
+-- =========================================================================
+-- VM P2-3: Main chunk lastlinedefined == 0 (PUC-Rio Lua 5.1.4 parity)
+-- =========================================================================
+do
+  local src = "local a = 1\nlocal b = 2\nlocal function inner()\n  return a + b\nend\nreturn inner\n"
+  local main_fn = assert(loadstring(src, "=p23_chunk"))
+  local minfo = debug.getinfo(main_fn, "S")
+  assert(minfo.what == "main" and minfo.linedefined == 0 and minfo.lastlinedefined == 0,
+         string.format("P2-3 main chunk mismatch: what=%s line=%d last=%d",
+                       tostring(minfo.what), minfo.linedefined, minfo.lastlinedefined))
+  local inner_fn = main_fn()
+  local iinfo = debug.getinfo(inner_fn, "S")
+  assert(iinfo.what == "Lua" and iinfo.linedefined == 3 and iinfo.lastlinedefined == 5,
+         string.format("P2-3 inner func mismatch: what=%s line=%d last=%d",
+                       tostring(iinfo.what), iinfo.linedefined, iinfo.lastlinedefined))
+  -- Verify string.dump round-trip preserves main lastlinedefined == 0 too.
+  local dumped = string.dump(main_fn)
+  local reloaded = assert(loadstring(dumped, "=p23_reloaded"))
+  local rinfo = debug.getinfo(reloaded, "S")
+  assert(rinfo.what == "main" and rinfo.linedefined == 0 and rinfo.lastlinedefined == 0,
+         string.format("P2-3 reloaded main mismatch: what=%s line=%d last=%d",
+                       tostring(rinfo.what), rinfo.linedefined, rinfo.lastlinedefined))
+end
+
+-- =========================================================================
 -- PR-3: DST strict.lua pattern (at end so _G metatable doesn't affect earlier tests)
 -- =========================================================================
 do

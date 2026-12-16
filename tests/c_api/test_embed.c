@@ -1293,6 +1293,24 @@ int main(int argc, char **argv)
       lua_pop(L, 1);
     }
 
+    /* VM P2-1: tonumber(s), string coercion, lua_tonumber, and traced IR_STRTO
+    ** must all match literal rounding under starvejit_set_msvcr90_strtod(L, 1). */
+    assert(luaL_dostring(L,
+      "assert(tonumber('3e-324') == 3e-324)\n"
+      "assert(tonumber('1.3663645140947707e16') == 1.3663645140947707e16)\n"
+      "assert(('1.3663645140947707e16' + 0) == 1.3663645140947707e16)\n"
+      "assert(('3e-324' + 0) == 3e-324)\n"
+      "local arr = { '3e-324', '1.3663645140947707e16' }\n"
+      "for i = 1, 200 do\n"
+      "  local a = tonumber(arr[1])\n"
+      "  local b = tonumber(arr[2])\n"
+      "  assert(a == 3e-324 and b == 1.3663645140947707e16)\n"
+      "end\n") == 0);
+    lua_pushliteral(L, "1.3663645140947707e16");
+    bits.d = lua_tonumber(L, -1);
+    assert(bits.u == UINT64_C(0x43484581a57b497d));
+    lua_pop(L, 1);
+
     /* Disable again and confirm standard IEEE-754 is restored. */
     starvejit_set_msvcr90_strtod(L, 0);
     assert(starvejit_get_msvcr90_strtod(L) == 0);
@@ -1301,6 +1319,88 @@ int main(int argc, char **argv)
     bits.d = lua_tonumber(L, -1);
     assert(bits.u == UINT64_C(0x43484581a57b497e));
     lua_pop(L, 1);
+  }
+
+  /* 10. Verify starvejit_check_components_no_field (DST P0-3, A-04, A-16). */
+  {
+    const void *mt_ptrs[16];
+    uint8_t mt_states[16];
+    const void *class_idx_fn;
+    int ents_idx;
+    memset(mt_ptrs, 0, sizeof(mt_ptrs));
+    memset(mt_states, 0, sizeof(mt_states));
+    assert(luaL_dostring(L,
+      "local function prop_idx(t, k)\n"
+      "  local p = rawget(t, '_')[k]\n"
+      "  if p ~= nil then return p[1] end\n"
+      "  return getmetatable(t)[k]\n"
+      "end\n"
+      "local mt_safe = {}\n"
+      "mt_safe.__index = mt_safe\n"
+      "local mt_unsafe = { OnEntityWake = function() end }\n"
+      "mt_unsafe.__index = mt_unsafe\n"
+      "local mt_prop_safe = { __index = prop_idx }\n"
+      "local mt_prop_unsafe = { __index = prop_idx, OnEntityWake = function() end }\n"
+      "local base_wake = { OnEntityWake = function() end }\n"
+      "local derived_self = {}\n"
+      "derived_self.__index = derived_self\n"
+      "setmetatable(derived_self, { __index = base_wake })\n"
+      "local derived_prop = { __index = prop_idx }\n"
+      "setmetatable(derived_prop, { __index = base_wake })\n"
+      "local plain_ctor_cls = {}\n"
+      "plain_ctor_cls.__index = plain_ctor_cls\n"
+      "setmetatable(plain_ctor_cls, { __call = function() end })\n"
+      "local ents = {\n"
+      "  [1] = { components = { a = setmetatable({}, mt_safe) } },\n"
+      "  [2] = { components = { a = setmetatable({}, mt_unsafe) } },\n"
+      "  [3] = { components = { a = setmetatable({ _ = {} }, mt_prop_safe) } },\n"
+      "  [4] = { components = { a = setmetatable({ _ = { OnEntityWake = { true } } }, mt_prop_safe) } },\n"
+      "  [5] = { components = { a = setmetatable({}, mt_prop_safe) } }, -- A-16 missing _\n"
+      "  [6] = { components = { a = setmetatable({ _ = 123 }, mt_prop_safe) } }, -- A-16 non-table _\n"
+      "  [7] = { components = { a = setmetatable({ _ = {} }, mt_prop_unsafe) } },\n"
+      "  [8] = {}, -- A-04 nil components, no mt -> 1\n"
+      "  [9] = setmetatable({}, { __index = { components = {} } }), -- A-04 nil components + mt -> -1\n"
+      "  [10] = { components = { a = setmetatable({}, derived_self) } }, -- R2 P1-1 inherited Class(Base)\n"
+      "  [11] = { components = { a = setmetatable({ _ = {} }, derived_prop) } }, -- R2 P1-1 inherited prop Class(Base)\n"
+      "  [12] = { components = { a = setmetatable({}, plain_ctor_cls) } }, -- Class(ctor) w/ __call only -> 1\n"
+      "}\n"
+      "return ents, prop_idx\n") == 0);
+    class_idx_fn = lua_topointer(L, -1);
+    assert(class_idx_fn != NULL);
+    ents_idx = lua_gettop(L) - 1;
+
+    /* Run twice each to test BOTH uncached classification AND cached mt_states[] hits! */
+    assert(starvejit_check_components_no_field(L, ents_idx, 1, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 1, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 2, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 2, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 3, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 3, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 4, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 5, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == -1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 6, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == -1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 7, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 7, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 8, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 9, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == -1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 10, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 10, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 11, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 11, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 12, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 12, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
+    /* Verify canonical mt_states values match SJ_COMP_MT_SAFE=1, UNSAFE=2, PROP=3. */
+    {
+      int saw_safe = 0, saw_unsafe = 0, saw_prop = 0, k;
+      for (k = 0; k < 16; k++) {
+        if (mt_states[k] == SJ_COMP_MT_SAFE) saw_safe = 1;
+        else if (mt_states[k] == SJ_COMP_MT_UNSAFE) saw_unsafe = 1;
+        else if (mt_states[k] == SJ_COMP_MT_PROP) saw_prop = 1;
+        else assert(mt_states[k] == 0u);
+      }
+      assert(saw_safe && saw_unsafe && saw_prop);
+    }
+    lua_pop(L, 2);
   }
 
   lua_close(L);

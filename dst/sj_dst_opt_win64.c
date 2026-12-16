@@ -333,14 +333,17 @@ static inline void sj_bloom_reset(SjBloomState *st)
   st->last_view_id = -1;
 }
 
-/* Conservative rotation-invariant upper bound on world matrix scale (>= 1.0). */
+/* Conservative rotation-invariant upper bound on world matrix scale (>= 1.0).
+   World matrix is row-major with translation in [3, 7, 11] (column-vector
+   convention p_world = M * [x, y, z, 1]^T), so the tight L_inf half-extent
+   bound is the maximum ROW L1 norm over [0,1,2], [4,5,6], [8,9,10] (A-17). */
 static inline float sj_bloom_mat4_max_scale(const float m[16])
 {
-  float c0 = sj_fabsf(m[0]) + sj_fabsf(m[4]) + sj_fabsf(m[8]);
-  float c1 = sj_fabsf(m[1]) + sj_fabsf(m[5]) + sj_fabsf(m[9]);
-  float c2 = sj_fabsf(m[2]) + sj_fabsf(m[6]) + sj_fabsf(m[10]);
-  float s = c0 > c1 ? c0 : c1;
-  if (c2 > s) s = c2;
+  float r0 = sj_fabsf(m[0]) + sj_fabsf(m[1]) + sj_fabsf(m[2]);
+  float r1 = sj_fabsf(m[4]) + sj_fabsf(m[5]) + sj_fabsf(m[6]);
+  float r2 = sj_fabsf(m[8]) + sj_fabsf(m[9]) + sj_fabsf(m[10]);
+  float s = r0 > r1 ? r0 : r1;
+  if (r2 > s) s = r2;
   if (!(s > 1.0f) || !sj_isfinitef(s)) s = 1.0f;
   return s;
 }
@@ -621,36 +624,51 @@ static inline int32_t sj_fastanim_trim_count(int32_t orig_count, int active_vec4
   return orig_count;
 }
 
-/* --- Opt 9A: Bullet stepSimulation maxSubSteps Cap ----------------------- */
+/* --- Opt 9A: Bullet stepSimulation maxSubSteps Cap (mirrors sj_dst_opt_win64_server.c) --- */
 
 static inline int sj_bt_clamp_step_params(int max_sub_steps, float fixed_time_step,
                                           int cap, float *local_time)
 {
-  if (cap > 0 && max_sub_steps >= 4 &&
-      fixed_time_step > 0.0f && fixed_time_step < 0.02f) {
-    if (max_sub_steps > cap)
-      max_sub_steps = cap;
-    if (local_time && *local_time > fixed_time_step)
-      *local_time = fixed_time_step;
+  if (cap > 0 && max_sub_steps > cap) {
+    max_sub_steps = cap;
+    if (local_time && fixed_time_step > 0.0f) {
+      float max_accum = (float)cap * fixed_time_step;
+      if (*local_time > max_accum)
+        *local_time = max_accum;
+    }
   }
   return max_sub_steps;
 }
 
+static inline int sj_bt_resolve_step_params(int is_client, int max_sub_steps,
+                                            float fixed_time_step, int cap,
+                                            int cap_explicit, float *local_time)
+{
+  int eff_cap = cap;
+  if (eff_cap <= 0)
+    return max_sub_steps;
+  if (is_client) {
+    if (!cap_explicit)
+      return max_sub_steps;
+  } else {
+    if (!cap_explicit && fixed_time_step > 0.0f && fixed_time_step < 0.02f && eff_cap < 2)
+      eff_cap = 2;
+  }
+  return sj_bt_clamp_step_params(max_sub_steps, fixed_time_step, eff_cap, local_time);
+}
+
 /* Effective substep cap for dontstarve_steam_x64.exe:
-   - Pure client (net_mgr[0x309] == 0): default cap=1 keeps cosmetic physics at
-     1 substep/frame.
-   - Host / local master sim (net_mgr[0x309] != 0, e.g. Don't Starve Alone or
-     local host): physics is authoritative at 60 Hz (fixedTimeStep=1/60) while
-     cSimulation::Update clamps dt <= 1/30, so 30..60 FPS needs up to 2 substeps.
-     Floor default cap to >= 2 unless STARVEJIT_DST_BT_MAX_SUBSTEPS was explicitly
-     set, preserving exact 60 Hz physics speed while still capping hitch spirals. */
+   - By default (explicit_cap == 0), Win64 client does NOT clamp maxSubSteps
+     (returns 0 / uncapped stock maxSubSteps = 4), preserving 100% 60 Hz Bullet
+     prediction speed for ThePlayer under Lag Compensation (<60 FPS and 60 FPS
+     frame jitter).
+   - Explicit STARVEJIT_DST_BT_MAX_SUBSTEPS override still applies. */
 static inline int sj_bt_effective_substep_cap(int cap, int explicit_cap,
                                               int is_pure_client)
 {
-  if (cap <= 0)
+  (void)is_pure_client;
+  if (!explicit_cap || cap <= 0)
     return 0;
-  if (!is_pure_client && !explicit_cap && cap < 2)
-    return 2;
   return cap;
 }
 
@@ -2217,13 +2235,10 @@ static void *sj_rakpeer_receive_hook(void *peer)
     return NULL;
   }
 
-  /* Keep RakNet plugins / heartbeats / client outgoing updates alive. */
-  sj_rakpeer_run_plugin_updates(peer);
-
-  if (!g_pending.active)
-    return NULL;
-
-  /* Validate world, connection, mode, map & live Lua simulation state before resuming drain. */
+  /* Validate world, connection, mode, map & live Lua simulation state before resuming drain.
+     A-10: Do NOT run sj_rakpeer_run_plugin_updates(peer) before draining — on same-frame
+     fallthrough g_orig_rakpeer_receive(peer) pumps plugins once cleanly; on non-fallthrough
+     return NULL exits we pump plugin updates once below. */
   {
     SjRM3World *cur_world =
       *(SjRM3World **)((uint8_t *)g_pending.rm + 0x88 + (size_t)g_pending.world_id * 8);
@@ -2234,6 +2249,8 @@ static void *sj_rakpeer_receive_hook(void *peer)
       sj_pace_clear_sim_ref();
       sj_pace_reset_join_state();
       sj_pending_release(1);
+      if (sj_rakpeer_is_active(peer))
+        sj_rakpeer_run_plugin_updates(peer);
       return NULL;
     }
   }
@@ -2247,12 +2264,46 @@ static void *sj_rakpeer_receive_hook(void *peer)
     if (g_pending.active)
       sj_pending_release(1);
     sj_pace_reset_join_state();
+    if (sj_rakpeer_is_active(peer))
+      sj_rakpeer_run_plugin_updates(peer);
     return NULL;
   }
 
-  if (sj_pending_drain(0, 0) && g_pending.active)
-    sj_pending_release(1);
+  {
+    int64_t drain_start = sj_qpc_now();
+    if (sj_pending_drain(0, 0) && g_pending.active) {
+      int64_t done_qpc;
+      int64_t elapsed;
+      sj_pending_release(1);
+      done_qpc = sj_qpc_now();
+      elapsed = done_qpc - drain_start;
+      if (elapsed < 0)
+        elapsed = 0;
+      /* If PHYSICS_WAKE finished with frame budget remaining, fall through to
+         receive the next queued packet in the SAME frame (with drain elapsed
+         time charged to this frame's receive-loop budget) instead of incurring
+         an artificial 1-frame stall. g_orig_rakpeer_receive pumps plugin updates
+         once cleanly here. */
+      if (elapsed < sj_pace_budget_ticks() && sj_rakpeer_is_active(peer)) {
+        void *pkt;
+        g_pace_recv_loop_active = 1;
+        g_pace_recv_loop_peer = peer;
+        g_pace_recv_loop_ticks = elapsed;
+        g_pace_recv_loop_last_qpc = done_qpc;
+        pkt = g_orig_rakpeer_receive(peer);
+        if (!pkt)
+          sj_pace_reset_frame_budget();
+        else if (g_pace_recv_loop_active && g_pace_recv_loop_peer == peer)
+          g_pace_recv_loop_last_qpc = sj_qpc_now();
+        return pkt;
+      }
+    }
+  }
 
+  /* Non-fallthrough return NULL (drain still active or budget exhausted):
+     keep RakNet plugins / heartbeats / client outgoing updates alive ONCE. */
+  if (sj_rakpeer_is_active(peer))
+    sj_rakpeer_run_plugin_updates(peer);
   return NULL;
 }
 

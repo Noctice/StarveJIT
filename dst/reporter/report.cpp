@@ -158,7 +158,7 @@ void context(Json &event, const Diagnostics &s, const string &kind, unsigned upt
     tags.str("shard", s.shard);
     tags.str("minidump", s.native.status.empty() ? "none" : s.native.status);
     tags.str("crash.region", s.native.region.empty() ? "unknown" : s.native.region);
-    if (t.valid && t.crash_recorded && !t.crash_trace_loc.empty())
+    if (t.crash_recorded && !t.crash_trace_loc.empty())
         tags.str("crash.trace", t.crash_trace_loc);
     tags.str("log_attached", s.log.empty() ? "false" : "true");
     if (!s.third_party_dlls.empty()) tags.str("third_party_dlls", s.third_party_dlls);
@@ -222,47 +222,47 @@ void context(Json &event, const Diagnostics &s, const string &kind, unsigned upt
         sj.scaled("mjit_mcode_kib", t.mjit_mcode_bytes, 1024.);
         sj.num("mjit_arenas", t.mjit_arenas);
         sj.str("panic_msg", t.panic_msg);
-        sj.str("crash_code_range", s.native.code_range);
-        if (t.crash_recorded) {
-            if (t.crash_fault_addr || t.crash_signal == 0xc0000005u || t.crash_signal == 0xc0000006u)
-                sj.str("crash_fault_addr", hexval(t.crash_fault_addr));
-            if (sys.platform_tag != "linux") {
-                if (t.crash_si_code == 0) sj.str("crash_access_type", "read");
-                else if (t.crash_si_code == 1) sj.str("crash_access_type", "write");
-                else if (t.crash_si_code == 8) sj.str("crash_access_type", "exec");
+    }
+    sj.str("crash_code_range", s.native.code_range);
+    if (t.crash_recorded) {
+        if (t.crash_fault_addr || t.crash_signal == 0xc0000005u || t.crash_signal == 0xc0000006u)
+            sj.str("crash_fault_addr", hexval(t.crash_fault_addr));
+        if (sys.platform_tag != "linux") {
+            if (t.crash_si_code == 0) sj.str("crash_access_type", "read");
+            else if (t.crash_si_code == 1) sj.str("crash_access_type", "write");
+            else if (t.crash_si_code == 8) sj.str("crash_access_type", "exec");
+        }
+        if (t.crash_rip) sj.str("crash_rip", hexval(t.crash_rip));
+        if (t.crash_has_regs) {
+            static constexpr const char *kRegNames[SJ_TELEMETRY_NUM_REGS] = {
+                "rax", "rbx", "rcx", "rdx", "rsi", "rdi",
+                "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
+            };
+            Json regs;
+            for (size_t i = 0; i < SJ_TELEMETRY_NUM_REGS; ++i)
+                regs.str(kRegNames[i], hexval(t.crash_regs[i]));
+            regs.str("rsp", hexval(t.crash_rsp));
+            regs.str("rbp", hexval(t.crash_rbp));
+            regs.str("rip", hexval(t.crash_rip));
+            sj.raw("crash_regs", regs.object());
+        }
+        if (!t.crash_mcode.empty()) {
+            string hex_bytes;
+            hex_bytes.reserve(t.crash_mcode.size() * 3);
+            for (size_t i = 0; i < t.crash_mcode.size(); ++i) {
+                if (i) hex_bytes += ' ';
+                char b[4];
+                snprintf(b, sizeof(b), "%02x", unsigned(t.crash_mcode[i]));
+                hex_bytes += b;
             }
-            if (t.crash_rip) sj.str("crash_rip", hexval(t.crash_rip));
-            if (t.crash_has_regs) {
-                static constexpr const char *kRegNames[SJ_TELEMETRY_NUM_REGS] = {
-                    "rax", "rbx", "rcx", "rdx", "rsi", "rdi",
-                    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
-                };
-                Json regs;
-                for (size_t i = 0; i < SJ_TELEMETRY_NUM_REGS; ++i)
-                    regs.str(kRegNames[i], hexval(t.crash_regs[i]));
-                regs.str("rsp", hexval(t.crash_rsp));
-                regs.str("rbp", hexval(t.crash_rbp));
-                regs.str("rip", hexval(t.crash_rip));
-                sj.raw("crash_regs", regs.object());
-            }
-            if (!t.crash_mcode.empty()) {
-                string hex_bytes;
-                hex_bytes.reserve(t.crash_mcode.size() * 3);
-                for (size_t i = 0; i < t.crash_mcode.size(); ++i) {
-                    if (i) hex_bytes += ' ';
-                    char b[4];
-                    snprintf(b, sizeof(b), "%02x", unsigned(t.crash_mcode[i]));
-                    hex_bytes += b;
-                }
-                sj.str("crash_mcode", hex_bytes);
-                sj.num("crash_mcode_offset", t.crash_mcode_off);
-            }
-            if (t.crash_trace_no || !t.crash_trace_loc.empty()) {
-                Json ct;
-                if (t.crash_trace_no) ct.num("number", t.crash_trace_no);
-                ct.str("location", t.crash_trace_loc);
-                sj.raw("crash_trace", ct.object());
-            }
+            sj.str("crash_mcode", hex_bytes);
+            sj.num("crash_mcode_offset", t.crash_mcode_off);
+        }
+        if (t.crash_trace_no || !t.crash_trace_loc.empty()) {
+            Json ct;
+            if (t.crash_trace_no) ct.num("number", t.crash_trace_no);
+            ct.str("location", t.crash_trace_loc);
+            sj.raw("crash_trace", ct.object());
         }
     }
     if (!sj.content.empty()) contexts.raw("starvejit", sj.object());

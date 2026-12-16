@@ -11,6 +11,20 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sched.h>
+#endif
 
 #define SJ_TELEMETRY_MAGIC      0x544A5353u  /* "SSJT" */
 #define SJ_TELEMETRY_VERSION    3u
@@ -59,7 +73,7 @@ typedef struct SJSharedTelemetry {
   uint32_t mjit_active;
   uint32_t last_trace_no;
   uint32_t last_abort_code;
-  uint32_t pad0;
+  volatile uint32_t writer_busy; /* Cold-path in-process writer serialization flag */
   uint64_t mjit_compiled_funcs;
   uint64_t mjit_failed_funcs;
   uint64_t mjit_mcode_bytes;
@@ -74,7 +88,7 @@ typedef struct SJSharedTelemetry {
 
   /* Executable JIT / trampoline code ranges */
   volatile uint32_t num_ranges;
-  uint32_t pad1;
+  volatile uint32_t seq;      /* Seqlock: odd during write, even when consistent */
   SJTelemetryRange ranges[SJ_TELEMETRY_MAX_RANGES];
 
   /* Native crash record (populated by signal handler / crash filter) */
@@ -104,6 +118,7 @@ typedef struct SJSharedTelemetry {
   char     crash_trace_loc[128];
 } SJSharedTelemetry;
 typedef char SJTelemetryFitsInPage[sizeof(SJSharedTelemetry) <= 4096 ? 1 : -1];
+typedef char SJTelemetryTickCountAligned[(offsetof(SJSharedTelemetry, tick_count) % 8u) == 0u ? 1 : -1];
 
 static inline uint32_t sj_telemetry_range_kind(const SJSharedTelemetry *t, uint64_t addr)
 {
@@ -133,9 +148,88 @@ static inline void sj_telemetry_copy_str(char *dst, size_t dst_sz, const char *s
   dst[n] = '\0';
 }
 
-static inline void sj_telemetry_add_range(SJSharedTelemetry *t,
-                                          uint64_t base, uint64_t size,
-                                          uint32_t kind)
+#if defined(_MSC_VER)
+static inline void sj_telem_fence_acquire(void) { _ReadWriteBarrier(); }
+static inline void sj_telem_fence_release(void) { _ReadWriteBarrier(); }
+static inline void sj_telem_cpu_pause(void) { _mm_pause(); }
+static inline uint32_t sj_telem_load_acquire_u32(const volatile uint32_t *p)
+{
+  uint32_t v = *p;
+  _ReadWriteBarrier();
+  return v;
+}
+static inline void sj_telem_store_release_u32(volatile uint32_t *p, uint32_t v)
+{
+  _ReadWriteBarrier();
+  *p = v;
+}
+static inline uint32_t sj_telem_xchg_u32(volatile uint32_t *p, uint32_t v)
+{
+  return (uint32_t)_InterlockedExchange((volatile long *)p, (long)v);
+}
+static inline uint64_t sj_telem_add_fetch_u64(volatile uint64_t *p, uint64_t delta)
+{
+  return (uint64_t)_InterlockedExchangeAdd64((volatile __int64 *)p, (__int64)delta) + delta;
+}
+#else
+static inline void sj_telem_fence_acquire(void) { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
+static inline void sj_telem_fence_release(void) { __atomic_thread_fence(__ATOMIC_RELEASE); }
+static inline void sj_telem_cpu_pause(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#endif
+}
+static inline uint32_t sj_telem_load_acquire_u32(const volatile uint32_t *p)
+{
+  return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static inline void sj_telem_store_release_u32(volatile uint32_t *p, uint32_t v)
+{
+  __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+static inline uint32_t sj_telem_xchg_u32(volatile uint32_t *p, uint32_t v)
+{
+  return __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL);
+}
+static inline uint64_t sj_telem_add_fetch_u64(volatile uint64_t *p, uint64_t delta)
+{
+  return __atomic_add_fetch(p, delta, __ATOMIC_RELAXED);
+}
+#endif
+
+/* Cold-path seqlock writer begin/end: serializes concurrent Lua states
+** (e.g. L_main + WorldGen L_wg) and brackets mutations with an odd/even seq
+** so the out-of-process reporter reads consistent snapshots. Bounded spin
+** guarantees a wedged/crashed peer can never deadlock another thread. */
+static inline int sj_telemetry_write_begin(SJSharedTelemetry *t, uint32_t *seq_out)
+{
+  int spins;
+  if (!t) return 0;
+  for (spins = 0; spins < 1024; spins++) {
+    if (sj_telem_xchg_u32(&t->writer_busy, 1u) == 0u) {
+      uint32_t s = (sj_telem_load_acquire_u32(&t->seq) + 1u) | 1u;
+      sj_telem_store_release_u32(&t->seq, s);
+      sj_telem_fence_release();
+      if (seq_out) *seq_out = s;
+      return 1;
+    }
+    sj_telem_cpu_pause();
+  }
+  return 0;
+}
+
+static inline void sj_telemetry_write_end(SJSharedTelemetry *t, uint32_t seq_odd)
+{
+  if (!t) return;
+  sj_telem_fence_release();
+  sj_telem_store_release_u32(&t->seq, seq_odd + 1u);
+  sj_telem_store_release_u32(&t->writer_busy, 0u);
+}
+
+static inline void sj_telemetry_add_range_unlocked(SJSharedTelemetry *t,
+                                                   uint64_t base, uint64_t size,
+                                                   uint32_t kind)
 {
   uint32_t i, n;
   if (!t || !base) return;
@@ -161,6 +255,36 @@ static inline void sj_telemetry_add_range(SJSharedTelemetry *t,
     t->ranges[n].pad = 0;
     t->num_ranges = n + 1;
   }
+}
+
+static inline void sj_telem_yield(void)
+{
+#if defined(_WIN32)
+  SwitchToThread();
+#else
+  sched_yield();
+#endif
+}
+
+static inline void sj_telemetry_add_range(SJSharedTelemetry *t,
+                                          uint64_t base, uint64_t size,
+                                          uint32_t kind)
+{
+  uint32_t seq;
+  if (!t || !base) return;
+  if (!sj_telemetry_write_begin(t, &seq)) {
+    int tries;
+    if (size != 0) return;
+    /* Cold removal path (lua_close / mcode-free): yield-retry briefly so
+    ** transient contention does not silently drop a range removal. */
+    for (tries = 0; tries < 8; tries++) {
+      sj_telem_yield();
+      if (sj_telemetry_write_begin(t, &seq)) break;
+    }
+    if (tries == 8) return;
+  }
+  sj_telemetry_add_range_unlocked(t, base, size, kind);
+  sj_telemetry_write_end(t, seq);
 }
 
 #endif /* SJ_TELEMETRY_H */

@@ -1716,6 +1716,159 @@ static void test_budget_zero_and_phys_defer_off(void)
   }
 }
 
+/* =========================================================================
+** Test 11: Same-Frame Fallthrough After PHYSICS_WAKE Drain Finishes Within
+**          Budget, vs Yield When Drain Exhausts Frame Budget
+** ========================================================================= */
+static void test_phys_wake_drain_same_frame_fallthrough(void)
+{
+  static PacketBuf pb1, pb2, pb3, pb4;
+  uint32_t phys_kinds[24];
+  uint32_t i;
+  for (i = 0; i < 24; i++)
+    phys_kinds[i] = ENT_KIND_STATIC_PHYS;
+
+  /* 11A: Drain completes in 1.2ms (< 5.0ms budget) -> immediately falls through
+     to receive queued packets in the SAME frame (zero 1-frame stall!), while
+     charging the 1.2ms drain cost against the cumulative frame budget so a
+     subsequent burst still yields cleanly at the 5.0ms boundary. */
+  env_reset(1);
+  g_cost_construct_ms = 0.25; /* P1: 24 * 0.25 = 6.0ms -> yields in PHYSICS_WAKE */
+  g_cost_phys_add_ms = 0.05;  /* Frame 2 drain: 24 * 0.05 = 1.2ms < 5.0ms! */
+
+  build_rm3_packet(&pb1, 1101, 24, phys_kinds, 10000, 0, NULL, 1, -1);
+  build_rm3_packet(&pb2, 1102, 6, NULL, 10100, 0, NULL, 1, -1);
+  build_rm3_packet(&pb3, 1103, 6, NULL, 10200, 0, NULL, 1, -1);
+  build_rm3_packet(&pb4, 1104, 6, NULL, 10300, 0, NULL, 1, -1);
+  pb2.pkt.orig_handler_ms = 1.0; /* cumulative: 1.2 + 1.0 = 2.2ms < 5.0ms */
+  pb3.pkt.orig_handler_ms = 3.5; /* cumulative: 2.2 + 3.5 = 5.7ms >= 5.0ms -> yield before P4! */
+  pb4.pkt.orig_handler_ms = 1.0;
+
+  mock_peer_enqueue(&g_mock_peer, &pb1.pkt);
+  mock_peer_enqueue(&g_mock_peer, &pb2.pkt);
+  mock_peer_enqueue(&g_mock_peer, &pb3.pkt);
+  mock_peer_enqueue(&g_mock_peer, &pb4.pkt);
+
+  /* Frame 1: P1 constructs & serializes atomically, yields with 24 deferred bodies. */
+  CHECK_EQ(run_client_frame(1), 0);
+  CHECK_EQ(g_pending.active, 1);
+  CHECK_EQ(g_pending.deferred_cnt, 24);
+  CHECK_EQ(g_mock_peer.q_head, 1);
+  CHECK_EQ(g_mock_plugin.update_calls, 1);
+
+  /* Frame 2: P1 drains all 24 bodies in 1.2ms, falls through in the SAME frame
+     to deliver P2 (2.2ms) and P3 (5.7ms >= 5.0ms -> yields before P4)!
+     A-10: g_orig_rakpeer_receive pumps plugin updates ONCE for P2 and ONCE for P3
+     (total +2 -> 3, NOT +3 -> 4 double update on drain fallthrough!). */
+  CHECK_EQ(run_client_frame(1), 2);
+  CHECK_EQ(g_pending.active, 0);
+  CHECK_EQ(g_total_phys_added, 24);
+  CHECK_EQ(pb1.pkt.deallocated, 1);
+  CHECK_EQ(g_mock_peer.q_head, 3); /* P2 & P3 delivered on Frame 2; P4 queued for Frame 3 */
+  CHECK_EQ(g_delivered_order_cnt, 2);
+  CHECK_EQ(g_delivered_order[0], 1102);
+  CHECK_EQ(g_delivered_order[1], 1103);
+  CHECK_EQ(g_mock_plugin.update_calls, 3);
+
+  /* Frame 3: P4 drains cleanly (+1 for P4, +1 for empty-queue Receive -> 5). */
+  CHECK_EQ(run_client_frame(1), 1);
+  CHECK_EQ(g_mock_peer.q_head, 4);
+  CHECK_EQ(g_delivered_order[2], 1104);
+  CHECK_EQ(g_mock_plugin.update_calls, 5);
+
+  /* 11A-exact: Direct single Receive() call during within-budget drain fallthrough
+     must invoke plugin Update() EXACTLY ONCE (not twice!). */
+  env_reset(1);
+  g_cost_construct_ms = 0.25;
+  g_cost_phys_add_ms = 0.05;
+  build_rm3_packet(&pb1, 1105, 24, phys_kinds, 10500, 0, NULL, 1, -1);
+  build_rm3_packet(&pb2, 1106, 6, NULL, 10600, 0, NULL, 1, -1);
+  pb2.pkt.orig_handler_ms = 0.5;
+  mock_peer_enqueue(&g_mock_peer, &pb1.pkt);
+  mock_peer_enqueue(&g_mock_peer, &pb2.pkt);
+  CHECK_EQ(run_client_frame(1), 0);
+  CHECK_EQ(g_pending.active, 1);
+  g_mock_plugin.update_calls = 0;
+  {
+    MockPacket *got = (MockPacket *)sj_rakpeer_receive_hook(&g_mock_peer);
+    CHECK(got == &pb2.pkt);
+    CHECK_EQ(g_mock_plugin.update_calls, 1);
+    mock_peer_dealloc(&g_mock_peer, got);
+  }
+
+  /* 11B: Drain finishes on Frame 2 but exhausts the 5.0ms frame budget
+     (16 bodies * 0.35ms = 5.6ms >= 5.0ms) -> MUST yield NULL without popping P2! */
+  env_reset(1);
+  g_cost_construct_ms = 0.25; /* P1: 24 * 0.25 = 6.0ms -> yields in PHYSICS_WAKE */
+  g_cost_phys_add_ms = 0.35;  /* 16 bodies = 5.6ms >= 5.0ms */
+
+  build_rm3_packet(&pb1, 1111, 24, phys_kinds, 11000, 0, NULL, 1, -1);
+  build_rm3_packet(&pb2, 1112, 6, NULL, 11100, 0, NULL, 1, -1);
+  pb2.pkt.orig_handler_ms = 0.5;
+  mock_peer_enqueue(&g_mock_peer, &pb1.pkt);
+  mock_peer_enqueue(&g_mock_peer, &pb2.pkt);
+
+  /* Frame 1: yields with 24 deferred bodies. */
+  CHECK_EQ(run_client_frame(1), 0);
+  CHECK_EQ(g_pending.active, 1);
+  CHECK_EQ(g_pending.deferred_cnt, 24);
+  CHECK_EQ(g_mock_plugin.update_calls, 1);
+
+  /* Frame 2: wakes 16 bodies (5.6ms >= 5.0ms), 8 still deferred -> yields NULL,
+     pumping plugin updates ONCE. */
+  CHECK_EQ(run_client_frame(1), 0);
+  CHECK_EQ(g_pending.active, 1);
+  CHECK_EQ(g_pending.deferred_cnt, 8);
+  CHECK_EQ(g_mock_peer.q_head, 1);
+  CHECK_EQ(g_mock_plugin.update_calls, 2);
+
+  /* Make remaining 8 bodies cost 0.70ms each (5.6ms >= 5.0ms) so drain finishes
+     right at budget exhaustion -> releases P1 and yields NULL (does NOT pop P2),
+     pumping plugin updates ONCE. */
+  g_cost_phys_add_ms = 0.70;
+  CHECK_EQ(run_client_frame(1), 0);
+  CHECK_EQ(g_pending.active, 0);
+  CHECK_EQ(g_total_phys_added, 24);
+  CHECK_EQ(pb1.pkt.deallocated, 1);
+  CHECK_EQ(g_mock_peer.q_head, 1); /* P2 still untouched because drain spent 5.6ms >= 5.0ms */
+  CHECK_EQ(g_mock_plugin.update_calls, 3);
+
+  /* Frame 4: P2 pops and delivers cleanly. */
+  CHECK_EQ(run_client_frame(1), 1);
+  CHECK_EQ(g_mock_peer.q_head, 2);
+  CHECK_EQ(g_delivered_order_cnt, 1);
+  CHECK_EQ(g_delivered_order[0], 1112);
+}
+
+/* =========================================================================
+** Test 12: A-17 BloomCull Row-Major Nonuniform Scale + Rotation Bound
+** ========================================================================= */
+static void test_bloom_cull_row_major_scale_rotation(void)
+{
+  /* Row-major world matrix M = S * R_y(45 deg) with S = diag(4, 1, 1) and
+     translation (100, 200, 300) in column 3 ([3, 7, 11]).
+     Row 0 = [4*c, 0, 4*s] -> L1 norm = 8*c = 5.656854 (exact max |x| for unit cube).
+     Buggy column sums produced 5*c = 3.535534 (< actual extent!). */
+  const float c45 = 0.70710678f;
+  const float m_nonunif_rot[16] = {
+    4.0f * c45, 0.0f,  4.0f * c45, 100.0f,
+    0.0f,       1.0f,  0.0f,       200.0f,
+    -c45,       0.0f,  c45,        300.0f,
+    0.0f,       0.0f,  0.0f,       1.0f
+  };
+  const float m_shear_z[16] = {
+    1.0f, 0.0f, 0.0f, 50.0f,
+    0.0f, 1.0f, 0.0f, 60.0f,
+    2.5f, 2.5f, 1.0f, 70.0f,
+    0.0f, 0.0f, 0.0f, 1.0f
+  };
+  float s1 = sj_bloom_mat4_max_scale(m_nonunif_rot);
+  float s2 = sj_bloom_mat4_max_scale(m_shear_z);
+  float exp1 = 8.0f * c45;
+  CHECK(sj_fabsf(s1 - exp1) < 1e-4f);
+  CHECK(sj_fabsf(s2 - 6.0f) < 1e-5f);
+}
+
 int main(void)
 {
   printf("=== StarveJIT Win64 Client Opt 3 (NetPace+PhysDefer) Test Suite ===\n");
@@ -1729,6 +1882,8 @@ int main(void)
   RUN_TEST(test_teardown_safety);
   RUN_TEST(test_truncated_flow_and_secondary_peer);
   RUN_TEST(test_budget_zero_and_phys_defer_off);
+  RUN_TEST(test_phys_wake_drain_same_frame_fallthrough);
+  RUN_TEST(test_bloom_cull_row_major_scale_rotation);
 
   if (g_test_L) {
     sj_dst_opt_win64_on_lua_close(g_test_L);

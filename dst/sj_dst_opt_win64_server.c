@@ -1121,14 +1121,42 @@ static void sj_srv_bt_rm_contain_hook(void *self, void *proxy, void *disp)
 SJ_SRV_API int sj_srv_bt_clamp_step_params(int max_substeps, float fixed_dt,
                                            int cap_substeps, float *local_time)
 {
-  if (cap_substeps > 0 && max_substeps > cap_substeps)
+  if (cap_substeps > 0 && max_substeps > cap_substeps) {
     max_substeps = cap_substeps;
-  if (local_time && cap_substeps > 0 && fixed_dt > 0.0f) {
-    float max_accum = (float)cap_substeps * fixed_dt;
-    if (*local_time > max_accum)
-      *local_time = max_accum;
+    if (local_time && fixed_dt > 0.0f) {
+      float max_accum = (float)cap_substeps * fixed_dt;
+      if (*local_time > max_accum)
+        *local_time = max_accum;
+    }
   }
   return max_substeps;
+}
+
+SJ_SRV_API int sj_srv_bt_resolve_step_params(int is_client, int max_substeps,
+                                             float fixed_dt, int cap_substeps,
+                                             int cap_explicit,
+                                             float *local_time)
+{
+  int eff_cap = cap_substeps;
+  if (eff_cap <= 0)
+    return max_substeps;
+  if (is_client) {
+    /* On Win64 Client, do NOT clamp maxSubSteps by default: pure clients run
+       60 Hz Bullet prediction for ThePlayer under Lag Compensation, and
+       clamping deletes physics substeps at <60 FPS or under 60 FPS frame
+       jitter (causing authoritative movement slowdown via PredictWalking).
+       Only clamp if the user explicitly set STARVEJIT_DST_BT_MAX_SUBSTEPS. */
+    if (!cap_explicit)
+      return max_substeps;
+  } else {
+    /* On Win64 Dedicated Server, 60 Hz Bullet worlds (fixedTimeStep < 0.02 s,
+       the default when netbook_mode == false) must floor eff_cap >= 2 unless
+       explicitly overridden so 2x speed (SetTimeScale(2) -> dt=1/30 s) and
+       <60 FPS ticks never drop substeps, with 0 extra work at 1x 60 Hz. */
+    if (!cap_explicit && fixed_dt > 0.0f && fixed_dt < 0.02f && eff_cap < 2)
+      eff_cap = 2;
+  }
+  return sj_srv_bt_clamp_step_params(max_substeps, fixed_dt, eff_cap, local_time);
 }
 
 typedef int (*srv_bt_step_sim_fn)(void *world, float timeStep,
@@ -1141,24 +1169,11 @@ static int sj_srv_bt_step_sim_hook(void *world, float timeStep,
 {
   if (world && g_srv_bt_max_substeps > 0) {
     float *local_time = (float *)((uint8_t *)world + 0x170);
-    if (g_srv_rvas->is_client) {
-      /* On client: only clamp 60 Hz stepSimulation calls; when hosting a local
-         master simulation (client-host / DSA), floor default cap to >= 2 so
-         authoritative 30 Hz physics stays in sync unless explicitly overridden. */
-      if (maxSubSteps >= 4 && fixedTimeStep > 0.0f && fixedTimeStep < 0.02f) {
-        int eff_cap = g_srv_bt_max_substeps;
-        if (!sj_srv_is_pure_client() && !g_srv_bt_max_substeps_explicit && eff_cap < 2)
-          eff_cap = 2;
-        if (maxSubSteps > eff_cap) {
-          maxSubSteps = eff_cap;
-          if (*local_time > fixedTimeStep)
-            *local_time = fixedTimeStep;
-        }
-      }
-    } else {
-      maxSubSteps = sj_srv_bt_clamp_step_params(maxSubSteps, fixedTimeStep,
-                                                g_srv_bt_max_substeps, local_time);
-    }
+    maxSubSteps = sj_srv_bt_resolve_step_params(g_srv_rvas->is_client,
+                                                maxSubSteps, fixedTimeStep,
+                                                g_srv_bt_max_substeps,
+                                                g_srv_bt_max_substeps_explicit,
+                                                local_time);
   }
   return g_srv_orig_bt_step_sim(world, timeStep, maxSubSteps, fixedTimeStep);
 }
@@ -2579,13 +2594,20 @@ SJ_SRV_API size_t sj_srv_fe_scan_cells_raw(const SjMsvcSpatialCell *cells_beg,
   uint64_t must_mask = 0ULL, oneof_mask = 0ULL, cant_mask = 0ULL;
   int has_must_or_oneof = (n_must != 0u || n_oneof != 0u) ? 1 : 0;
 
-  if (!cells_beg || cells_beg >= cells_end || !(cell_sz > 0.0f) || !(r >= 0.0f))
+  if (!cells_beg || cells_beg >= cells_end || !(cell_sz > 0.0f) || !(r >= 0.0f) ||
+      !isfinite(cell_sz) || !isfinite(r) ||
+      !isfinite(qx) || !isfinite(qy) || !isfinite(qz))
     return 0u;
 
   f_x0 = (qx - r) / cell_sz;
   f_z0 = (qz - r) / cell_sz;
   f_x1 = (qx + r) / cell_sz;
   f_z1 = (qz + r) / cell_sz;
+  /* 2A-09: Reject non-finite or out-of-int32-range cell bounds before (int32_t) cast. */
+  if (!isfinite(f_x0) || !isfinite(f_z0) || !isfinite(f_x1) || !isfinite(f_z1) ||
+      f_x0 < -2147483520.0f || f_x1 > 2147483520.0f ||
+      f_z0 < -2147483520.0f || f_z1 > 2147483520.0f)
+    return 0u;
   min_cx = (int32_t)f_x0; if ((float)min_cx > f_x0) min_cx--;
   min_cz = (int32_t)f_z0; if ((float)min_cz > f_z0) min_cz--;
   max_cx = (int32_t)f_x1; if ((float)max_cx > f_x1) max_cx--;
@@ -2631,7 +2653,7 @@ SJ_SRV_API size_t sj_srv_fe_scan_cells_raw(const SjMsvcSpatialCell *cells_beg,
           float pz = (qz < z0) ? z0 : ((qz > z1) ? z1 : qz);
           float dx = qx - px;
           float dz = qz - pz;
-          if (dx * dx + dz * dz > r2)
+          if (!(dx * dx + dz * dz <= r2))
             continue;
         }
       }
@@ -2659,7 +2681,7 @@ SJ_SRV_API size_t sj_srv_fe_scan_cells_raw(const SjMsvcSpatialCell *cells_beg,
               float dz = qz - pe->z;
               float d2 = dx * dx + dy * dy + dz * dz;
               uint64_t eff_bloom;
-              if (d2 > r2)
+              if (!(d2 <= r2))
                 continue;
               eff_bloom = pe->bloom64 | added_b;
               if (has_must_or_oneof &&
@@ -2764,7 +2786,7 @@ SJ_SRV_API size_t sj_srv_fe_scan_cells_raw(const SjMsvcSpatialCell *cells_beg,
           dy = qy - *(const float *)(ent + 0x204);
           dz = qz - *(const float *)(ent + 0x208);
           d2 = dx * dx + dy * dy + dz * dz;
-          if (d2 > r2)
+          if (!(d2 <= r2))
             continue;
           ets = (const SjMsvcTagSet *)(ent + 0x150);
           if (!sj_srv_find_ent_match_tags_sse2(ets->data, ets->count,
@@ -2788,19 +2810,42 @@ static void sj_srv_spatial_query_impl(void *sh, const float *center2,
                                       srv_spatial_vis_fn visitor)
 {
   const uint8_t *s = (const uint8_t *)sh;
-  float cell_sz = *(const float *)(s + 0x38);
-  float cx0 = center2[0], cz0 = center2[1];
-  int32_t min_cx = (int32_t)floorf((cx0 - radius) / cell_sz);
-  int32_t min_cz = (int32_t)floorf((cz0 - radius) / cell_sz);
-  int32_t max_cx = (int32_t)floorf((cx0 + radius) / cell_sz);
-  int32_t max_cz = (int32_t)floorf((cz0 + radius) / cell_sz);
-  int skip_circle_test = (cell_sz > radius * 2.0f);
-  int use_sse2_vis = (g_srv_vec_insert_n != NULL && ctx != NULL);
+  float cell_sz, cx0, cz0, f_x0, f_z0, f_x1, f_z1;
+  int32_t min_cx, min_cz, max_cx, max_cz;
+  int skip_circle_test;
+  int use_sse2_vis;
   SjMsvcPtrVec *results = NULL;
   const uint32_t *must_d = NULL, *cant_d = NULL, *oneof_d = NULL;
   uint32_t must_n = 0u, cant_n = 0u, oneof_n = 0u;
   float px = 0.0f, py = 0.0f, pz = 0.0f, r2 = 0.0f;
   int32_t ix, iz;
+
+  if (!s || !center2)
+    return;
+  cell_sz = *(const float *)(s + 0x38);
+  cx0 = center2[0];
+  cz0 = center2[1];
+  /* 2A-09: Finite/NaN entry guard and representable int32 bounds check before cast. */
+  if (!(cell_sz > 0.0f) || !(radius >= 0.0f) ||
+      !isfinite(cell_sz) || !isfinite(radius) ||
+      !(cx0 == cx0 && cz0 == cz0) || !isfinite(cx0) || !isfinite(cz0))
+    return;
+  f_x0 = floorf((cx0 - radius) / cell_sz);
+  f_z0 = floorf((cz0 - radius) / cell_sz);
+  f_x1 = floorf((cx0 + radius) / cell_sz);
+  f_z1 = floorf((cz0 + radius) / cell_sz);
+  if (!isfinite(f_x0) || !isfinite(f_z0) || !isfinite(f_x1) || !isfinite(f_z1) ||
+      f_x0 < -2147483520.0f || f_x1 > 2147483520.0f ||
+      f_z0 < -2147483520.0f || f_z1 > 2147483520.0f)
+    return;
+  min_cx = (int32_t)f_x0;
+  min_cz = (int32_t)f_z0;
+  max_cx = (int32_t)f_x1;
+  max_cz = (int32_t)f_z1;
+  if (min_cx > max_cx || min_cz > max_cz)
+    return;
+  skip_circle_test = (cell_sz > radius * 2.0f);
+  use_sse2_vis = (g_srv_vec_insert_n != NULL && ctx != NULL);
 
   if (use_sse2_vis) {
     const uint8_t *c = (const uint8_t *)ctx;
@@ -2855,7 +2900,7 @@ static void sj_srv_spatial_query_impl(void *sh, const float *center2,
           dy = py - *(const float *)(ent + 0x204);
           dz = pz - *(const float *)(ent + 0x208);
           d2 = dx * dx + dy * dy + dz * dz;
-          if (d2 > r2)
+          if (!(d2 <= r2))
             continue;
           ets = (const SjMsvcTagSet *)(ent + 0x150);
           if (!sj_srv_find_ent_match_tags_sse2(ets->data, ets->count,
@@ -2932,7 +2977,10 @@ static int g_srv_entity_hi_ref = LUA_NOREF; /* Sim:CreateEntity */
 static int g_srv_ent_mt_ref = LUA_NOREF;
 static int g_srv_spawn_prefab_ok = 0;
 
-/* Opt 8 v5 + Opt 26 + Opt 27: Fast Lua tag-table extractor (zero Lua C-API).
+/* Opt 8 v5 + Opt 26 + Opt 27 + A-08/A-09: Fast Lua tag-table extractor
+   (zero Lua C-API). Visits array[0..asize-1], continues past nil holes
+   (matching lua_next/ParseTagTable), and deduplicates tag hashes once per
+   query so duplicate musttags never falsely reject entities with fewer tags.
    Returns >= 0 tag count if parsed directly (metatable-free pure-string array
    or nil), or -1 to fall back cleanly to stock ParseTagTable. */
 static int sj_srv_fe_parse_tag_tv(const TValue *tv, uint32_t *out, int max_n)
@@ -2947,22 +2995,36 @@ static int sj_srv_fe_parse_tag_tv(const TValue *tv, uint32_t *out, int max_n)
     return -1;
   t = tabV(tv);
 #if defined(STARVEJIT) && LJ_GC64
-  if (tabref(t->metatable) != NULL || t->hmask > 0u || sj_tab_is_shaped(t))
+  if (tabref(t->metatable) != NULL || t->hmask > 0u || sj_tab_is_shaped(t) ||
+      !tvisnil(&noderef(t->node)[0].val))
     return -1;
 #else
-  if (tabref(t->metatable) != NULL || t->hmask > 0u)
+  if (tabref(t->metatable) != NULL || t->hmask > 0u ||
+      !tvisnil(&noderef(t->node)[0].val))
     return -1;
 #endif
   asz = t->asize;
-  for (i = 1u; i < asz; i++) {
+  for (i = 0u; i < asz; i++) {
     cTValue *v = arrayslot(t, i);
     if (tvisnil(v))
-      break;
-    if (!tvisstr(v) || cnt >= max_n)
+      continue;
+    if (!tvisstr(v))
       return -1;
     {
       const GCstr *s = strV(v);
-      out[cnt++] = sj_srv_gcstr_klei_hash(s);
+      uint32_t h = sj_srv_gcstr_klei_hash(s);
+      int j, dup = 0;
+      for (j = 0; j < cnt; j++) {
+        if (out[j] == h) {
+          dup = 1;
+          break;
+        }
+      }
+      if (!dup) {
+        if (cnt >= max_n)
+          return -1;
+        out[cnt++] = h;
+      }
     }
   }
   return cnt;
@@ -3080,7 +3142,13 @@ static int sj_srv_sim_find_entities_impl(void *sim_proxy, lua_State *L, int arg_
               ents_idx = lua_gettop(L);
               lua_createtable(L, (int)n, 0);
               for (i = 0u; i < n; i++) {
-                lua_rawgeti(L, ents_idx, (int)items[i].guid);
+                uint32_t guid = items[i].guid;
+                if (guid <= (uint32_t)INT32_MAX) {
+                  lua_rawgeti(L, ents_idx, (int)guid);
+                } else {
+                  lua_pushnumber(L, (lua_Number)guid);
+                  lua_rawget(L, ents_idx);
+                }
                 lua_rawseti(L, -2, (int)(i + 1u));
               }
               lua_remove(L, ents_idx);
@@ -3214,8 +3282,13 @@ engine_scan:
         lua_createtable(L, (int)n, 0);
         for (i = 0; i < n; i++) {
           const uint8_t *ent = (const uint8_t *)results.begin[i];
-          int guid = (int)(*(const uint32_t *)(ent + 0x08));
-          lua_rawgeti(L, ents_idx, guid);
+          uint32_t guid = *(const uint32_t *)(ent + 0x08);
+          if (guid <= (uint32_t)INT32_MAX) {
+            lua_rawgeti(L, ents_idx, (int)guid);
+          } else {
+            lua_pushnumber(L, (lua_Number)guid);
+            lua_rawget(L, ents_idx);
+          }
           lua_rawseti(L, -2, (int)(i + 1));
         }
         lua_remove(L, ents_idx);
@@ -3518,8 +3591,9 @@ typedef struct SjSrvLunaSlot {
   lua_CFunction  orig_thunk;
   global_State  *cached_g;
   const GCtab   *cached_reg_tab;
+  const Node    *cached_reg_node;
   uint32_t       cached_reg_hmask;
-  const Node    *cached_mt_node;
+  uint32_t       cached_node_idx;
   const GCstr   *cached_cn_str;
   const GCtab   *cached_mt;
 } SjSrvLunaSlot;
@@ -3590,8 +3664,9 @@ static void sj_srv_purge_lua_caches(void)
   for (i = 0; i < SJ_SRV_LUNA_NCLASSES; i++) {
     g_srv_luna[i].cached_g         = NULL;
     g_srv_luna[i].cached_reg_tab   = NULL;
+    g_srv_luna[i].cached_reg_node  = NULL;
     g_srv_luna[i].cached_reg_hmask = 0u;
-    g_srv_luna[i].cached_mt_node   = NULL;
+    g_srv_luna[i].cached_node_idx  = 0u;
     g_srv_luna[i].cached_cn_str    = NULL;
     g_srv_luna[i].cached_mt        = NULL;
   }
@@ -3733,8 +3808,9 @@ void sj_dst_opt_win64_server_on_lua_close(lua_State *L)
       if (g_srv_luna[i].cached_g == g) {
         g_srv_luna[i].cached_g         = NULL;
         g_srv_luna[i].cached_reg_tab   = NULL;
+        g_srv_luna[i].cached_reg_node  = NULL;
         g_srv_luna[i].cached_reg_hmask = 0u;
-        g_srv_luna[i].cached_mt_node   = NULL;
+        g_srv_luna[i].cached_node_idx  = 0u;
         g_srv_luna[i].cached_cn_str    = NULL;
         g_srv_luna[i].cached_mt        = NULL;
       }
@@ -3780,34 +3856,42 @@ static inline int sj_srv_luna_mt_matches(lua_State *L, SjSrvLunaSlot *slot,
   global_State *g = G(L);
   const TValue *reg_tv;
   const GCtab *reg_tab;
+  const Node *reg_node;
 
   if (!mt) return 0;
   reg_tv = registry(L);
   if (!tvistab(reg_tv)) return 0;
   reg_tab = tabV(reg_tv);
+  reg_node = noderef(reg_tab->node);
 
-  /* O(1) mutation/rehash-safe cached registry Node* check. */
-  if (__builtin_expect(slot->cached_g == g && slot->cached_mt_node != NULL, 1)) {
-    const Node *cn = slot->cached_mt_node;
-    if (__builtin_expect(
-            sj_srv_luna_cached_mt_valid(
-                reg_tab, slot->cached_reg_tab,
-                reg_tab->hmask, slot->cached_reg_hmask,
-                cn,
-                tvisstr(&cn->key) ? (const void *)strV(&cn->key) : NULL,
-                slot->cached_cn_str,
-                tvistab(&cn->val) ? 1 : 0,
-                tvistab(&cn->val) ? (const void *)tabV(&cn->val) : NULL,
-                mt), 1))
-      return 1;
+  /* O(1) mutation/rehash-safe cached registry Node check (P0-2 UAF-safe):
+     MUST validate reg_tab, reg_node base, hmask, and cached_node_idx BEFORE
+     indexing reg_node[idx] or reading cn->key / cn->val! */
+  if (__builtin_expect(slot->cached_g == g && slot->cached_reg_node != NULL, 1)) {
+    uint32_t hmask = reg_tab->hmask;
+    uint32_t idx = slot->cached_node_idx;
+    if (__builtin_expect(slot->cached_reg_tab == reg_tab &&
+                         slot->cached_reg_node == reg_node &&
+                         slot->cached_reg_hmask == hmask &&
+                         idx <= hmask, 1)) {
+      const Node *cn = &reg_node[idx];
+      uint64_t exp_key = ((uint64_t)LJ_TSTR << 47) | (uint64_t)(uintptr_t)slot->cached_cn_str;
+      uint64_t exp_val = ((uint64_t)LJ_TTAB << 47) | (uint64_t)(uintptr_t)mt;
+      if (__builtin_expect(slot->cached_mt == mt &&
+                           slot->cached_cn_str != NULL &&
+                           cn->key.u64 == exp_key &&
+                           cn->val.u64 == exp_val, 1))
+        return 1;
+    }
   }
 
   /* Slow path: pin class_name GCstr once per global_State and probe registry. */
   if (slot->cached_g != g || !slot->cached_cn_str) {
     slot->cached_g         = g;
     slot->cached_reg_tab   = NULL;
+    slot->cached_reg_node  = NULL;
     slot->cached_reg_hmask = 0u;
-    slot->cached_mt_node   = NULL;
+    slot->cached_node_idx  = 0u;
     slot->cached_cn_str    = NULL;
     slot->cached_mt        = NULL;
     lua_pushstring(L, slot->class_name);
@@ -3822,6 +3906,7 @@ static inline int sj_srv_luna_mt_matches(lua_State *L, SjSrvLunaSlot *slot,
     reg_tv = registry(L);
     if (!tvistab(reg_tv)) return 0;
     reg_tab = tabV(reg_tv);
+    reg_node = noderef(reg_tab->node);
   }
   {
     const Node *n = hashstr(reg_tab, slot->cached_cn_str);
@@ -3830,10 +3915,16 @@ static inline int sj_srv_luna_mt_matches(lua_State *L, SjSrvLunaSlot *slot,
       if (n->key.u64 == ktv) {
         if (tvistab(&n->val)) {
           const GCtab *found_mt = tabV(&n->val);
-          slot->cached_reg_tab   = reg_tab;
-          slot->cached_reg_hmask = reg_tab->hmask;
-          slot->cached_mt_node   = n;
-          slot->cached_mt        = found_mt;
+          uint32_t nidx = (uint32_t)(n - reg_node);
+          if (n >= reg_node && nidx <= reg_tab->hmask) {
+            slot->cached_reg_tab   = reg_tab;
+            slot->cached_reg_node  = reg_node;
+            slot->cached_reg_hmask = reg_tab->hmask;
+            slot->cached_node_idx  = nidx;
+            slot->cached_mt        = found_mt;
+          } else {
+            slot->cached_reg_node  = NULL;
+          }
           return (found_mt == mt) ? 1 : 0;
         }
         return 0;
@@ -4846,12 +4937,15 @@ static int sj_srv_pw_ro_chain_lacks_key(const GCtab *t, const GCstr *key, int ma
       cur = tabV(idx_tv);
     } else { /* step == 3: Class(props) __index closure: check "_" then getmetatable(cur) */
       cTValue *utv;
+      const GCtab *ut;
       if (!g_srv_pw_ro_str_under)
         return 0;
       utv = sj_srv_lj_tab_getstr_fast(cur, g_srv_pw_ro_str_under);
       if (!utv || !tvistab(utv))
         return 0; /* Missing/non-table "_" would error in __index -> fallback */
-      if (!sj_srv_pw_ro_chain_lacks_key(tabV(utv), key, 2))
+      /* 2A-06: Plain-table check avoids infinite recursion on cyclic rawset(comp, "_", comp). */
+      ut = tabV(utv);
+      if (tabref(ut->metatable) != NULL || sj_srv_pw_ro_tab_has_key(ut, key))
         return 0;
       cur = mt;
     }
@@ -5025,6 +5119,35 @@ static int sj_srv_pw_ent_has_func_index_ro(uint32_t guid)
   return 0;
 }
 
+/* Exact normalized DST stock script path check (A-05). */
+static int sj_srv_source_is_stock_script(const char *src, const char *rel_path)
+{
+  const char *p = src;
+  const char *q = rel_path;
+  if (!p || !q)
+    return 0;
+  if (*p == '@' || *p == '=')
+    p++;
+  while (p[0] == '.' && (p[1] == '/' || p[1] == '\\'))
+    p += 2;
+  if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\\') &&
+      p[3] == 'd' && p[4] == 'a' && p[5] == 't' && p[6] == 'a' &&
+      (p[7] == '/' || p[7] == '\\')) {
+    p += 8;
+  } else if (p[0] == 'd' && p[1] == 'a' && p[2] == 't' && p[3] == 'a' &&
+             (p[4] == '/' || p[4] == '\\')) {
+    p += 5;
+  }
+  while (*p && *q) {
+    char cp = (*p == '\\') ? '/' : *p;
+    if (cp != *q)
+      return 0;
+    p++;
+    q++;
+  }
+  return (*p == '\0' && *q == '\0') ? 1 : 0;
+}
+
 static void sj_srv_pw_discover_class_index(lua_State *L, uint32_t guid)
 {
   int base_top;
@@ -5073,7 +5196,7 @@ static void sj_srv_pw_discover_class_index(lua_State *L, uint32_t guid)
         memset(&ar, 0, sizeof(ar));
         lua_pushvalue(L, -1);
         if (lua_getinfo(L, ">S", &ar) &&
-            ar.source && strstr(ar.source, "class.lua") != NULL &&
+            sj_srv_source_is_stock_script(ar.source, "scripts/class.lua") &&
             ar.linedefined == 28) {
           g_srv_pw_ro_class_idx = fn_ptr;
           lua_pushvalue(L, -1);
@@ -5125,7 +5248,7 @@ static void sj_srv_pw_ro_try_init(lua_State *L, uint32_t guid)
     memset(&ar, 0, sizeof(ar));
     lua_pushvalue(L, -1);
     if (!lua_getinfo(L, ">S", &ar) ||
-        !ar.source || strstr(ar.source, "mainfunctions.lua") == NULL) {
+        !sj_srv_source_is_stock_script(ar.source, "scripts/mainfunctions.lua")) {
       /* Mod replaced _G.OnPhysicsWake -> never skip on this L. */
       g_srv_pw_ro_L = L;
       g_srv_pw_ro_g = G(L);
@@ -8973,6 +9096,12 @@ static srv_z_inflate_end_fn   g_srv_z_end = NULL;
 static int                    g_srv_zlib_verified = 0;
 
 static lua_CFunction          g_srv_orig_kleiloadlua = NULL;
+static sj_dst_opt_chunk_load_cb_fn g_srv_chunk_load_cb = NULL;
+
+void sj_dst_opt_win64_server_set_chunk_load_cb(sj_dst_opt_chunk_load_cb_fn cb)
+{
+  g_srv_chunk_load_cb = cb;
+}
 static SRWLOCK                g_srv_zip_lock = SRWLOCK_INIT;
 static int                    g_srv_zip_init_done = 0;
 static HANDLE                 g_srv_zip_hfile = INVALID_HANDLE_VALUE;
@@ -9146,6 +9275,8 @@ static int sj_srv_kleiloadlua_hook(lua_State *L)
 
       lrc = luaL_loadbuffer(L, load_src, lua_len, fname);
       free(heap_copy);
+      if (g_srv_chunk_load_cb)
+        g_srv_chunk_load_cb(L);
       if (lrc == 0)
         starvejit_setfuncsource(L, -1, fname);
       return 1;
@@ -9826,6 +9957,48 @@ static void *sj_srv_dir_sim_find_entities_reg(void *sim_proxy, lua_State *L,
 }
 #endif
 
+/* 2A-08: Cold (>256) protected result table builder so heap-allocated `guids`
+   is ALWAYS freed even if lua_getfield("Ents") or lua_createtable raises. */
+typedef struct SjSrvFeregBuildCtx {
+  const uint32_t *guids;
+  size_t          count;
+} SjSrvFeregBuildCtx;
+
+static int sj_srv_fereg_build_table_c(lua_State *L)
+{
+  const SjSrvFeregBuildCtx *ctx = (const SjSrvFeregBuildCtx *)lua_touserdata(L, 1);
+  const uint32_t *guids = ctx->guids;
+  size_t count = ctx->count;
+  size_t i;
+  int ents_idx, res_idx, out_i = 1;
+
+  lua_getfield(L, LUA_GLOBALSINDEX, "Ents");
+  ents_idx = lua_gettop(L);
+  lua_createtable(L, (count > (size_t)INT32_MAX) ? INT32_MAX : (int)count, 0);
+  res_idx = lua_gettop(L);
+
+  for (i = 0u; i < count; i++) {
+    uint32_t guid = guids[i];
+    if (guid <= (uint32_t)INT32_MAX) {
+      lua_rawgeti(L, ents_idx, (int)guid);
+    } else {
+      lua_pushnumber(L, (lua_Number)guid);
+      lua_rawget(L, ents_idx);
+    }
+    if (!lua_isnil(L, -1))
+      lua_rawseti(L, res_idx, out_i++);
+    else
+      lua_pop(L, 1);
+  }
+  lua_remove(L, ents_idx);
+  return 1;
+}
+
+#ifdef STARVEJIT_WIN64_SRV_UNIT_TEST
+static uint64_t g_srv_ut_fereg_allocs = 0u;
+static uint64_t g_srv_ut_fereg_frees = 0u;
+#endif
+
 static int sj_srv_sim_find_ents_reg_hook(void *proxy, lua_State *L)
 {
   typedef void (*em_fereg_fn)(void *em, const float pos[3], float radius,
@@ -9836,8 +10009,8 @@ static int sj_srv_sim_find_ents_reg_hook(void *proxy, lua_State *L)
   double reg_d;
   uint16_t reg_id;
   size_t count, i;
-  int32_t guid_stack[256];
-  int32_t *guids = guid_stack;
+  uint32_t guid_stack[256];
+  uint32_t *guids = guid_stack;
   int ents_idx, res_idx;
 
   if (nargs < 5 || !tvisnum(L->base + 0) || !tvisnum(L->base + 1) ||
@@ -9846,7 +10019,7 @@ static int sj_srv_sim_find_ents_reg_hook(void *proxy, lua_State *L)
   }
   sim = *(uint8_t **)proxy;
   em  = sim ? *(uint8_t **)(sim + 0x78) : NULL;
-  if (!em)
+  if (!em || g_srv_fereg_in_use)
     return g_srv_orig_find_ents_reg(proxy, L);
 
   pos[0] = (float)numV(L->base + 0);
@@ -9856,7 +10029,9 @@ static int sj_srv_sim_find_ents_reg_hook(void *proxy, lua_State *L)
   reg_d  = numV(L->base + 4);
   reg_id = (reg_d >= 0.0 && reg_d < 65536.0) ? (uint16_t)(int64_t)reg_d : 0xffffu;
 
-  /* Reuse persistent vector buffer across calls (zero malloc/free per call!) */
+  /* Reuse persistent vector buffer across calls (zero malloc/free per call!),
+     guarded by g_srv_fereg_in_use and released BEFORE calling Lua C-API (A-07). */
+  g_srv_fereg_in_use = 1;
   if (!g_srv_fereg_vec.begin && g_srv_vec_reserve)
     g_srv_vec_reserve(&g_srv_fereg_vec, 64);
   g_srv_fereg_vec.end = g_srv_fereg_vec.begin;
@@ -9866,36 +10041,66 @@ static int sj_srv_sim_find_ents_reg_hook(void *proxy, lua_State *L)
 
   count = (g_srv_fereg_vec.begin && g_srv_fereg_vec.end > g_srv_fereg_vec.begin)
               ? (size_t)(g_srv_fereg_vec.end - g_srv_fereg_vec.begin)
-              : 0;
+              : 0u;
+
+  if (count > 0u) {
+    if (count > 256u) {
+      guids = (uint32_t *)malloc(count * sizeof(uint32_t));
+#ifdef STARVEJIT_WIN64_SRV_UNIT_TEST
+      if (guids) g_srv_ut_fereg_allocs++;
+#endif
+    }
+    if (guids) {
+      void **ents = g_srv_fereg_vec.begin;
+      for (i = 0u; i < count; i++)
+        guids[i] = *(const uint32_t *)((const uint8_t *)ents[i] + 0x08);
+    }
+  }
+  g_srv_fereg_vec.end = g_srv_fereg_vec.begin;
+  g_srv_fereg_in_use = 0;
+
+  if (count > 0u && !guids)
+    return g_srv_orig_find_ents_reg(proxy, L);
+
+  if (guids != guid_stack) {
+    /* 2A-08: Cold heap-backed path (>256 results) runs inside lua_pcall so
+       `guids` is guaranteed freed on Lua error/OOM (lua_cpcall cannot be used
+       because Lua 5.1 lua_cpcall discards return values). */
+    SjSrvFeregBuildCtx ctx;
+    int rc;
+    ctx.guids = guids;
+    ctx.count = count;
+    lua_pushcfunction(L, sj_srv_fereg_build_table_c);
+    lua_pushlightuserdata(L, &ctx);
+    rc = lua_pcall(L, 1, 1, 0);
+    free(guids);
+#ifdef STARVEJIT_WIN64_SRV_UNIT_TEST
+    g_srv_ut_fereg_frees++;
+#endif
+    if (rc != 0)
+      return lua_error(L);
+    return 1;
+  }
 
   lua_getfield(L, LUA_GLOBALSINDEX, "Ents");
   ents_idx = lua_gettop(L);
-  lua_createtable(L, (int)count, 0);
+  lua_createtable(L, (count > (size_t)INT32_MAX) ? INT32_MAX : (int)count, 0);
   res_idx = lua_gettop(L);
 
-  if (count > 0) {
-    if (count > 256)
-      guids = (int32_t *)malloc(count * sizeof(int32_t));
-    if (guids) {
-      void **ents = g_srv_fereg_vec.begin;
-      for (i = 0; i < count; i++)
-        guids[i] = (int32_t)(*(const uint32_t *)((const uint8_t *)ents[i] + 0x08));
-#ifdef STARVEJIT_HAS_TABLE_GATHER_INTS
-      starvejit_table_gather_ints(L, res_idx, ents_idx, guids, (int)count);
-#else
-      {
-        int out_i = 1;
-        for (i = 0; i < count; i++) {
-          lua_rawgeti(L, ents_idx, guids[i]);
-          if (!lua_isnil(L, -1))
-            lua_rawseti(L, res_idx, out_i++);
-          else
-            lua_pop(L, 1);
-        }
+  if (count > 0u) {
+    int out_i = 1;
+    for (i = 0u; i < count; i++) {
+      uint32_t guid = guids[i];
+      if (guid <= (uint32_t)INT32_MAX) {
+        lua_rawgeti(L, ents_idx, (int)guid);
+      } else {
+        lua_pushnumber(L, (lua_Number)guid);
+        lua_rawget(L, ents_idx);
       }
-#endif
-      if (guids != guid_stack)
-        free(guids);
+      if (!lua_isnil(L, -1))
+        lua_rawseti(L, res_idx, out_i++);
+      else
+        lua_pop(L, 1);
     }
   }
   lua_remove(L, ents_idx);
@@ -13605,7 +13810,7 @@ void sj_dst_opt_win64_engine_init(uintptr_t exe_base, uint32_t timestamp,
   g_srv_idle_prefault_on = !sj_srv_env_is_disabled("STARVEJIT_DST_IDLE_PREFAULT_OPT");
 #endif
 
-  g_srv_bt_max_substeps = 1;
+  g_srv_bt_max_substeps = R->is_client ? 0 : 1;
   g_srv_bt_max_substeps_explicit = 0;
   sub_env = getenv("STARVEJIT_DST_BT_MAX_SUBSTEPS");
   if (sub_env && sub_env[0] != '\0') {
@@ -13616,6 +13821,7 @@ void sj_dst_opt_win64_engine_init(uintptr_t exe_base, uint32_t timestamp,
       g_srv_bt_max_substeps_explicit = 1;
     } else {
       g_srv_bt_max_substeps = 0;
+      g_srv_bt_max_substeps_explicit = 1;
     }
   }
 
@@ -13688,11 +13894,11 @@ void sj_dst_opt_win64_engine_init(uintptr_t exe_base, uint32_t timestamp,
   if (g_srv_log) {
     char sub_buf[32];
     if (!want_bullet || g_srv_bt_max_substeps <= 0)
-      snprintf(sub_buf, sizeof(sub_buf), "OFF");
+      snprintf(sub_buf, sizeof(sub_buf), "off");
     else if (!opt1_sub)
       snprintf(sub_buf, sizeof(sub_buf), "SKIP");
-    else if (R->is_client && !g_srv_bt_max_substeps_explicit && g_srv_bt_max_substeps < 2)
-      snprintf(sub_buf, sizeof(sub_buf), "%d(host>=2)", g_srv_bt_max_substeps);
+    else if (!R->is_client && !g_srv_bt_max_substeps_explicit && g_srv_bt_max_substeps < 2)
+      snprintf(sub_buf, sizeof(sub_buf), "%d(60Hz>=2)", g_srv_bt_max_substeps);
     else
       snprintf(sub_buf, sizeof(sub_buf), "%d", g_srv_bt_max_substeps);
 
@@ -13941,6 +14147,99 @@ SJ_SRV_API void sj_srv_ut_call_post_update_components(void *mgr,
   g_srv_pu_ent_driven_ok = 1;
   sj_srv_post_update_components(mgr, filter);
   g_srv_pu_ent_driven_ok = saved_ok;
+}
+
+SJ_SRV_API int sj_srv_ut_luna_mt_matches_slot0(lua_State *L, const GCtab *mt)
+{
+  return sj_srv_luna_mt_matches(L, &g_srv_luna[0], mt);
+}
+
+SJ_SRV_API void sj_srv_ut_luna_slot0_poison_reg_node(const void *bad_node)
+{
+  g_srv_luna[0].cached_reg_node = (const Node *)bad_node;
+}
+
+SJ_SRV_API int sj_srv_ut_source_is_stock_script(const char *src, const char *rel)
+{
+  return sj_srv_source_is_stock_script(src, rel);
+}
+
+SJ_SRV_API int sj_srv_ut_call_find_ents_reg_hook(void *proxy, lua_State *L,
+                                                 void *mock_em_fereg,
+                                                 void *mock_orig_fn,
+                                                 void *mock_vec_reserve,
+                                                 int preset_in_use)
+{
+  int rc;
+  g_srv_ut_mock_rvas.proxies.em_find_ents_reg = (uintptr_t)mock_em_fereg;
+  g_srv_orig_find_ents_reg = (srv_proxy_mfn_t)mock_orig_fn;
+  g_srv_vec_reserve = (srv_vec_reserve_fn)mock_vec_reserve;
+  g_srv_rvas = &g_srv_ut_mock_rvas;
+  g_srv_base = 0;
+  g_srv_fereg_in_use = preset_in_use;
+  rc = sj_srv_sim_find_ents_reg_hook(proxy, L);
+  g_srv_fereg_in_use = 0;
+  return rc;
+}
+
+SJ_SRV_API int sj_srv_ut_fereg_is_in_use(void)
+{
+  return g_srv_fereg_in_use;
+}
+
+SJ_SRV_API void sj_srv_ut_fereg_get_alloc_counts(uint64_t *allocs, uint64_t *frees)
+{
+  if (allocs) *allocs = g_srv_ut_fereg_allocs;
+  if (frees)  *frees  = g_srv_ut_fereg_frees;
+}
+
+SJ_SRV_API void sj_srv_ut_call_spatial_query_impl(void *sh, const float *center2,
+                                                  float radius, void *ctx,
+                                                  uint8_t (*visitor)(void *, void *),
+                                                  uint8_t (*cell_circle_fn)(void *, const float *, float, float, float, float, float))
+{
+  srv_cell_circle_fn saved_cc = g_srv_cell_circle_fn;
+  srv_vec_insert_n_fn saved_ins = g_srv_vec_insert_n;
+  g_srv_cell_circle_fn = cell_circle_fn;
+  g_srv_vec_insert_n = NULL;
+  sj_srv_spatial_query_impl(sh, center2, radius, ctx, visitor);
+  g_srv_cell_circle_fn = saved_cc;
+  g_srv_vec_insert_n = saved_ins;
+}
+
+SJ_SRV_API void sj_srv_ut_pw_ro_setup_direct(lua_State *L, const GCtab *ents,
+                                             const void *stock_fn, const void *class_idx)
+{
+  if (!L) {
+    sj_srv_pw_ro_reset();
+    return;
+  }
+  sj_srv_pw_ro_reset();
+  lua_pushliteral(L, "Ents");
+  g_srv_pw_ro_str_ents = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pushliteral(L, "OnPhysicsWake");
+  g_srv_pw_ro_str_onpw = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pushliteral(L, "components");
+  g_srv_pw_ro_str_comps = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pushliteral(L, "__index");
+  g_srv_pw_ro_str_index = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pushliteral(L, "_");
+  g_srv_pw_ro_str_under = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  g_srv_pw_ro_L = L;
+  g_srv_pw_ro_ents = ents;
+  g_srv_pw_ro_stock_fn = stock_fn;
+  g_srv_pw_ro_class_idx = class_idx;
+  g_srv_pw_ro_stock_bad = 0;
+}
+
+SJ_SRV_API int sj_srv_ut_pw_ro_chain_lacks_onpw(const GCtab *t)
+{
+  return sj_srv_pw_ro_chain_lacks_key(t, g_srv_pw_ro_str_onpw, 6);
 }
 #endif /* STARVEJIT_WIN64_SRV_UNIT_TEST */
 

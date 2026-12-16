@@ -144,6 +144,8 @@ void sj_dst_opt_win64_server_init(uintptr_t exe_base, uint32_t timestamp,
    - Notify unified Opt 2/23 visibility hook after ~ReplicaManager3 finishes.
    - Query whether Opt 31 already verified & detoured RM3 deref helpers. */
 void sj_dst_opt_win64_server_set_sim_gc_cb(sj_dst_opt_sim_gc_cb_fn cb);
+typedef void (*sj_dst_opt_chunk_load_cb_fn)(struct lua_State *L);
+void sj_dst_opt_win64_server_set_chunk_load_cb(sj_dst_opt_chunk_load_cb_fn cb);
 void sj_dst_opt_win64_server_on_rm3_dtor(void);
 int  sj_dst_opt_win64_server_rm3_deref_hooks_active(void);
 
@@ -231,6 +233,9 @@ int32_t sj_srv_adj_head(const SjSrvBtAdj *adj, int32_t uid);
 /* Opt 1D: Bullet substep clamp */
 int sj_srv_bt_clamp_step_params(int max_substeps, float fixed_dt,
                                 int cap_substeps, float *local_time);
+int sj_srv_bt_resolve_step_params(int is_client, int max_substeps,
+                                  float fixed_dt, int cap_substeps,
+                                  int cap_explicit, float *local_time);
 
 /* Opt 1E: Bullet 16B-aligned multi-class slab */
 int   sj_srv_bt_slab_class(size_t size, int alignment);

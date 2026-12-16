@@ -99,8 +99,96 @@
 #include "lj_tab.h"
 #include "lj_gc.h"
 #else
+#include "luajit.h"
+#include "lauxlib.h"
 #include "lj_tab.h"
+static inline cTValue *sj_lj_tab_getu32_fast(const GCtab *t, uint32_t k)
+{
+  TValue key;
+  const Node *n;
+  if (!t) return NULL;
+  if (inarray(t, k)) return arrayslot(t, k);
+  key.n = (lua_Number)k;
+  n = hashnum(t, &key);
+  do {
+    if (tvisnum(&n->key) && n->key.n == key.n)
+      return &n->val;
+  } while ((n = nextnode(n)));
+  return NULL;
+}
 #endif
+
+/* Canonical component-MT cache states shared with vm/src/lj_api.c (P0-3). */
+#ifndef SJ_COMP_MT_SAFE
+#define SJ_COMP_MT_SAFE   1u
+#define SJ_COMP_MT_UNSAFE 2u
+#define SJ_COMP_MT_PROP   3u
+#endif
+
+/* Exact normalized DST stock script path check (A-05).
+   Accepts "scripts/...", "@scripts/...", "=scripts/...", Windows backslashes,
+   optional "./", "../data/", or "data/" prefix; rejects mod paths like
+   "@../mods/workshop-123/scripts/mainfunctions.lua" or suffix matches. */
+static int sj_source_is_stock_script(const char *src, const char *rel_path)
+{
+  const char *p = src;
+  const char *q = rel_path;
+  if (!p || !q)
+    return 0;
+  if (*p == '@' || *p == '=')
+    p++;
+  while (p[0] == '.' && (p[1] == '/' || p[1] == '\\'))
+    p += 2;
+  if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\\') &&
+      p[3] == 'd' && p[4] == 'a' && p[5] == 't' && p[6] == 'a' &&
+      (p[7] == '/' || p[7] == '\\')) {
+    p += 8;
+  } else if (p[0] == 'd' && p[1] == 'a' && p[2] == 't' && p[3] == 'a' &&
+             (p[4] == '/' || p[4] == '\\')) {
+    p += 5;
+  }
+  while (*p && *q) {
+    char cp = (*p == '\\') ? '/' : *p;
+    if (cp != *q)
+      return 0;
+    p++;
+    q++;
+  }
+  return (*p == '\0' && *q == '\0') ? 1 : 0;
+}
+
+#if defined(STARVEJIT_OPT_UNIT_TEST) || defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+static int sj_verify_fn_source(lua_State *L, int fn_idx, const char *rel_script,
+                               const void **cached_ptr)
+{
+  const void *fn_ptr;
+  if (!lua_isfunction(L, fn_idx))
+    return 0;
+  fn_ptr = lua_topointer(L, fn_idx);
+  if (!*cached_ptr) {
+    lua_Debug ar;
+    memset(&ar, 0, sizeof(ar));
+    lua_pushvalue(L, fn_idx);
+    if (!lua_getinfo(L, ">S", &ar) ||
+        !sj_source_is_stock_script(ar.source, rel_script))
+      return 0;
+    *cached_ptr = fn_ptr;
+    return 1;
+  }
+  if (fn_ptr == *cached_ptr)
+    return 1;
+  return 0;
+}
+#endif
+
+static inline void sj_ro_mt_epoch_bump(uint32_t *epoch, uint32_t *gen, size_t n)
+{
+  if (++(*epoch) == 0u) {
+    if (gen && n > 0u)
+      memset(gen, 0, n * sizeof(uint32_t));
+    *epoch = 1u;
+  }
+}
 
 #ifdef STARVEJIT_OPT_UNIT_TEST
 #define SJ_OPT_API
@@ -5778,6 +5866,8 @@ static inline int32_t sj_dir_ent_retire_impl_linux(void *proxy,
                                                    void (*fn_ent_retire)(void *))
 {
   uint8_t *ent;
+  uint8_t *sim = *(uint8_t **)((uint8_t *)proxy + 0x08);
+  uint8_t *st;
   SJ_RESOLVE_ENTITY_PROXY(proxy, ent);
   if (!ent) return 0; /* Dead entity -> stock Retire returns immediately. */
   if (*(const uint32_t *)(ent + 0x08) !=
@@ -5785,6 +5875,10 @@ static inline int32_t sj_dir_ent_retire_impl_linux(void *proxy,
     *(void **)proxy = NULL;
     return 0;
   }
+  /* A-06: Match Entity::Retire (0x1af115): skip if sim->mGameState (sim+0xe0)->+0x38 == 2. */
+  st = sim ? *(uint8_t **)(sim + 0xe0) : NULL;
+  if (st && *(const uint32_t *)(st + 0x38) == 2u)
+    return 0;
   /* CRITICAL SOUNDNESS GUARD: cEntity::Retire (0x1acac0) can re-enter Lua
      via cNetworkComponent (+0x1b8), children (+0x70/+0x78), followers
      (+0xb0/+0xb8), or cPhysicsWaker::Disable (0x1439d0 -> OnPhysicsSleep). */
@@ -7644,13 +7738,24 @@ typedef struct SjFlushWakeBatch {
 static SjFlushWakeBatch *g_flush_wake_batch = NULL;
 static SjFlushClientSnap g_flush_client_snap;
 static int g_flush_client_snap_overflow = 0;
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_DIRECT_CFUNC)
-static const void *g_pw_ro_batch_mt_ptrs[64];
-static uint8_t     g_pw_ro_batch_mt_states[64];
+#define SJ_PS_RO_MT_CACHE_SIZE 256u
+#if defined(STARVEJIT_OPT_UNIT_TEST) || defined(STARVEJIT_HAS_DIRECT_CFUNC)
+static const void *g_pw_ro_batch_mt_ptrs[SJ_PS_RO_MT_CACHE_SIZE];
+static uint8_t     g_pw_ro_batch_mt_states[SJ_PS_RO_MT_CACHE_SIZE];
+static uint32_t    g_pw_ro_batch_mt_gen[SJ_PS_RO_MT_CACHE_SIZE];
+static uint32_t    g_pw_ro_batch_mt_epoch = 1u;
+typedef char sj_pw_ro_cache_sz_chk[
+    (sizeof(g_pw_ro_batch_mt_ptrs) / sizeof(g_pw_ro_batch_mt_ptrs[0]) == SJ_PS_RO_MT_CACHE_SIZE &&
+     sizeof(g_pw_ro_batch_mt_states) / sizeof(g_pw_ro_batch_mt_states[0]) == SJ_PS_RO_MT_CACHE_SIZE &&
+     sizeof(g_pw_ro_batch_mt_gen) / sizeof(g_pw_ro_batch_mt_gen[0]) == SJ_PS_RO_MT_CACHE_SIZE &&
+     (SJ_PS_RO_MT_CACHE_SIZE & (SJ_PS_RO_MT_CACHE_SIZE - 1u)) == 0) ? 1 : -1];
 #endif
 
 static void sj_pw_mt_cache_invalidate_global(void);
+static void sj_flush_batch_invalidate_lua(void);
 static void sj_flush_snapshot_clients_r28(void);
+static int g_phys_wake_skip_installed = 0;
+static uint32_t g_pw_lua_ran_seq = 0u;
 
 static void sj_em_flush_pending_hook(void *mgr, void *out_spawned)
 {
@@ -12109,28 +12214,6 @@ static inline void sj_ev_push_key(lua_State *L, int key_id)
   lua_rawgeti(L, LUA_REGISTRYINDEX, g_ev_key_refs[key_id]);
 }
 
-static int sj_verify_fn_source(lua_State *L, int fn_idx, const char *substr,
-                               const void **cached_ptr)
-{
-  const void *fn_ptr;
-  if (!lua_isfunction(L, fn_idx))
-    return 0;
-  fn_ptr = lua_topointer(L, fn_idx);
-  if (!*cached_ptr) {
-    lua_Debug ar;
-    memset(&ar, 0, sizeof(ar));
-    lua_pushvalue(L, fn_idx);
-    if (!lua_getinfo(L, ">S", &ar) || !ar.source ||
-        strstr(ar.source, substr) == NULL)
-      return 0;
-    *cached_ptr = fn_ptr;
-    return 1;
-  }
-  if (fn_ptr == *cached_ptr)
-    return 1;
-  return 0;
-}
-
 static int sj_verify_stock_push_event(lua_State *L, const uint8_t *sim,
                                       int *out_sg_brain_ok)
 {
@@ -12158,7 +12241,7 @@ static int sj_verify_stock_push_event(lua_State *L, const uint8_t *sim,
   }
 
   lua_rawgeti(L, LUA_REGISTRYINDEX, push_ref);
-  if (!sj_verify_fn_source(L, -1, "mainfunctions.lua", &g_ev_stock_push_ent_fn))
+  if (!sj_verify_fn_source(L, -1, "scripts/mainfunctions.lua", &g_ev_stock_push_ent_fn))
     goto done;
 
   lua_getfield(L, LUA_GLOBALSINDEX, "EntityScript");
@@ -12166,11 +12249,11 @@ static int sj_verify_stock_push_event(lua_State *L, const uint8_t *sim,
     goto done;
 
   lua_getfield(L, -1, "PushEvent");
-  if (!sj_verify_fn_source(L, -1, "entityscript.lua", &g_ev_stock_push_ev_fn))
+  if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ev_stock_push_ev_fn))
     goto done;
 
   lua_getfield(L, -2, "PushEvent_Internal");
-  if (!sj_verify_fn_source(L, -1, "entityscript.lua", &g_ev_stock_push_ev_int_fn))
+  if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ev_stock_push_ev_int_fn))
     goto done;
 
   ok = 1;
@@ -12187,7 +12270,7 @@ static int sj_verify_stock_push_event(lua_State *L, const uint8_t *sim,
       const void *sg_mt = lua_topointer(L, -1);
       sj_ev_push_key(L, SJ_EVK_IS_LISTENING);
       lua_rawget(L, -2);
-      if (sj_verify_fn_source(L, -1, "stategraph.lua", &g_ev_stock_sg_islist_fn)) {
+      if (sj_verify_fn_source(L, -1, "scripts/stategraph.lua", &g_ev_stock_sg_islist_fn)) {
         g_ev_stock_sg_mt = sg_mt;
         sg_ok = 1;
       }
@@ -12200,7 +12283,7 @@ static int sj_verify_stock_push_event(lua_State *L, const uint8_t *sim,
       const void *br_mt = lua_topointer(L, -1);
       sj_ev_push_key(L, SJ_EVK_PUSH_EVENT);
       lua_rawget(L, -2);
-      if (sj_verify_fn_source(L, -1, "brain.lua", &g_ev_stock_brain_push_fn)) {
+      if (sj_verify_fn_source(L, -1, "scripts/brain.lua", &g_ev_stock_brain_push_fn)) {
         g_ev_stock_brain_mt = br_mt;
         br_ok = 1;
       }
@@ -17763,6 +17846,9 @@ static int sj_register_findents_direct(struct lua_State *L);
 #endif
 #endif
 
+#endif /* !STARVEJIT_OPT_UNIT_TEST && STARVEJIT_HAS_DIRECT_CFUNC (pause for RO helpers) */
+
+#if defined(STARVEJIT_OPT_UNIT_TEST) || defined(STARVEJIT_HAS_DIRECT_CFUNC)
 /* Opt 61B + Opt 62A: Pinned read-only GC pointers populated outside Direct-Bridge
    (in sj_try_skip_on_physics_wake) so Direct-Bridge Physics helpers can prove
    OnPhysicsWake is a no-op with ZERO Lua C-API calls and ZERO writes to L! */
@@ -17784,18 +17870,12 @@ static int          g_ps_ro_s_onps_ref = LUA_NOREF;
 static int          g_pw_ro_s_comps_ref = LUA_NOREF;
 static int          g_pw_ro_s_index_ref = LUA_NOREF;
 static int          g_pw_ro_s_under_ref = LUA_NOREF;
-/* Opt 64A-Fix: Per-FlushPendingEntities batch O(1) MT cache for OnPhysicsSleep
-   (256 slots, invalidated on every sj_pw_mt_cache_invalidate_global() & L switch). */
-#define SJ_PS_RO_MT_CACHE_SIZE 256u
+/* Opt 64A-Fix + A-01: Per-FlushPendingEntities batch O(1) epoch-tagged MT cache
+   for OnPhysicsSleep (256 slots, O(1) epoch-invalidated on every Lua call & L switch). */
 static const void  *g_ps_ro_mt_ptrs[SJ_PS_RO_MT_CACHE_SIZE];
 static uint8_t      g_ps_ro_mt_states[SJ_PS_RO_MT_CACHE_SIZE];
-
-/* Forward declarations for Opt 61B physics helpers (defined below in Opt 18). */
-SJ_OPT_API int sj_phys_should_be_active(const uint8_t *phys);
-SJ_OPT_API int sj_phys_direct_action_decide(int has_body, int in_world,
-                                            int want_after, int notify_lua,
-                                            int wake_skip_proven);
-static int sj_phys_is_in_world_now(const uint8_t *comp);
+static uint32_t     g_ps_ro_mt_gen[SJ_PS_RO_MT_CACHE_SIZE];
+static uint32_t     g_ps_ro_mt_epoch = 1u;
 
 static inline int sj_pw_ro_tab_has_onpw(const GCtab *t, const GCstr *s_onpw)
 {
@@ -17846,12 +17926,14 @@ static int sj_pw_ro_chain_lacks_key(const GCtab *t, const GCstr *key, int max_de
         return 0;
       {
         cTValue *utv = sj_lj_tab_getstr_fast(cur, g_pw_ro_str_under);
-        if (utv && !tvisnil(utv)) {
-          if (!tvistab(utv))
-            return 0;
-          if (!sj_pw_ro_chain_lacks_key(tabV(utv), key, 2))
-            return 0;
-        }
+        const GCtab *ut;
+        /* A-16 + 2A-06: Missing/non-table comp._ would error in class.lua __index -> bail;
+           plain-table check avoids infinite recursion on cyclic rawset(comp, "_", comp). */
+        if (!utv || !tvistab(utv))
+          return 0;
+        ut = tabV(utv);
+        if (tabref(ut->metatable) != NULL || sj_pw_ro_tab_has_onpw(ut, key))
+          return 0;
       }
       cur = mt;
     }
@@ -17882,17 +17964,25 @@ static int sj_pw_ro_comp_safe_key(const GCtab *ct, const GCstr *key)
       }
       if (tvisfunc(idx_tv) && g_pw_ro_class_idx != NULL &&
           (const void *)funcV(idx_tv) == g_pw_ro_class_idx) {
+        const GCtab *mtmt;
         if (sj_pw_ro_tab_has_onpw(mt, key))
           return 0;
-        if (g_pw_ro_str_under) {
+        mtmt = tabref(mt->metatable);
+        if (mtmt) {
+          cTValue *midx = sj_lj_tab_getstr_fast(mtmt, g_pw_ro_str_index);
+          if (midx && !tvisnil(midx))
+            return 0;
+        }
+        if (!g_pw_ro_str_under)
+          return 0;
+        {
           cTValue *utv = sj_lj_tab_getstr_fast(ct, g_pw_ro_str_under);
-          if (utv && tvistab(utv)) {
-            const GCtab *ut = tabV(utv);
-            if (tabref(ut->metatable) != NULL)
-              return 0;
-            if (sj_pw_ro_tab_has_onpw(ut, key))
-              return 0;
-          }
+          const GCtab *ut;
+          if (!utv || !tvistab(utv))
+            return 0;
+          ut = tabV(utv);
+          if (tabref(ut->metatable) != NULL || sj_pw_ro_tab_has_onpw(ut, key))
+            return 0;
         }
         return 1;
       }
@@ -17902,12 +17992,13 @@ static int sj_pw_ro_comp_safe_key(const GCtab *ct, const GCstr *key)
   }
 }
 
-/* Opt 64A-Fix: O(1) batch-MT-cached read-only component check (only used when
-   mt_ptrs/mt_states are non-NULL inside FlushPendingEntities, invalidated on
-   every Lua callback via sj_pw_mt_cache_invalidate_global()).
-   States: 0=empty, 1=plain MT chain safe, 2=unsafe/has key, 3=Class(props) safe. */
+/* Opt 64A-Fix + P0-1/P0-3/A-01/A-16: O(1) epoch-tagged batch-MT-cached read-only
+   component check (only used when mt_ptrs/mt_states/mt_gen are non-NULL inside
+   FlushPendingEntities, invalidated in O(1) on every Lua callback via epoch bump).
+   Canonical states: 0=empty, 1=SAFE, 2=UNSAFE, 3=PROP (Class(props)). */
 static int sj_pw_ro_comp_safe_cached(const GCtab *ct, const GCstr *key,
-                                     const void **mt_ptrs, uint8_t *mt_states)
+                                     const void **mt_ptrs, uint8_t *mt_states,
+                                     uint32_t *mt_gen, uint32_t epoch)
 {
   const GCtab *mt;
   uint32_t slot;
@@ -17920,71 +18011,77 @@ static int sj_pw_ro_comp_safe_cached(const GCtab *ct, const GCstr *key,
     return 1;
 
   slot = (uint32_t)((((uintptr_t)mt >> 4) * 2654435761u) & (SJ_PS_RO_MT_CACHE_SIZE - 1u));
-  if (mt_ptrs[slot] == (const void *)mt && mt_states[slot] != 0u) {
+  if (mt_gen[slot] == epoch && mt_ptrs[slot] == (const void *)mt && mt_states[slot] != 0u) {
     st = mt_states[slot];
-    if (st == 1u)
+    if (st == SJ_COMP_MT_SAFE)
       return 1;
-    if (st == 2u)
+    if (st == SJ_COMP_MT_UNSAFE)
       return 0;
-    /* st == 3u: Class(props) -> verify ct["_"] lacks key. */
+    /* st == SJ_COMP_MT_PROP: Class(props) -> verify ct["_"] is a plain table and lacks key. */
     if (!g_pw_ro_str_under)
       return 0;
     {
       cTValue *utv = sj_lj_tab_getstr_fast(ct, g_pw_ro_str_under);
-      if (utv && !tvisnil(utv)) {
-        if (!tvistab(utv))
-          return 0;
-        if (!sj_pw_ro_chain_lacks_key(tabV(utv), key, 2))
-          return 0;
-      }
+      const GCtab *ut;
+      if (!utv || !tvistab(utv))
+        return 0;
+      ut = tabV(utv);
+      if (tabref(ut->metatable) != NULL || sj_pw_ro_tab_has_onpw(ut, key))
+        return 0;
     }
     return 1;
   }
 
-  /* Cache miss: inspect mt chain once and classify into 1/2/3. */
+  /* Cache miss: inspect mt chain once and classify into SAFE/UNSAFE/PROP. */
   if (!g_pw_ro_str_index)
     return 0;
   {
     cTValue *idx_tv = sj_lj_tab_getstr_fast(mt, g_pw_ro_str_index);
     if (!idx_tv || tvisnil(idx_tv)) {
       mt_ptrs[slot] = (const void *)mt;
-      mt_states[slot] = 1u;
+      mt_states[slot] = SJ_COMP_MT_SAFE;
+      mt_gen[slot] = epoch;
       return 1;
     }
     if (tvistab(idx_tv)) {
       if (sj_pw_ro_chain_lacks_key(tabV(idx_tv), key, 5)) {
         mt_ptrs[slot] = (const void *)mt;
-        mt_states[slot] = 1u;
+        mt_states[slot] = SJ_COMP_MT_SAFE;
+        mt_gen[slot] = epoch;
         return 1;
       }
       mt_ptrs[slot] = (const void *)mt;
-      mt_states[slot] = 2u;
+      mt_states[slot] = SJ_COMP_MT_UNSAFE;
+      mt_gen[slot] = epoch;
       return 0;
     }
     if (tvisfunc(idx_tv) && g_pw_ro_class_idx != NULL &&
         (const void *)funcV(idx_tv) == g_pw_ro_class_idx) {
       if (!sj_pw_ro_chain_lacks_key(mt, key, 5)) {
         mt_ptrs[slot] = (const void *)mt;
-        mt_states[slot] = 2u;
+        mt_states[slot] = SJ_COMP_MT_UNSAFE;
+        mt_gen[slot] = epoch;
         return 0;
       }
       mt_ptrs[slot] = (const void *)mt;
-      mt_states[slot] = 3u;
+      mt_states[slot] = SJ_COMP_MT_PROP;
+      mt_gen[slot] = epoch;
       if (!g_pw_ro_str_under)
         return 0;
       {
         cTValue *utv = sj_lj_tab_getstr_fast(ct, g_pw_ro_str_under);
-        if (utv && !tvisnil(utv)) {
-          if (!tvistab(utv))
-            return 0;
-          if (!sj_pw_ro_chain_lacks_key(tabV(utv), key, 2))
-            return 0;
-        }
+        const GCtab *ut;
+        if (!utv || !tvistab(utv))
+          return 0;
+        ut = tabV(utv);
+        if (tabref(ut->metatable) != NULL || sj_pw_ro_tab_has_onpw(ut, key))
+          return 0;
       }
       return 1;
     }
     mt_ptrs[slot] = (const void *)mt;
-    mt_states[slot] = 2u;
+    mt_states[slot] = SJ_COMP_MT_UNSAFE;
+    mt_gen[slot] = epoch;
     return 0;
   }
 }
@@ -17992,13 +18089,15 @@ static int sj_pw_ro_comp_safe_cached(const GCtab *ct, const GCstr *key,
 /* 100% READ-ONLY proof that mainfunctions.lua:OnPhysicsWake/OnPhysicsSleep(guid) is a no-op.
    Zero Lua API calls, zero stack/GC writes, 100% mod-safe fallback (returns 0).
    Opt 64A-Fix: Single-pass inst.components scan (no double-scan!), plus optional
-   empty_only fast-bail and batch-scoped O(1) component-MT cache. */
+   empty_only fast-bail and batch-scoped O(1) epoch-tagged component-MT cache. */
 static int sj_phys_can_skip_cb_readonly(const uint8_t *comp,
                                         const GCstr *cb_key,
                                         const void *stock_fn,
                                         int empty_only,
                                         const void **mt_ptrs,
-                                        uint8_t *mt_states)
+                                        uint8_t *mt_states,
+                                        uint32_t *mt_gen,
+                                        uint32_t epoch)
 {
   const uint8_t *ent = *(const uint8_t *const *)(comp + 0x18);
   const uint8_t *sim;
@@ -18006,6 +18105,7 @@ static int sj_phys_can_skip_cb_readonly(const uint8_t *comp,
   uint32_t guid;
   const GCtab *env, *inst, *comps;
   cTValue *tv;
+  int use_mt_cache = (mt_ptrs != NULL && mt_states != NULL && mt_gen != NULL);
 
   if (!ent || !g_pw_ro_L || !g_pw_ro_ents || !cb_key ||
       !g_pw_ro_str_comps || !stock_fn)
@@ -18031,8 +18131,12 @@ static int sj_phys_can_skip_cb_readonly(const uint8_t *comp,
 
   guid = *(const uint32_t *)(ent + 0x08);
   tv = sj_lj_tab_getu32_fast(g_pw_ro_ents, guid);
-  if (!tv || tvisnil(tv))
+  if (!tv || tvisnil(tv)) {
+    /* A-03: Check Ents metatable inside cold missing-GUID branch (zero hot-path cost). */
+    if (tabref(g_pw_ro_ents->metatable) != NULL)
+      return 0;
     return 1; /* Ents[guid] == nil -> callback is a no-op! */
+  }
   if (!tvistab(tv))
     return 0;
   inst = tabV(tv);
@@ -18079,8 +18183,8 @@ static int sj_phys_can_skip_cb_readonly(const uint8_t *comp,
         if (!tvisnil(&slots[i])) {
           if (empty_only || !tvistab(&slots[i]))
             return 0;
-          if (mt_ptrs && mt_states) {
-            if (!sj_pw_ro_comp_safe_cached(tabV(&slots[i]), cb_key, mt_ptrs, mt_states))
+          if (use_mt_cache) {
+            if (!sj_pw_ro_comp_safe_cached(tabV(&slots[i]), cb_key, mt_ptrs, mt_states, mt_gen, epoch))
               return 0;
           } else if (!sj_pw_ro_comp_safe_key(tabV(&slots[i]), cb_key)) {
             return 0;
@@ -18097,8 +18201,8 @@ static int sj_phys_can_skip_cb_readonly(const uint8_t *comp,
           if (!tvisnil(&arr[i])) {
             if (empty_only || !tvistab(&arr[i]))
               return 0;
-            if (mt_ptrs && mt_states) {
-              if (!sj_pw_ro_comp_safe_cached(tabV(&arr[i]), cb_key, mt_ptrs, mt_states))
+            if (use_mt_cache) {
+              if (!sj_pw_ro_comp_safe_cached(tabV(&arr[i]), cb_key, mt_ptrs, mt_states, mt_gen, epoch))
                 return 0;
             } else if (!sj_pw_ro_comp_safe_key(tabV(&arr[i]), cb_key)) {
               return 0;
@@ -18112,8 +18216,8 @@ static int sj_phys_can_skip_cb_readonly(const uint8_t *comp,
           if (!tvisnil(&nd[i].val)) {
             if (empty_only || !tvistab(&nd[i].val))
               return 0;
-            if (mt_ptrs && mt_states) {
-              if (!sj_pw_ro_comp_safe_cached(tabV(&nd[i].val), cb_key, mt_ptrs, mt_states))
+            if (use_mt_cache) {
+              if (!sj_pw_ro_comp_safe_cached(tabV(&nd[i].val), cb_key, mt_ptrs, mt_states, mt_gen, epoch))
                 return 0;
             } else if (!sj_pw_ro_comp_safe_key(tabV(&nd[i].val), cb_key)) {
               return 0;
@@ -18125,8 +18229,8 @@ static int sj_phys_can_skip_cb_readonly(const uint8_t *comp,
         if (!tvisnil(&nd[0].val)) {
           if (empty_only || !tvistab(&nd[0].val))
             return 0;
-          if (mt_ptrs && mt_states) {
-            if (!sj_pw_ro_comp_safe_cached(tabV(&nd[0].val), cb_key, mt_ptrs, mt_states))
+          if (use_mt_cache) {
+            if (!sj_pw_ro_comp_safe_cached(tabV(&nd[0].val), cb_key, mt_ptrs, mt_states, mt_gen, epoch))
               return 0;
           } else if (!sj_pw_ro_comp_safe_key(tabV(&nd[0].val), cb_key)) {
             return 0;
@@ -18141,21 +18245,32 @@ static int sj_phys_can_skip_cb_readonly(const uint8_t *comp,
 static int sj_phys_can_skip_wake_readonly(const uint8_t *comp)
 {
   return sj_phys_can_skip_cb_readonly(comp, g_pw_ro_str_onpw, g_pw_ro_stock_fn,
-                                      0, NULL, NULL);
+                                      0, NULL, NULL, NULL, 0u);
 }
 
 static int sj_phys_can_skip_sleep_readonly(const uint8_t *comp)
 {
   /* Opt 64A-Fix: Inside FlushPendingEntities batch (g_flush_wake_batch != NULL),
-     use the O(1) batch MT cache (invalidated on every Lua call). Outside batch
+     use the O(1) epoch-tagged batch MT cache (invalidated on every Lua call). Outside batch
      (e.g. Lua Wall Update SetPosition), skip ONLY when inst.components is empty
      so we never spend 2.5ms walking 25-component chains uncached in C! */
   int in_batch = (g_flush_wake_batch != NULL) ? 1 : 0;
   return sj_phys_can_skip_cb_readonly(comp, g_ps_ro_str_onps, g_ps_ro_stock_fn,
                                       in_batch ? 0 : 1,
                                       in_batch ? g_ps_ro_mt_ptrs : NULL,
-                                      in_batch ? g_ps_ro_mt_states : NULL);
+                                      in_batch ? g_ps_ro_mt_states : NULL,
+                                      in_batch ? g_ps_ro_mt_gen : NULL,
+                                      g_ps_ro_mt_epoch);
 }
+#endif /* STARVEJIT_OPT_UNIT_TEST || STARVEJIT_HAS_DIRECT_CFUNC */
+
+#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_DIRECT_CFUNC)
+/* Forward declarations for Opt 61B physics helpers (defined below in Opt 18). */
+SJ_OPT_API int sj_phys_should_be_active(const uint8_t *phys);
+SJ_OPT_API int sj_phys_direct_action_decide(int has_body, int in_world,
+                                            int want_after, int notify_lua,
+                                            int wake_skip_proven);
+static int sj_phys_is_in_world_now(const uint8_t *comp);
 
 /* =========================================================================
 ** Opt 60D: Direct-Bridge Round 4 (+13 Verified Leaf Intrinsics)
@@ -21306,7 +21421,8 @@ SJ_OPT_API float sj_fixed_update_pace(SjFixedUpdatePacer *pacer, void *sim,
     pacer->backlog = 0.0f;
   }
 
-  if (paused_or_reset || !(time_scale > 0.0f) || !(dt >= 0.0f && dt < 1e6f)) {
+  if (paused_or_reset || !(time_scale > 0.0f) || time_scale > 1.01f ||
+      !(dt >= 0.0f && dt < 1e6f)) {
     pacer->backlog = 0.0f;
     return dt;
   }
@@ -26164,9 +26280,19 @@ static void sj_phys_update_active_hook(void *comp, uint8_t notify_lua)
   want      = sj_phys_should_be_active(p);
 
   if (want) {
+    uint8_t wake_notify;
+    uint32_t pw_lua_seq0;
     if (in_bullet || in_defer)
       return; /* already active (in Bullet or queued) -> avoid duplicate OnPhysicsWake */
-    g_orig_phys_update_active(comp, g_phys_suppress_wake_lua ? 0u : notify_lua);
+    wake_notify = g_phys_suppress_wake_lua ? 0u : notify_lua;
+    pw_lua_seq0 = g_pw_lua_ran_seq;
+    if (__builtin_expect(wake_notify && !g_phys_wake_skip_installed, 0))
+      sj_flush_batch_invalidate_lua();
+    g_orig_phys_update_active(comp, wake_notify);
+    /* 2A-02: Invalidate AFTER g_orig_phys_update_active returns whenever OnPhysicsWake
+       actually executed Lua (zero instructions/invalidations on skipped wakes!). */
+    if (__builtin_expect(wake_notify && (!g_phys_wake_skip_installed || g_pw_lua_ran_seq != pw_lua_seq0), 0))
+      sj_flush_batch_invalidate_lua();
   } else {
     uint8_t sleep_notify = notify_lua;
     if (sj_phys_sleep_skip_mode_decide(in_bullet, in_defer, 0, 0) == 0)
@@ -26177,7 +26303,11 @@ static void sj_phys_update_active_hook(void *comp, uint8_t notify_lua)
       sleep_notify = 0u;
 #endif
     if (in_bullet) {
+      if (__builtin_expect(sleep_notify != 0u, 0))
+        sj_flush_batch_invalidate_lua();
       g_orig_phys_update_active(comp, sleep_notify);
+      if (__builtin_expect(sleep_notify != 0u, 0))
+        sj_flush_batch_invalidate_lua();
     } else if (in_defer) {
       sj_phys_defer_remove(&g_phys_defer, comp);
 #ifndef STARVEJIT_OPT_UNIT_TEST
@@ -26189,15 +26319,18 @@ static void sj_phys_update_active_hook(void *comp, uint8_t notify_lua)
           if (sim) {
             lua_State *L = *(lua_State **)(sim + 0xd8);
             if (L) {
+              sj_flush_batch_invalidate_lua();
               lua_getfield(L, LUA_GLOBALSINDEX, "OnPhysicsSleep");
               lua_pushnumber(L, (lua_Number)(*(const uint32_t *)(ent + 0x08)));
               ((sim_call_lua_fn)(g_opt_pie + DST_OFF_SIM_CALL_LUA))(sim, 1, 0);
+              sj_flush_batch_invalidate_lua();
             }
           }
         }
       }
 #else
-      (void)sleep_notify;
+      if (sleep_notify)
+        sj_flush_batch_invalidate_lua();
 #endif
     }
   }
@@ -26228,13 +26361,15 @@ SJ_OPT_API void sj_bt_compute_substep_params(float dt, int is_30hz,
   int stock_max = is_30hz ? 2 : 4;
   float fixed_dt = is_30hz ? dt_30hz : dt_60hz;
   int max_sub = stock_max;
+  (void)dt;
 
   if (cap_substeps > 0) {
     int eff_cap = cap_substeps;
-    /* In 60 Hz physics mode (1/60 s) driven by a 30 Hz server tick (1/30 s),
-       normal ticking needs 2 substeps; never cap below 2 so physics speed is
-       never halved, while still eliminating 3-4x catch-up spikes! */
-    if (!is_30hz && dt > dt_60hz * 1.5f && eff_cap < 2)
+    /* In 60 Hz physics mode (fixedTimeStep = 1/60 s), always floor eff_cap >= 2
+       so 30 Hz server ticks, SetTimeScale(2), 41..59 FPS frames, and 60 Hz
+       m_localTime rollovers never drop substeps (0% extra work at steady 60 Hz
+       1x), while still eliminating 3-4x catch-up spikes! */
+    if (!is_30hz && eff_cap < 2)
       eff_cap = 2;
     if (eff_cap < max_sub)
       max_sub = eff_cap;
@@ -27416,7 +27551,7 @@ static int install_opt_bt_aligned_slab(void) { return 0; }
 **          with live registry-verified GCudata check + register arg shift!
 ** ========================================================================= */
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_DIRECT_CFUNC)
+#if defined(STARVEJIT_OPT_UNIT_TEST) || defined(STARVEJIT_HAS_DIRECT_CFUNC)
 typedef int (*luna_thunk_fn)(lua_State *L);
 typedef int (*luna_method_fn)(void *this_ptr, lua_State *L);
 
@@ -27429,10 +27564,86 @@ typedef struct SjLunaThunkSlot {
   const GCstr  *cn_str;
   int           cn_ref;
   const GCtab  *cached_reg_tab;
+  const Node   *cached_reg_node;
   uint32_t      cached_reg_hmask;
-  const Node   *cached_mt_node;
+  uint32_t      cached_node_idx;
   const GCtab  *cached_mt;
 } SjLunaThunkSlot;
+
+static inline int sj_luna_mt_matches(lua_State *L, SjLunaThunkSlot *sl,
+                                     const GCtab *mt)
+{
+  const TValue *reg_tv;
+  const GCtab *reg_tab;
+  const Node *reg_node;
+  cTValue *mt_tv;
+  if (!mt || !sl->cn_str) return 0;
+  reg_tv = registry(L);
+  if (!tvistab(reg_tv)) return 0;
+  reg_tab = tabV(reg_tv);
+  reg_node = noderef(reg_tab->node);
+  /* Opt 70D + Opt 75D-1 (P0-2 UAF-safe): Validate reg_tab, reg_node base,
+     hmask, and cached_node_idx BEFORE ever indexing reg_node[idx] or reading
+     cn->key / cn->val (prevents UAF on lj_tab_resize even with equal hmask). */
+  if (g_opt_luna_thunk_v2 && sl->cached_reg_node != NULL) {
+    uint32_t hmask = reg_tab->hmask;
+    uint32_t idx = sl->cached_node_idx;
+    if (__builtin_expect(sl->cached_reg_tab == reg_tab &&
+                         sl->cached_reg_node == reg_node &&
+                         sl->cached_reg_hmask == hmask &&
+                         idx <= hmask, 1)) {
+      const Node *cn = &reg_node[idx];
+      if (g_opt_opt75d_r34) {
+        uint64_t exp_key = ((uint64_t)LJ_TSTR << 47) | (uint64_t)(uintptr_t)sl->cn_str;
+        uint64_t exp_val = ((uint64_t)LJ_TTAB << 47) | (uint64_t)(uintptr_t)mt;
+        if (__builtin_expect(sl->cached_mt == mt &&
+                             cn->key.u64 == exp_key &&
+                             cn->val.u64 == exp_val, 1))
+          return 1;
+      } else if (__builtin_expect(
+              sj_luna_cached_mt_valid_r27(
+                  reg_tab, sl->cached_reg_tab,
+                  hmask, sl->cached_reg_hmask,
+                  cn,
+                  tvisstr(&cn->key) ? (const void *)strV(&cn->key) : NULL,
+                  sl->cn_str,
+                  tvistab(&cn->val) ? 1 : 0,
+                  tvistab(&cn->val) ? (const void *)tabV(&cn->val) : NULL,
+                  mt), 1)) {
+        return 1;
+      }
+    }
+  }
+  if (g_opt_luna_thunk_v2) {
+    const Node *n = hashstr(reg_tab, sl->cn_str);
+    uint64_t ktv = ((uint64_t)LJ_TSTR << 47) | (uint64_t)(uintptr_t)sl->cn_str;
+    do {
+      if (n->key.u64 == ktv) {
+        if (tvistab(&n->val)) {
+          const GCtab *found_mt = tabV(&n->val);
+          uint32_t nidx = (uint32_t)(n - reg_node);
+          if (n >= reg_node && nidx <= reg_tab->hmask) {
+            sl->cached_reg_tab = reg_tab;
+            sl->cached_reg_node = reg_node;
+            sl->cached_reg_hmask = reg_tab->hmask;
+            sl->cached_node_idx = nidx;
+            sl->cached_mt = found_mt;
+          } else {
+            sl->cached_reg_node = NULL;
+          }
+          return (found_mt == mt) ? 1 : 0;
+        }
+        return 0;
+      }
+    } while ((n = nextnode(n)));
+    return 0;
+  }
+  mt_tv = sj_lj_tab_getstr_fast(reg_tab, sl->cn_str);
+  return (mt_tv && tvistab(mt_tv) && tabV(mt_tv) == mt) ? 1 : 0;
+}
+#endif /* STARVEJIT_OPT_UNIT_TEST || STARVEJIT_HAS_DIRECT_CFUNC */
+
+#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_DIRECT_CFUNC)
 
 #define SJ_LUNA_THUNK_BASE_COUNT 7
 #define SJ_LUNA_THUNK_COUNT      33
@@ -27466,41 +27677,41 @@ static inline uint32_t sj_luna_hash_gcstr_r27(const GCstr *gs)
 
 static SjLunaThunkSlot g_luna_slots[SJ_LUNA_THUNK_COUNT] = {
   /* Opt 66B (7 hottest core proxies) */
-  { "luna_entity_66b",     DST_OFF_DB_ENTITY_THUNK,       DST_OFF_DB_ENTITY_CN,       NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_sim_66b",        DST_OFF_DB_SIM_THUNK,          DST_OFF_DB_SIM_CN,          NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_physics_66b",    DST_OFF_DB_PHYSICS_THUNK,      DST_OFF_DB_PHYSICS_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_anim_66b",       DST_OFF_DB_ANIM_THUNK,         DST_OFF_DB_ANIM_CN,         NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_transform_66b",  DST_OFF_DB_TRANSFORM_THUNK,    DST_OFF_DB_TRANSFORM_CN,    NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_map_66b",        DST_OFF_DB_MAP_THUNK,          DST_OFF_DB_MAP_CN,          NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_net_66b",        DST_OFF_DB_NET_THUNK,          DST_OFF_DB_NET_CN,          NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
+  { "luna_entity_66b",     DST_OFF_DB_ENTITY_THUNK,       DST_OFF_DB_ENTITY_CN,       NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_sim_66b",        DST_OFF_DB_SIM_THUNK,          DST_OFF_DB_SIM_CN,          NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_physics_66b",    DST_OFF_DB_PHYSICS_THUNK,      DST_OFF_DB_PHYSICS_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_anim_66b",       DST_OFF_DB_ANIM_THUNK,         DST_OFF_DB_ANIM_CN,         NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_transform_66b",  DST_OFF_DB_TRANSFORM_THUNK,    DST_OFF_DB_TRANSFORM_CN,    NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_map_66b",        DST_OFF_DB_MAP_THUNK,          DST_OFF_DB_MAP_CN,          NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_net_66b",        DST_OFF_DB_NET_THUNK,          DST_OFF_DB_NET_CN,          NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
   /* Opt 67C (+11 hot game proxies) */
-  { "luna_network_67c",    DST_OFF_DB_NETWORK_THUNK,      DST_OFF_DB_NETWORK_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_sound_67c",      DST_OFF_DB_SOUND_THUNK,        DST_OFF_DB_SOUND_CN,        NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_dynshad_67c",    DST_OFF_DB_DYNSHAD_THUNK,      DST_OFF_DB_DYNSHAD_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_light_67c",      DST_OFF_DB_LIGHT_THUNK,        DST_OFF_DB_LIGHT_CN,        NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_minimap_67c",    DST_OFF_DB_MINIMAP_THUNK,      DST_OFF_DB_MINIMAP_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_follower_67c",   DST_OFF_DB_FOLLOWER_THUNK,     DST_OFF_DB_FOLLOWER_CN,     NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_pathfinder_67c", DST_OFF_DB_PATHFINDER_THUNK,   DST_OFF_DB_PATHFINDER_CN,   NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_lw_67c",         DST_OFF_DB_LW_THUNK,           DST_OFF_DB_LW_CN,           NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_gcreep_67c",     DST_OFF_DB_GCREEP_THUNK,       DST_OFF_DB_GCREEP_CN,       NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_gcreepent_67c",  DST_OFF_DB_GCREEPENT_THUNK,    DST_OFF_DB_GCREEPENT_CN,    NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_roadmgr_67c",    DST_OFF_DB_ROADMGR_THUNK,      DST_OFF_DB_ROADMGR_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
+  { "luna_network_67c",    DST_OFF_DB_NETWORK_THUNK,      DST_OFF_DB_NETWORK_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_sound_67c",      DST_OFF_DB_SOUND_THUNK,        DST_OFF_DB_SOUND_CN,        NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_dynshad_67c",    DST_OFF_DB_DYNSHAD_THUNK,      DST_OFF_DB_DYNSHAD_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_light_67c",      DST_OFF_DB_LIGHT_THUNK,        DST_OFF_DB_LIGHT_CN,        NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_minimap_67c",    DST_OFF_DB_MINIMAP_THUNK,      DST_OFF_DB_MINIMAP_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_follower_67c",   DST_OFF_DB_FOLLOWER_THUNK,     DST_OFF_DB_FOLLOWER_CN,     NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_pathfinder_67c", DST_OFF_DB_PATHFINDER_THUNK,   DST_OFF_DB_PATHFINDER_CN,   NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_lw_67c",         DST_OFF_DB_LW_THUNK,           DST_OFF_DB_LW_CN,           NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_gcreep_67c",     DST_OFF_DB_GCREEP_THUNK,       DST_OFF_DB_GCREEP_CN,       NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_gcreepent_67c",  DST_OFF_DB_GCREEPENT_THUNK,    DST_OFF_DB_GCREEPENT_CN,    NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_roadmgr_67c",    DST_OFF_DB_ROADMGR_THUNK,      DST_OFF_DB_ROADMGR_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
   /* Opt 67C (+15 ALL net_* NetVar classes) */
-  { "luna_nv_float_67c",   DST_OFF_DB_NV_FLOAT_THUNK,     DST_OFF_DB_NV_FLOAT_CN,     NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_byte_67c",    DST_OFF_DB_NV_BYTE_THUNK,      DST_OFF_DB_NV_BYTE_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_short_67c",   DST_OFF_DB_NV_SHORT_THUNK,     DST_OFF_DB_NV_SHORT_CN,     NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_ushort_67c",  DST_OFF_DB_NV_USHORT_THUNK,    DST_OFF_DB_NV_USHORT_CN,    NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_int_67c",     DST_OFF_DB_NV_INT_THUNK,       DST_OFF_DB_NV_INT_CN,       NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_uint_67c",    DST_OFF_DB_NV_UINT_THUNK,      DST_OFF_DB_NV_UINT_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_bool_67c",    DST_OFF_DB_NV_BOOL_THUNK,      DST_OFF_DB_NV_BOOL_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_hash_67c",    DST_OFF_DB_NV_HASH_THUNK,      DST_OFF_DB_NV_HASH_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_str_67c",     DST_OFF_DB_NV_STRING_THUNK,    DST_OFF_DB_NV_STRING_CN,    NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_ent_67c",     DST_OFF_DB_NV_ENTITY_THUNK,    DST_OFF_DB_NV_ENTITY_CN,    NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_barr_67c",    DST_OFF_DB_NV_BYTEARR_THUNK,   DST_OFF_DB_NV_BYTEARR_CN,   NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_tbyte_67c",   DST_OFF_DB_NV_TINYBYTE_THUNK,  DST_OFF_DB_NV_TINYBYTE_CN,  NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_sbyte_67c",   DST_OFF_DB_NV_SMBYTE_THUNK,    DST_OFF_DB_NV_SMBYTE_CN,    NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_sbarr_67c",   DST_OFF_DB_NV_SMBYTEARR_THUNK, DST_OFF_DB_NV_SMBYTEARR_CN, NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL },
-  { "luna_nv_usarr_67c",   DST_OFF_DB_NV_USHORTARR_THUNK, DST_OFF_DB_NV_USHORTARR_CN, NULL, NULL, NULL, LUA_NOREF, NULL, 0u, NULL, NULL }
+  { "luna_nv_float_67c",   DST_OFF_DB_NV_FLOAT_THUNK,     DST_OFF_DB_NV_FLOAT_CN,     NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_byte_67c",    DST_OFF_DB_NV_BYTE_THUNK,      DST_OFF_DB_NV_BYTE_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_short_67c",   DST_OFF_DB_NV_SHORT_THUNK,     DST_OFF_DB_NV_SHORT_CN,     NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_ushort_67c",  DST_OFF_DB_NV_USHORT_THUNK,    DST_OFF_DB_NV_USHORT_CN,    NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_int_67c",     DST_OFF_DB_NV_INT_THUNK,       DST_OFF_DB_NV_INT_CN,       NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_uint_67c",    DST_OFF_DB_NV_UINT_THUNK,      DST_OFF_DB_NV_UINT_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_bool_67c",    DST_OFF_DB_NV_BOOL_THUNK,      DST_OFF_DB_NV_BOOL_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_hash_67c",    DST_OFF_DB_NV_HASH_THUNK,      DST_OFF_DB_NV_HASH_CN,      NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_str_67c",     DST_OFF_DB_NV_STRING_THUNK,    DST_OFF_DB_NV_STRING_CN,    NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_ent_67c",     DST_OFF_DB_NV_ENTITY_THUNK,    DST_OFF_DB_NV_ENTITY_CN,    NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_barr_67c",    DST_OFF_DB_NV_BYTEARR_THUNK,   DST_OFF_DB_NV_BYTEARR_CN,   NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_tbyte_67c",   DST_OFF_DB_NV_TINYBYTE_THUNK,  DST_OFF_DB_NV_TINYBYTE_CN,  NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_sbyte_67c",   DST_OFF_DB_NV_SMBYTE_THUNK,    DST_OFF_DB_NV_SMBYTE_CN,    NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_sbarr_67c",   DST_OFF_DB_NV_SMBYTEARR_THUNK, DST_OFF_DB_NV_SMBYTEARR_CN, NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL },
+  { "luna_nv_usarr_67c",   DST_OFF_DB_NV_USHORTARR_THUNK, DST_OFF_DB_NV_USHORTARR_CN, NULL, NULL, NULL, LUA_NOREF, NULL, NULL, 0u, 0u, NULL }
 };
 
 static inline int sj_luna_pin_cn_str(lua_State *L, SjLunaThunkSlot *sl)
@@ -27512,68 +27723,11 @@ static inline int sj_luna_pin_cn_str(lua_State *L, SjLunaThunkSlot *sl)
   sl->cn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
   sl->g = G(L);
   sl->cached_reg_tab = NULL;
+  sl->cached_reg_node = NULL;
   sl->cached_reg_hmask = 0u;
-  sl->cached_mt_node = NULL;
+  sl->cached_node_idx = 0u;
   sl->cached_mt = NULL;
   return (sl->cn_str != NULL);
-}
-
-static inline int sj_luna_mt_matches(lua_State *L, SjLunaThunkSlot *sl,
-                                     const GCtab *mt)
-{
-  const TValue *reg_tv;
-  const GCtab *reg_tab;
-  cTValue *mt_tv;
-  if (!mt || !sl->cn_str) return 0;
-  reg_tv = registry(L);
-  if (!tvistab(reg_tv)) return 0;
-  reg_tab = tabV(reg_tv);
-  /* Opt 70D + Opt 75D-1: Inline 2-compare cached registry Node* validation
-     (zero function-call overhead, 100% mutation/rehash safe). */
-  if (g_opt_luna_thunk_v2 && sl->cached_mt_node) {
-    const Node *cn = sl->cached_mt_node;
-    if (g_opt_opt75d_r34) {
-      uint64_t exp_key = ((uint64_t)LJ_TSTR << 47) | (uint64_t)(uintptr_t)sl->cn_str;
-      uint64_t exp_val = ((uint64_t)LJ_TTAB << 47) | (uint64_t)(uintptr_t)mt;
-      if (__builtin_expect(sl->cached_mt == mt &&
-                           sl->cached_reg_tab == reg_tab &&
-                           sl->cached_reg_hmask == reg_tab->hmask &&
-                           cn->key.u64 == exp_key &&
-                           cn->val.u64 == exp_val, 1))
-        return 1;
-    } else if (__builtin_expect(
-            sj_luna_cached_mt_valid_r27(
-                reg_tab, sl->cached_reg_tab,
-                reg_tab->hmask, sl->cached_reg_hmask,
-                cn,
-                tvisstr(&cn->key) ? (const void *)strV(&cn->key) : NULL,
-                sl->cn_str,
-                tvistab(&cn->val) ? 1 : 0,
-                tvistab(&cn->val) ? (const void *)tabV(&cn->val) : NULL,
-                mt), 1)) {
-      return 1;
-    }
-  }
-  if (g_opt_luna_thunk_v2) {
-    const Node *n = hashstr(reg_tab, sl->cn_str);
-    uint64_t ktv = ((uint64_t)LJ_TSTR << 47) | (uint64_t)(uintptr_t)sl->cn_str;
-    do {
-      if (n->key.u64 == ktv) {
-        if (tvistab(&n->val)) {
-          const GCtab *found_mt = tabV(&n->val);
-          sl->cached_reg_tab = reg_tab;
-          sl->cached_reg_hmask = reg_tab->hmask;
-          sl->cached_mt_node = n;
-          sl->cached_mt = found_mt;
-          return (found_mt == mt) ? 1 : 0;
-        }
-        return 0;
-      }
-    } while ((n = nextnode(n)));
-    return 0;
-  }
-  mt_tv = sj_lj_tab_getstr_fast(reg_tab, sl->cn_str);
-  return (mt_tv && tvistab(mt_tv) && tabV(mt_tv) == mt) ? 1 : 0;
 }
 
 /* Opt 71A-Part2: Pinned "entity" GCstr for zero-stack-shift net_entity:set(inst). */
@@ -28198,7 +28352,7 @@ static int install_opt_ent_setparent_fast(void) { return 0; }
 typedef struct SjPwMtSlot {
   const void *mt;
   uint32_t epoch;
-  uint8_t status; /* 0 = empty, 1 = safe no-prop, 2 = safe class_idx, 3 = has wake/unknown */
+  uint8_t status; /* 0 = empty, 1 = SAFE, 2 = UNSAFE, 3 = PROP (Class(props)) */
   uint8_t pad[3];
 } SjPwMtSlot;
 
@@ -28247,34 +28401,97 @@ SJ_OPT_API void sj_pw_mt_cache_store(SjPwMtCache *c, const void *mt, uint8_t sta
   sl->status = status;
 }
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
-/* Opt 51A + Opt 54A: 256-slot direct-mapped MT caches for zero-stack GCtab*
-   component checks (cleared once per FlushPendingEntities, NOT on exempt wakes). */
+#if defined(STARVEJIT_OPT_UNIT_TEST) || defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
+/* Opt 51A + Opt 54A + A-01: 256-slot direct-mapped MT caches for zero-stack GCtab*
+   component checks with O(1) epoch invalidation (zero memset on Lua callbacks!). */
 static const void *g_pw_r12_mt_ptrs[SJ_PW_MT_CACHE_SIZE];
 static uint8_t     g_pw_r12_mt_states[SJ_PW_MT_CACHE_SIZE];
 static const void *g_ew_r12_mt_ptrs[SJ_PW_MT_CACHE_SIZE];
 static uint8_t     g_ew_r12_mt_states[SJ_PW_MT_CACHE_SIZE];
+static uint32_t    g_ew_r12_mt_gen[SJ_PW_MT_CACHE_SIZE];
+static uint32_t    g_ew_r12_mt_epoch = 1u;
 static const void *g_es_r12_mt_ptrs[SJ_PW_MT_CACHE_SIZE];
 static uint8_t     g_es_r12_mt_states[SJ_PW_MT_CACHE_SIZE];
+static uint32_t    g_es_r12_mt_gen[SJ_PW_MT_CACHE_SIZE];
+static uint32_t    g_es_r12_mt_epoch = 1u;
+/* Lazy epoch token for vm/src/lj_api.c starvejit_check_components_no_field
+   fallback callers (which take raw mt_ptrs/mt_states without mt_gen). */
+static uint32_t    g_r12_api_mt_epoch = 1u;
+static uint32_t    g_pw_r12_api_last_epoch = 0u;
+static uint32_t    g_ew_r12_api_last_epoch = 0u;
+static uint32_t    g_es_r12_api_last_epoch = 0u;
+
+/* 2A-10: Shared lazy epoch sync helper used by both production and unit tests. */
+static inline void sj_r12_api_mt_sync_epoch(uint8_t *mt_states, size_t n_states,
+                                            uint32_t *last_epoch)
+{
+  if (*last_epoch != g_r12_api_mt_epoch) {
+    memset(mt_states, 0, n_states);
+    *last_epoch = g_r12_api_mt_epoch;
+  }
+}
 #endif
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_DIRECT_CFUNC)
-static const void *g_pw_ro_batch_mt_ptrs[64];
-static uint8_t     g_pw_ro_batch_mt_states[64];
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
+static int g_es_verified_ok = 0; /* 0=unverified, 1=stock ok, -1=custom */
+static int g_ew_verified_ok = 0; /* Opt 71B: separate wake verifier flag */
 #endif
 
 static void sj_pw_mt_cache_invalidate_global(void)
 {
   sj_pw_mt_cache_invalidate(&g_pw_mt_cache);
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
-  memset(g_pw_r12_mt_states, 0, sizeof(g_pw_r12_mt_states));
-  memset(g_ew_r12_mt_states, 0, sizeof(g_ew_r12_mt_states));
-  memset(g_es_r12_mt_states, 0, sizeof(g_es_r12_mt_states));
+#if defined(STARVEJIT_OPT_UNIT_TEST) || defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
+  sj_ro_mt_epoch_bump(&g_ew_r12_mt_epoch, g_ew_r12_mt_gen, SJ_PW_MT_CACHE_SIZE);
+  sj_ro_mt_epoch_bump(&g_es_r12_mt_epoch, g_es_r12_mt_gen, SJ_PW_MT_CACHE_SIZE);
+  if (++g_r12_api_mt_epoch == 0u) {
+    g_r12_api_mt_epoch = 1u;
+    g_pw_r12_api_last_epoch = 0u;
+    g_ew_r12_api_last_epoch = 0u;
+    g_es_r12_api_last_epoch = 0u;
+  }
 #endif
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_DIRECT_CFUNC)
-  memset(g_ps_ro_mt_states, 0, sizeof(g_ps_ro_mt_states));
-  memset(g_pw_ro_batch_mt_states, 0, sizeof(g_pw_ro_batch_mt_states));
+#if defined(STARVEJIT_OPT_UNIT_TEST) || defined(STARVEJIT_HAS_DIRECT_CFUNC)
+  sj_ro_mt_epoch_bump(&g_ps_ro_mt_epoch, g_ps_ro_mt_gen, SJ_PS_RO_MT_CACHE_SIZE);
+  sj_ro_mt_epoch_bump(&g_pw_ro_batch_mt_epoch, g_pw_ro_batch_mt_gen, SJ_PS_RO_MT_CACHE_SIZE);
 #endif
+}
+
+static void sj_flush_batch_invalidate_lua(void)
+{
+  /* Opt 71B: Lua execution inside flush may move/spawn/disconnect players! */
+  g_flush_client_snap.valid = 0;
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
+  /* 2A-05: Clear EntityScript/global verification caches on cold Lua execution so
+     mod monkey-patches to EntityScript.PushEvent / OnEntityWake / OnEntitySleep
+     are observed immediately on the next check (zero cost on skipped entities). */
+  g_es_verified_ok = 0;
+  g_ew_verified_ok = 0;
+#endif
+  if (g_opt_empu_v2) {
+    /* Opt 51A + A-01/A-02 + 2A-05: Clear ew_verified/es_verified (re-verifies full
+       EntityScript method pointers on next check), mark pw_recheck, clear ents_verified,
+       and invalidate all component MT caches in O(1) via epoch bumps (zero memset!). */
+    if (g_flush_wake_batch) {
+      g_flush_wake_batch->ew_verified = 0;
+      g_flush_wake_batch->ew_recheck = 0;
+      g_flush_wake_batch->es_verified = 0;
+      g_flush_wake_batch->es_recheck = 0;
+      g_flush_wake_batch->pw_recheck = 1;
+      g_flush_wake_batch->ents_verified = 0;
+    }
+    sj_pw_mt_cache_invalidate_global();
+    return;
+  }
+  if (g_flush_wake_batch) {
+    g_flush_wake_batch->ew_verified = 0;
+    g_flush_wake_batch->ew_recheck = 0;
+    g_flush_wake_batch->pw_verified = 0;
+    g_flush_wake_batch->pw_recheck = 0;
+    g_flush_wake_batch->es_verified = 0;
+    g_flush_wake_batch->es_recheck = 0;
+    g_flush_wake_batch->ents_verified = 0;
+  }
+  sj_pw_mt_cache_invalidate_global();
 }
 
 /* =========================================================================
@@ -28537,7 +28754,7 @@ SJ_OPT_API int sj_wake_should_predefer_heavy(int fifo_active, int sim_playing,
   return 1;
 }
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_TABLE_HELPERS)
+#if defined(STARVEJIT_HAS_TABLE_HELPERS)
 
 static lua_State  *g_pw_L = NULL;
 static const void *g_pw_stock_fn_ptr = NULL;
@@ -28584,10 +28801,16 @@ static int sj_pw_check_components_cached(lua_State *L, int ents_idx,
 
 #ifdef STARVEJIT_HAS_R12_TABLE_HELPERS
   if (g_opt_empu_v2) {
+    int in_batch = (g_flush_wake_batch != NULL) ? 1 : 0;
+    if (in_batch)
+      sj_r12_api_mt_sync_epoch(g_pw_r12_mt_states, sizeof(g_pw_r12_mt_states),
+                               &g_pw_r12_api_last_epoch);
     return starvejit_check_components_no_field(
         L, ents_idx, guid, "OnPhysicsWake", 13u,
         g_pw_class_idx_ptr,
-        g_pw_r12_mt_ptrs, g_pw_r12_mt_states, SJ_PW_MT_CACHE_SIZE - 1u);
+        in_batch ? g_pw_r12_mt_ptrs : NULL,
+        in_batch ? g_pw_r12_mt_states : NULL,
+        SJ_PW_MT_CACHE_SIZE - 1u);
   }
 #endif
 
@@ -28609,6 +28832,12 @@ static int sj_pw_check_components_cached(lua_State *L, int ents_idx,
   lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_comps_ref);
   lua_rawget(L, -2);
   if (lua_isnil(L, -1)) {
+    /* 2A-03: Cold missing raw inst.components — if inst has a metatable,
+       inst.components could be inherited via __index; bail to fallback. */
+    if (lua_getmetatable(L, -2)) {
+      lua_settop(L, top);
+      return -1;
+    }
     lua_settop(L, top);
     return 1;
   }
@@ -28637,10 +28866,13 @@ static int sj_pw_check_components_cached(lua_State *L, int ents_idx,
     if (lua_getmetatable(L, comp_idx)) {
       int mt_idx = lua_gettop(L);
       const void *mt_ptr = lua_topointer(L, mt_idx);
-      uint8_t st = sj_pw_mt_cache_lookup(&g_pw_mt_cache, mt_ptr);
+      /* 2A-01: Legacy g_opt_empu_v2==0 path must only use g_pw_mt_cache inside
+         FlushPendingEntities; out-of-batch passes NULL (zero stale cross-tick cache). */
+      SjPwMtCache *mc = g_flush_wake_batch ? &g_pw_mt_cache : NULL;
+      uint8_t st = sj_pw_mt_cache_lookup(mc, mt_ptr);
       if (st == 0u) {
-        /* Classify component metatable ONCE per flush epoch. */
-        st = 3u;
+        /* Classify component metatable ONCE per flush epoch (canonical P0-3 encoding). */
+        st = SJ_COMP_MT_UNSAFE;
         if (lua_istable(L, mt_idx)) {
           lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_index_ref);
           lua_rawget(L, mt_idx);
@@ -28648,31 +28880,47 @@ static int sj_pw_check_components_cached(lua_State *L, int ents_idx,
             lua_pop(L, 1);
             lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_onpw_ref);
             lua_rawget(L, mt_idx);
-            st = lua_isnil(L, -1) ? 1u : 3u;
+            st = lua_isnil(L, -1) ? SJ_COMP_MT_SAFE : SJ_COMP_MT_UNSAFE;
             lua_pop(L, 1);
+            /* 2A-04: Self-indexing mt (mt.__index == mt) can still inherit via
+               getmetatable(mt).__index (cold cache-miss only). */
+            if (st == SJ_COMP_MT_SAFE && lua_getmetatable(L, mt_idx)) {
+              lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_index_ref);
+              lua_rawget(L, -2);
+              if (!lua_isnil(L, -1))
+                st = SJ_COMP_MT_UNSAFE;
+              lua_pop(L, 2);
+            }
           } else if (class_idx != 0 && lua_rawequal(L, -1, class_idx)) {
             lua_pop(L, 1);
             lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_onpw_ref);
             lua_rawget(L, mt_idx);
-            st = lua_isnil(L, -1) ? 2u : 3u;
+            st = lua_isnil(L, -1) ? SJ_COMP_MT_PROP : SJ_COMP_MT_UNSAFE;
             lua_pop(L, 1);
+            if (st == SJ_COMP_MT_PROP && lua_getmetatable(L, mt_idx)) {
+              lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_index_ref);
+              lua_rawget(L, -2);
+              if (!lua_isnil(L, -1))
+                st = SJ_COMP_MT_UNSAFE;
+              lua_pop(L, 2);
+            }
           } else if (lua_isnil(L, -1)) {
             lua_pop(L, 1);
-            st = 1u;
+            st = SJ_COMP_MT_SAFE;
           } else {
             lua_pop(L, 1);
           }
         }
-        sj_pw_mt_cache_store(&g_pw_mt_cache, mt_ptr, st);
+        sj_pw_mt_cache_store(mc, mt_ptr, st);
       }
       lua_pop(L, 1); /* pop mt */
 
-      if (st == 3u) {
+      if (st == SJ_COMP_MT_UNSAFE) {
         lua_settop(L, top);
         return 0;
       }
-      if (st == 2u) {
-        /* class.lua property store: verify comp._ has no OnPhysicsWake. */
+      if (st == SJ_COMP_MT_PROP) {
+        /* class.lua property store: verify comp._ is a table and has no OnPhysicsWake (A-16). */
         lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_under_ref);
         lua_rawget(L, comp_idx);
         if (lua_istable(L, -1)) {
@@ -28687,7 +28935,7 @@ static int sj_pw_check_components_cached(lua_State *L, int ents_idx,
             return 0;
           }
           lua_pop(L, 1);
-        } else if (!lua_isnil(L, -1)) {
+        } else {
           lua_settop(L, top);
           return 0;
         }
@@ -28699,29 +28947,6 @@ static int sj_pw_check_components_cached(lua_State *L, int ents_idx,
 
   lua_settop(L, top);
   return 1;
-}
-
-static void sj_flush_batch_invalidate_lua(void)
-{
-  /* Opt 71B: Lua execution inside flush may move/spawn/disconnect players! */
-  g_flush_client_snap.valid = 0;
-  if (g_opt_empu_v2) {
-    /* Opt 51A: Do NOT blindly wipe component MT caches or Ents ref on every
-       exempt entity wake (e.g. firefx). Mark cheap pointer re-verify instead! */
-    if (g_flush_wake_batch) {
-      g_flush_wake_batch->ew_recheck = 1;
-      g_flush_wake_batch->pw_recheck = 1;
-      g_flush_wake_batch->es_recheck = 1;
-    }
-    return;
-  }
-  if (g_flush_wake_batch) {
-    g_flush_wake_batch->ew_verified = 0;
-    g_flush_wake_batch->pw_verified = 0;
-    g_flush_wake_batch->es_verified = 0;
-    g_flush_wake_batch->ents_verified = 0;
-  }
-  sj_pw_mt_cache_invalidate_global();
 }
 
 /* Push _G.Ents onto L's stack (using per-FlushPendingEntities cached ref when
@@ -28796,7 +29021,7 @@ static void sj_pw_discover_class_index(lua_State *L, int ents_idx, uint32_t guid
         memset(&ar, 0, sizeof(ar));
         lua_pushvalue(L, -1);
         if (lua_getinfo(L, ">S", &ar) &&
-            ar.source && strstr(ar.source, "class.lua") != NULL &&
+            sj_source_is_stock_script(ar.source, "scripts/class.lua") &&
             ar.linedefined == 28) {
           if (g_pw_class_idx_ref != LUA_NOREF)
             luaL_unref(L, LUA_REGISTRYINDEX, g_pw_class_idx_ref);
@@ -28839,15 +29064,19 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
   guid = *(const uint32_t *)(ent + 0x08);
 
 #ifdef STARVEJIT_HAS_DIRECT_CFUNC
-  /* Opt 71B: Zero-Lua-API OnPhysicsWake skip using already-pinned g_pw_ro_*
-     pointers + dedicated batch MT cache (eliminates ~16,000 Lua C-API calls
-     during Spawn EMPU!). */
+  /* Opt 71B + A-01: Zero-Lua-API OnPhysicsWake skip using already-pinned g_pw_ro_*
+     pointers + batch-scoped O(1) epoch-tagged MT cache (outside FlushPendingEntities
+     pass NULL to never use stale batch MT entries across ticks). */
   if (g_opt_empu_phase_a_r28 && g_pw_ro_L == L && g_pw_ro_ents != NULL &&
       g_pw_ro_stock_fn != NULL && g_pw_ro_class_idx != NULL &&
       (!b || (b->L == (void *)L && b->pw_verified > 0 && !b->pw_recheck))) {
+    int in_batch = (b != NULL) ? 1 : 0;
     if (sj_phys_can_skip_cb_readonly(p, g_pw_ro_str_onpw, g_pw_ro_stock_fn,
-                                     0, g_pw_ro_batch_mt_ptrs,
-                                     g_pw_ro_batch_mt_states)) {
+                                     0,
+                                     in_batch ? g_pw_ro_batch_mt_ptrs : NULL,
+                                     in_batch ? g_pw_ro_batch_mt_states : NULL,
+                                     in_batch ? g_pw_ro_batch_mt_gen : NULL,
+                                     g_pw_ro_batch_mt_epoch)) {
       if (__builtin_expect(pw_t0 != 0, 0)) {
         g_prof_empu.ns_pw_skip += sj_prof_now_ns() - pw_t0;
         g_prof_empu.pw_skip++;
@@ -28858,7 +29087,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
 #endif
 
   if (luaSJ_in_jit(L))
-    return 0; /* STARVEJIT-31: never touch Lua C API while jit_base != NULL */
+    goto run_lua; /* STARVEJIT-31: never touch Lua C API while jit_base != NULL */
 
   top = lua_gettop(L);
 
@@ -28899,7 +29128,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
      wiping the component MT cache unless _G.OnPhysicsWake actually changed. */
   if (b && b->L == (void *)L && b->pw_verified != 0) {
     if (b->pw_verified < 0)
-      return 0;
+      goto run_lua;
     if (b->pw_recheck) {
       lua_getfield(L, LUA_GLOBALSINDEX, "OnPhysicsWake");
       {
@@ -28907,9 +29136,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
         lua_pop(L, 1);
         if (!g_pw_stock_fn_ptr || fn_ptr != g_pw_stock_fn_ptr) {
           b->pw_verified = -1;
-          b->ents_verified = 0;
-          sj_pw_mt_cache_invalidate_global();
-          return 0;
+          goto run_lua;
         }
       }
       b->pw_recheck = 0;
@@ -28919,7 +29146,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
     if (!lua_isfunction(L, -1)) {
       lua_settop(L, top);
       if (b) { b->L = (void *)L; b->pw_verified = -1; }
-      return 0;
+      goto run_lua;
     }
     {
       const void *fn_ptr = lua_topointer(L, -1);
@@ -28927,10 +29154,10 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
         lua_Debug ar;
         memset(&ar, 0, sizeof(ar));
         if (!lua_getinfo(L, ">S", &ar) ||
-            !ar.source || strstr(ar.source, "mainfunctions.lua") == NULL) {
+            !sj_source_is_stock_script(ar.source, "scripts/mainfunctions.lua")) {
           lua_settop(L, top);
           if (b) { b->L = (void *)L; b->pw_verified = -1; }
-          return 0;
+          goto run_lua;
         }
         g_pw_stock_fn_ptr = fn_ptr;
       } else {
@@ -28938,7 +29165,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
         if (fn_ptr != g_pw_stock_fn_ptr) {
           lua_settop(L, top);
           if (b) { b->L = (void *)L; b->pw_verified = -1; }
-          return 0;
+          goto run_lua;
         }
       }
     }
@@ -28947,7 +29174,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
 
   if (!sj_flush_push_ents(L)) {
     lua_settop(L, top);
-    return 0;
+    goto run_lua;
   }
   ents_idx = lua_gettop(L);
 
@@ -28977,7 +29204,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
         lua_Debug ar_ps;
         memset(&ar_ps, 0, sizeof(ar_ps));
         if (lua_getinfo(L, ">S", &ar_ps) &&
-            ar_ps.source && strstr(ar_ps.source, "mainfunctions.lua") != NULL) {
+            sj_source_is_stock_script(ar_ps.source, "scripts/mainfunctions.lua")) {
           g_ps_ro_stock_fn = ps_fn;
         }
       } else {
@@ -29047,10 +29274,13 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
   }
   if (rc <= 0)
     return 1;
+run_lua:
+  g_pw_lua_ran_seq++;
   sj_flush_batch_invalidate_lua();
   return 0;
 }
 
+#ifndef STARVEJIT_OPT_UNIT_TEST
 static int install_opt_phys_wake_skip(void)
 {
   /* Exact 27 bytes at 0x1295c8..0x1295e2 in cPhysicsComponent::UpdateActiveState */
@@ -29110,8 +29340,12 @@ static int install_opt_phys_wake_skip(void)
   stub[51] = 0xe9;
   memcpy(stub + 52, &r32_cont, sizeof(r32_cont));
 
-  return opt_patch_mid_jmp(DST_OFF_PHYS_WAKE_SITE, p_wake, sizeof(p_wake),
-                           stub, 11, "phys_wake_skip");
+  if (opt_patch_mid_jmp(DST_OFF_PHYS_WAKE_SITE, p_wake, sizeof(p_wake),
+                        stub, 11, "phys_wake_skip")) {
+    g_phys_wake_skip_installed = 1;
+    return 1;
+  }
+  return 0;
 }
 
 #else
@@ -29121,7 +29355,16 @@ static int install_opt_phys_wake_skip(void)
   return 0;
 }
 
-#endif /* !STARVEJIT_OPT_UNIT_TEST && STARVEJIT_HAS_TABLE_HELPERS */
+#endif /* !STARVEJIT_OPT_UNIT_TEST */
+
+#else
+
+static int install_opt_phys_wake_skip(void)
+{
+  return 0;
+}
+
+#endif /* STARVEJIT_HAS_TABLE_HELPERS */
 
 /* =========================================================================
 ** Opt 20C: Lua-Only OnEntityWake FIFO Burst Pacing (64/60Hz frame + exempt)
@@ -29526,7 +29769,7 @@ SJ_OPT_API int sj_wake_skip_clear_pending_decide(int stock_ok, int mt_no_newinde
           has_ev == 0 && comps_no_wake == 1) ? 1 : 0;
 }
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_OPT_UNIT_TEST) || defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
 enum {
   SJ_WKK_SG = 0,
   SJ_WKK_BRAIN,
@@ -29547,6 +29790,8 @@ enum {
   SJ_WKK_COMPONENTS,
   SJ_WKK_INDEX,
   SJ_WKK_UNDER,
+  SJ_WKK_ENTITYSCRIPT,
+  SJ_WKK_NEWINDEX,
   SJ_WKK_COUNT
 };
 
@@ -29563,7 +29808,7 @@ static void sj_wk_keys_ensure(lua_State *L)
     "PushEvent", "PushEvent_Internal",
     "_EnableBrain_Internal", "_DisableBrain_Internal", "IsInLimbo",
     "event_listeners", "entitywake", "entitysleep",
-    "components", "__index", "_"
+    "components", "__index", "_", "EntityScript", "__newindex"
   };
   int i;
   if (L != g_wk_keys_L) {
@@ -29588,64 +29833,98 @@ static int sj_wk_check_comp_no_method_gctab(const GCtab *comp,
                                             const GCstr *s_method,
                                             const void *class_idx_ptr,
                                             const void **mt_ptrs,
-                                            uint8_t *mt_states)
+                                            uint8_t *mt_states,
+                                            uint32_t *mt_gen,
+                                            uint32_t epoch)
 {
   const GCstr *s_idx   = g_wk_key_gstrs[SJ_WKK_INDEX];
   const GCstr *s_under = g_wk_key_gstrs[SJ_WKK_UNDER];
   const GCtab *mt;
   cTValue *v;
-  uint32_t slot;
+  uint32_t slot = 0u;
   uint8_t st;
+  int use_cache = (mt_ptrs != NULL && mt_states != NULL && mt_gen != NULL);
 
   /* 1. Direct raw field on component instance. */
   v = sj_lj_tab_getstr_fast(comp, s_method);
   if (v && !tvisnil(v))
     return 0;
 
-  /* 2. Check metatable (with 256-slot per-flush MT cache). */
+  /* 2. Check metatable (with 256-slot epoch-tagged per-flush MT cache). */
   mt = tabref(comp->metatable);
   if (!mt)
     return 1;
 
-  slot = (uint32_t)((((uintptr_t)mt >> 4) ^ ((uintptr_t)mt >> 12)) &
-                    (SJ_PW_MT_CACHE_SIZE - 1u));
-  if (mt_ptrs[slot] == (const void *)mt && mt_states[slot] != 0u) {
-    st = mt_states[slot];
-    if (st == 1u) return 1;
-    if (st == 2u) return 0;
-    /* st == 3u: property class (__index == class_idx_ptr); check raw comp._[method]. */
-    v = sj_lj_tab_getstr_fast(comp, s_under);
-    if (v && tvistab(v)) {
-      const GCtab *u = tabV(v);
-      if (tabref(u->metatable) != NULL) return 0;
-      v = sj_lj_tab_getstr_fast(u, s_method);
-      if (v && !tvisnil(v)) return 0;
+  if (use_cache) {
+    slot = (uint32_t)((((uintptr_t)mt >> 4) ^ ((uintptr_t)mt >> 12)) &
+                      (SJ_PW_MT_CACHE_SIZE - 1u));
+    if (mt_gen[slot] == epoch && mt_ptrs[slot] == (const void *)mt && mt_states[slot] != 0u) {
+      st = mt_states[slot];
+      if (st == SJ_COMP_MT_SAFE) return 1;
+      if (st == SJ_COMP_MT_UNSAFE) return 0;
+      /* st == SJ_COMP_MT_PROP: property class (__index == class_idx_ptr);
+         verify comp._ is a table (A-16) and lacks s_method. */
+      if (!s_under) return 0;
+      v = sj_lj_tab_getstr_fast(comp, s_under);
+      if (!v || !tvistab(v)) return 0;
+      {
+        const GCtab *u = tabV(v);
+        if (tabref(u->metatable) != NULL) return 0;
+        v = sj_lj_tab_getstr_fast(u, s_method);
+        if (v && !tvisnil(v)) return 0;
+      }
+      return 1;
     }
-    return 1;
   }
 
-  /* Slow MT inspection (once per component class per FlushPendingEntities). */
+  /* Slow MT inspection (once per component class per FlushPendingEntities epoch). */
+  if (!s_idx)
+    return 0;
   {
     const GCtab *cur_mt = mt;
     int depth;
     for (depth = 0; depth < 8 && cur_mt != NULL; depth++) {
       cTValue *idx_tv = sj_lj_tab_getstr_fast(cur_mt, s_idx);
       if (!idx_tv || tvisnil(idx_tv)) {
-        mt_ptrs[slot] = (const void *)mt;
-        mt_states[slot] = 1u;
+        if (use_cache) {
+          mt_ptrs[slot] = (const void *)mt;
+          mt_states[slot] = SJ_COMP_MT_SAFE;
+          mt_gen[slot] = epoch;
+        }
         return 1;
       }
       if (tvistab(idx_tv)) {
         const GCtab *it = tabV(idx_tv);
         cTValue *mv = sj_lj_tab_getstr_fast(it, s_method);
         if (mv && !tvisnil(mv)) {
-          mt_ptrs[slot] = (const void *)mt;
-          mt_states[slot] = 2u;
+          if (use_cache) {
+            mt_ptrs[slot] = (const void *)mt;
+            mt_states[slot] = SJ_COMP_MT_UNSAFE;
+            mt_gen[slot] = epoch;
+          }
           return 0;
         }
         if (it == cur_mt) {
-          mt_ptrs[slot] = (const void *)mt;
-          mt_states[slot] = 1u;
+          /* 2A-04: Self-indexing mt (mt.__index == mt) can still inherit via
+             getmetatable(mt).__index (mirroring vm/src/lj_api.c:2381-2386,
+             cold cache-miss path only; zero cache-hit cost!). */
+          const GCtab *mtmt = tabref(cur_mt->metatable);
+          if (mtmt) {
+            cTValue *midx = sj_lj_tab_getstr_fast(mtmt, s_idx);
+            if (midx && !tvisnil(midx)) {
+              if (use_cache) {
+                mt_ptrs[slot] = (const void *)mt;
+                mt_states[slot] = SJ_COMP_MT_UNSAFE;
+                mt_gen[slot] = epoch;
+              }
+              return 0;
+            }
+          }
+          if (use_cache) {
+            mt_ptrs[slot] = (const void *)mt;
+            mt_states[slot] = SJ_COMP_MT_SAFE;
+            mt_gen[slot] = epoch;
+          }
           return 1;
         }
         cur_mt = tabref(it->metatable);
@@ -29655,14 +29934,36 @@ static int sj_wk_check_comp_no_method_gctab(const GCtab *comp,
           (const void *)funcV(idx_tv) == class_idx_ptr) {
         cTValue *mv = sj_lj_tab_getstr_fast(cur_mt, s_method);
         if (mv && !tvisnil(mv)) {
-          mt_ptrs[slot] = (const void *)mt;
-          mt_states[slot] = 2u;
+          if (use_cache) {
+            mt_ptrs[slot] = (const void *)mt;
+            mt_states[slot] = SJ_COMP_MT_UNSAFE;
+            mt_gen[slot] = epoch;
+          }
           return 0;
         }
-        mt_ptrs[slot] = (const void *)mt;
-        mt_states[slot] = 3u;
+        {
+          const GCtab *mtmt = tabref(cur_mt->metatable);
+          if (mtmt) {
+            cTValue *midx = sj_lj_tab_getstr_fast(mtmt, s_idx);
+            if (midx && !tvisnil(midx)) {
+              if (use_cache) {
+                mt_ptrs[slot] = (const void *)mt;
+                mt_states[slot] = SJ_COMP_MT_UNSAFE;
+                mt_gen[slot] = epoch;
+              }
+              return 0;
+            }
+          }
+        }
+        if (use_cache) {
+          mt_ptrs[slot] = (const void *)mt;
+          mt_states[slot] = SJ_COMP_MT_PROP;
+          mt_gen[slot] = epoch;
+        }
+        if (!s_under) return 0;
         v = sj_lj_tab_getstr_fast(comp, s_under);
-        if (v && tvistab(v)) {
+        if (!v || !tvistab(v)) return 0;
+        {
           const GCtab *u = tabV(v);
           if (tabref(u->metatable) != NULL) return 0;
           v = sj_lj_tab_getstr_fast(u, s_method);
@@ -29671,13 +29972,19 @@ static int sj_wk_check_comp_no_method_gctab(const GCtab *comp,
         return 1;
       }
       /* Unknown __index function/type -> indeterminate (run Lua). */
-      mt_ptrs[slot] = (const void *)mt;
-      mt_states[slot] = 2u;
+      if (use_cache) {
+        mt_ptrs[slot] = (const void *)mt;
+        mt_states[slot] = SJ_COMP_MT_UNSAFE;
+        mt_gen[slot] = epoch;
+      }
       return 0;
     }
   }
-  mt_ptrs[slot] = (const void *)mt;
-  mt_states[slot] = 2u;
+  if (use_cache) {
+    mt_ptrs[slot] = (const void *)mt;
+    mt_states[slot] = SJ_COMP_MT_UNSAFE;
+    mt_gen[slot] = epoch;
+  }
   return 0;
 }
 
@@ -29685,7 +29992,9 @@ static int sj_wk_check_components_table_gctab(const GCtab *comps,
                                               const GCstr *s_method,
                                               const void *class_idx_ptr,
                                               const void **mt_ptrs,
-                                              uint8_t *mt_states)
+                                              uint8_t *mt_states,
+                                              uint32_t *mt_gen,
+                                              uint32_t epoch)
 {
   uint32_t i, asz, hm;
   if (!comps)
@@ -29701,7 +30010,8 @@ static int sj_wk_check_components_table_gctab(const GCtab *comps,
       if (tvisnil(&slots[i])) continue;
       if (!tvistab(&slots[i])) return 0;
       if (!sj_wk_check_comp_no_method_gctab(tabV(&slots[i]), s_method,
-                                            class_idx_ptr, mt_ptrs, mt_states))
+                                            class_idx_ptr, mt_ptrs, mt_states,
+                                            mt_gen, epoch))
         return 0;
     }
     return 1;
@@ -29714,7 +30024,8 @@ static int sj_wk_check_components_table_gctab(const GCtab *comps,
       if (tvisnil(&arr[i])) continue;
       if (!tvistab(&arr[i])) return 0;
       if (!sj_wk_check_comp_no_method_gctab(tabV(&arr[i]), s_method,
-                                            class_idx_ptr, mt_ptrs, mt_states))
+                                            class_idx_ptr, mt_ptrs, mt_states,
+                                            mt_gen, epoch))
         return 0;
     }
   }
@@ -29725,13 +30036,16 @@ static int sj_wk_check_components_table_gctab(const GCtab *comps,
       if (tvisnil(&nd[i].val)) continue;
       if (!tvistab(&nd[i].val)) return 0;
       if (!sj_wk_check_comp_no_method_gctab(tabV(&nd[i].val), s_method,
-                                            class_idx_ptr, mt_ptrs, mt_states))
+                                            class_idx_ptr, mt_ptrs, mt_states,
+                                            mt_gen, epoch))
         return 0;
     }
   }
   return 1;
 }
+#endif /* STARVEJIT_OPT_UNIT_TEST || STARVEJIT_HAS_ENTITY_SKIP_PROBES */
 
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
 static const GCtab *sj_flush_get_ents_gctab(lua_State *L)
 {
   SjFlushWakeBatch *b = g_flush_wake_batch;
@@ -29749,7 +30063,7 @@ static const GCtab *sj_flush_get_ents_gctab(lua_State *L)
 }
 #endif
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
 static lua_State    *g_es_stock_L = NULL;
 static global_State *g_es_stock_g = NULL;
 static const void   *g_es_stock_sleep_fn = NULL;
@@ -29757,8 +30071,6 @@ static const void   *g_es_stock_push_ev_fn = NULL;
 static const void   *g_es_stock_push_ev_int_fn = NULL;
 static const void   *g_es_stock_disable_brain_fn = NULL;
 static const void   *g_es_stock_es_mt = NULL;
-static int           g_es_verified_ok = 0; /* 0=unverified, 1=stock ok, -1=custom */
-static int           g_ew_verified_ok = 0; /* Opt 71B: separate wake verifier flag */
 static const GCtab  *g_es_g_tab = NULL;
 static const GCstr  *g_es_on_sleep_str = NULL;
 static int           g_es_on_sleep_ref = LUA_NOREF;
@@ -29783,7 +30095,7 @@ static int sj_verify_stock_entity_sleep(lua_State *L)
   }
 
   lua_getfield(L, LUA_GLOBALSINDEX, "OnEntitySleep");
-  if (!sj_verify_fn_source(L, -1, "mainfunctions.lua", &g_es_stock_sleep_fn))
+  if (!sj_verify_fn_source(L, -1, "scripts/mainfunctions.lua", &g_es_stock_sleep_fn))
     goto done;
 
   lua_getfield(L, LUA_GLOBALSINDEX, "EntityScript");
@@ -29804,17 +30116,17 @@ static int sj_verify_stock_entity_sleep(lua_State *L)
   lua_pop(L, 1);
 
   lua_getfield(L, -1, "PushEvent");
-  if (!sj_verify_fn_source(L, -1, "entityscript.lua", &g_es_stock_push_ev_fn))
+  if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_es_stock_push_ev_fn))
     goto done;
   lua_pop(L, 1);
 
   lua_getfield(L, -1, "PushEvent_Internal");
-  if (!sj_verify_fn_source(L, -1, "entityscript.lua", &g_es_stock_push_ev_int_fn))
+  if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_es_stock_push_ev_int_fn))
     goto done;
   lua_pop(L, 1);
 
   lua_getfield(L, -1, "_DisableBrain_Internal");
-  if (!sj_verify_fn_source(L, -1, "entityscript.lua", &g_es_stock_disable_brain_fn))
+  if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_es_stock_disable_brain_fn))
     goto done;
 
   sj_wk_keys_ensure(L);
@@ -29851,29 +30163,49 @@ static int sj_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid)
     if (b->es_verified < 0)
       return 0;
     if (b->es_recheck) {
-      lua_getfield(L, LUA_GLOBALSINDEX, "OnEntitySleep");
-      {
-        const void *fn_ptr = lua_isfunction(L, -1) ? lua_topointer(L, -1) : NULL;
-        lua_pop(L, 1);
-        if (!g_es_stock_sleep_fn || fn_ptr != g_es_stock_sleep_fn) {
-          b->es_verified = -1;
-          b->ents_verified = 0;
-          sj_pw_mt_cache_invalidate_global();
-          return 0;
-        }
+      /* 2A-05: Re-verify EntityScript methods as well as _G.OnEntitySleep. */
+      if (!sj_verify_stock_entity_sleep(L)) {
+        b->es_verified = -1;
+        b->ents_verified = 0;
+        sj_pw_mt_cache_invalidate_global();
+        return 0;
       }
       b->es_recheck = 0;
     }
   } else if (g_opt_sleep_findents_r26 && !b && G(L) == g_es_stock_g &&
              g_es_verified_ok != 0) {
-    /* Opt 69D-1: O(1) verification cache for out-of-batch sleeps (e.g. SetParent(nil)),
-       replacing 6x lua_getfield + 4x lua_getinfo with a single GCtab probe! */
+    /* Opt 69D-1 + 2A-05: O(1) GCtab verification cache for out-of-batch sleeps
+       (e.g. SetParent(nil)) checking BOTH _G.OnEntitySleep AND EntityScript methods
+       with zero Lua C-API calls or lua_getinfo. */
     if (g_es_verified_ok < 0)
       return 0;
-    if (g_es_g_tab && g_es_on_sleep_str && g_es_stock_sleep_fn) {
+    if (g_es_g_tab && g_es_on_sleep_str && g_es_stock_sleep_fn &&
+        g_es_stock_es_mt && g_wk_keys_ready && g_wk_keys_L == L) {
+      int fast_ok = 0;
       cTValue *fv = sj_lj_tab_getstr_fast(g_es_g_tab, g_es_on_sleep_str);
-      if (!fv || !tvisfunc(fv) || (const void *)funcV(fv) != g_es_stock_sleep_fn) {
-        g_es_verified_ok = -1;
+      if (fv && tvisfunc(fv) && (const void *)funcV(fv) == g_es_stock_sleep_fn) {
+        cTValue *esv = sj_lj_tab_getstr_fast(g_es_g_tab, g_wk_key_gstrs[SJ_WKK_ENTITYSCRIPT]);
+        if (esv && tvistab(esv) && (const void *)tabV(esv) == g_es_stock_es_mt) {
+          const GCtab *es = tabV(esv);
+          const GCtab *es_mt = tabref(es->metatable);
+          cTValue *es_midx = es_mt ? sj_lj_tab_getstr_fast(es_mt, g_wk_key_gstrs[SJ_WKK_INDEX]) : NULL;
+          if (!es_midx || tvisnil(es_midx)) {
+            cTValue *v_ni = sj_lj_tab_getstr_fast(es, g_wk_key_gstrs[SJ_WKK_NEWINDEX]);
+            cTValue *v_os = sj_lj_tab_getstr_fast(es, g_wk_key_gstrs[SJ_WKK_ON_SLEEP]);
+            cTValue *v_pe = sj_lj_tab_getstr_fast(es, g_wk_key_gstrs[SJ_WKK_PUSH_EV]);
+            cTValue *v_pi = sj_lj_tab_getstr_fast(es, g_wk_key_gstrs[SJ_WKK_PUSH_EV_INT]);
+            cTValue *v_db = sj_lj_tab_getstr_fast(es, g_wk_key_gstrs[SJ_WKK_DIS_BRAIN]);
+            if ((!v_ni || tvisnil(v_ni)) &&
+                (!v_os || tvisnil(v_os)) &&
+                v_pe && tvisfunc(v_pe) && (const void *)funcV(v_pe) == g_es_stock_push_ev_fn &&
+                v_pi && tvisfunc(v_pi) && (const void *)funcV(v_pi) == g_es_stock_push_ev_int_fn &&
+                v_db && tvisfunc(v_db) && (const void *)funcV(v_db) == g_es_stock_disable_brain_fn) {
+              fast_ok = 1;
+            }
+          }
+        }
+      }
+      if (!fast_ok && !sj_verify_stock_entity_sleep(L)) {
         sj_pw_mt_cache_invalidate_global();
         return 0;
       }
@@ -29924,8 +30256,10 @@ static int sj_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid)
           }
           if (!has_any && !has_ev) {
             tv = sj_lj_tab_getstr_fast(inst, g_wk_key_gstrs[SJ_WKK_COMPONENTS]);
-            if (!tv || !tvistruecond(tv)) {
-              no_sleep = 1;
+            if (!tv || tvisnil(tv)) {
+              /* 2A-03: Cold missing raw inst.components — bail if inst has metatable. */
+              if (tabref(inst->metatable) == NULL)
+                no_sleep = 1;
             } else if (tvistab(tv)) {
               const GCtab *comps = tabV(tv);
               if (tabref(comps->metatable) == NULL && sj_lj_tab_is_empty_fast(comps)) {
@@ -29949,7 +30283,10 @@ static int sj_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid)
                 }
                 no_sleep = sj_wk_check_components_table_gctab(
                     comps, g_wk_key_gstrs[SJ_WKK_ON_SLEEP], g_pw_class_idx_ptr,
-                    g_es_r12_mt_ptrs, g_es_r12_mt_states);
+                    b ? g_es_r12_mt_ptrs : NULL,
+                    b ? g_es_r12_mt_states : NULL,
+                    b ? g_es_r12_mt_gen : NULL,
+                    g_es_r12_mt_epoch);
               }
             }
           }
@@ -29991,10 +30328,15 @@ static int sj_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid)
         }
         if (!g_pw_class_idx_found)
           sj_pw_discover_class_index(L, ents_idx, guid);
+        if (b)
+          sj_r12_api_mt_sync_epoch(g_es_r12_mt_states, sizeof(g_es_r12_mt_states),
+                                   &g_es_r12_api_last_epoch);
         no_sleep = starvejit_check_components_no_field(
             L, ents_idx, guid, "OnEntitySleep", 13u,
             g_pw_class_idx_ptr,
-            g_es_r12_mt_ptrs, g_es_r12_mt_states, SJ_PW_MT_CACHE_SIZE - 1u);
+            b ? g_es_r12_mt_ptrs : NULL,
+            b ? g_es_r12_mt_states : NULL,
+            SJ_PW_MT_CACHE_SIZE - 1u);
         skip = sj_entity_sleep_skip_decide(1, has_any, has_ev,
                                            (no_sleep == 1) ? 1 : 0);
       }
@@ -30037,7 +30379,7 @@ SJ_OPT_API int sj_entity_wake_skip_decide(int stock_ok, int has_any_field,
 }
 #endif
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
 static lua_State  *g_ew_stock_L = NULL;
 static const void *g_ew_stock_wake_fn = NULL;
 static const void *g_ew_stock_push_ev_fn = NULL;
@@ -30062,7 +30404,7 @@ static int sj_verify_stock_entity_wake(lua_State *L)
   }
 
   lua_getfield(L, LUA_GLOBALSINDEX, "OnEntityWake");
-  if (!sj_verify_fn_source(L, -1, "mainfunctions.lua", &g_ew_stock_wake_fn))
+  if (!sj_verify_fn_source(L, -1, "scripts/mainfunctions.lua", &g_ew_stock_wake_fn))
     goto done;
 
   lua_getfield(L, LUA_GLOBALSINDEX, "EntityScript");
@@ -30084,22 +30426,22 @@ static int sj_verify_stock_entity_wake(lua_State *L)
   lua_pop(L, 1);
 
   lua_getfield(L, -1, "PushEvent");
-  if (!sj_verify_fn_source(L, -1, "entityscript.lua", &g_ew_stock_push_ev_fn))
+  if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ew_stock_push_ev_fn))
     goto done;
   lua_pop(L, 1);
 
   lua_getfield(L, -1, "PushEvent_Internal");
-  if (!sj_verify_fn_source(L, -1, "entityscript.lua", &g_ew_stock_push_ev_int_fn))
+  if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ew_stock_push_ev_int_fn))
     goto done;
   lua_pop(L, 1);
 
   lua_getfield(L, -1, "_EnableBrain_Internal");
-  if (!sj_verify_fn_source(L, -1, "entityscript.lua", &g_ew_stock_enable_brain_fn))
+  if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ew_stock_enable_brain_fn))
     goto done;
   lua_pop(L, 1);
 
   lua_getfield(L, -1, "IsInLimbo");
-  if (!sj_verify_fn_source(L, -1, "entityscript.lua", &g_ew_stock_is_in_limbo_fn))
+  if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ew_stock_is_in_limbo_fn))
     goto done;
 
   sj_wk_keys_ensure(L);
@@ -30131,16 +30473,12 @@ static int sj_try_skip_on_entity_wake(const uint8_t *sim, uint32_t guid)
     if (b->ew_verified < 0)
       return 0;
     if (b->ew_recheck) {
-      lua_getfield(L, LUA_GLOBALSINDEX, "OnEntityWake");
-      {
-        const void *fn_ptr = lua_isfunction(L, -1) ? lua_topointer(L, -1) : NULL;
-        lua_pop(L, 1);
-        if (!g_ew_stock_wake_fn || fn_ptr != g_ew_stock_wake_fn) {
-          b->ew_verified = -1;
-          b->ents_verified = 0;
-          sj_pw_mt_cache_invalidate_global();
-          return 0;
-        }
+      /* 2A-05: Re-verify EntityScript methods as well as _G.OnEntityWake. */
+      if (!sj_verify_stock_entity_wake(L)) {
+        b->ew_verified = -1;
+        b->ents_verified = 0;
+        sj_pw_mt_cache_invalidate_global();
+        return 0;
       }
       b->ew_recheck = 0;
     }
@@ -30194,8 +30532,10 @@ static int sj_try_skip_on_entity_wake(const uint8_t *sim, uint32_t guid)
           }
           if (!has_any && !has_ev) {
             tv = sj_lj_tab_getstr_fast(inst, g_wk_key_gstrs[SJ_WKK_COMPONENTS]);
-            if (!tv || !tvistruecond(tv)) {
-              no_wake = 1;
+            if (!tv || tvisnil(tv)) {
+              /* 2A-03: Cold missing raw inst.components — bail if inst has metatable. */
+              if (tabref(inst->metatable) == NULL)
+                no_wake = 1;
             } else if (tvistab(tv)) {
               const GCtab *comps = tabV(tv);
               if (tabref(comps->metatable) == NULL && sj_lj_tab_is_empty_fast(comps)) {
@@ -30220,7 +30560,10 @@ static int sj_try_skip_on_entity_wake(const uint8_t *sim, uint32_t guid)
                 }
                 no_wake = sj_wk_check_components_table_gctab(
                     comps, g_wk_key_gstrs[SJ_WKK_ON_WAKE], g_pw_class_idx_ptr,
-                    g_ew_r12_mt_ptrs, g_ew_r12_mt_states);
+                    b ? g_ew_r12_mt_ptrs : NULL,
+                    b ? g_ew_r12_mt_states : NULL,
+                    b ? g_ew_r12_mt_gen : NULL,
+                    g_ew_r12_mt_epoch);
 #endif
               }
             }
@@ -30265,10 +30608,15 @@ static int sj_try_skip_on_entity_wake(const uint8_t *sim, uint32_t guid)
           }
           if (!g_pw_class_idx_found)
             sj_pw_discover_class_index(L, ents_idx, guid);
+          if (b)
+            sj_r12_api_mt_sync_epoch(g_ew_r12_mt_states, sizeof(g_ew_r12_mt_states),
+                                     &g_ew_r12_api_last_epoch);
           no_wake = starvejit_check_components_no_field(
               L, ents_idx, guid, "OnEntityWake", 12u,
               g_pw_class_idx_ptr,
-              g_ew_r12_mt_ptrs, g_ew_r12_mt_states, SJ_PW_MT_CACHE_SIZE - 1u);
+              b ? g_ew_r12_mt_ptrs : NULL,
+              b ? g_ew_r12_mt_states : NULL,
+              SJ_PW_MT_CACHE_SIZE - 1u);
           skip = sj_entity_wake_skip_decide(1, has_any, has_ev,
                                             (no_wake == 1) ? 1 : 0);
         } else
@@ -30332,6 +30680,8 @@ static int sj_on_entity_wake_intercept(void *ent)
         int drc = sj_wake_fifo_on_wake_ex(&g_wake_fifo, sim, guid, sim_playing,
                                           is_exempt, frame_elapsed_ns,
                                           g_wake_heavy_defer_ns);
+        if (!drc)
+          sj_flush_batch_invalidate_lua();
         if (__builtin_expect(ew_t0 != 0, 0)) {
           g_prof_empu.ns_ew_skip += sj_prof_now_ns() - ew_t0;
           if (drc) g_prof_empu.ew_predefer++; else g_prof_empu.ew_lua++;
@@ -43350,6 +43700,342 @@ SJ_OPT_API uint32_t sj_dst_opt_lua_close_reset_count(void)
 {
   return g_lua_close_reset_count;
 }
+
+SJ_OPT_API size_t sj_opt_ut_pw_ro_batch_cache_len(void)
+{
+  return sizeof(g_pw_ro_batch_mt_ptrs) / sizeof(g_pw_ro_batch_mt_ptrs[0]);
+}
+
+SJ_OPT_API void sj_opt_ut_pw_ro_setup(lua_State *L, const GCtab *ents,
+                                      const void *stock_fn, const void *class_idx)
+{
+  if (!L) {
+    g_pw_ro_L = NULL;
+    g_pw_ro_ents = NULL;
+    g_pw_ro_str_ents = NULL;
+    g_pw_ro_str_onpw = NULL;
+    g_ps_ro_str_onps = NULL;
+    g_pw_ro_str_comps = NULL;
+    g_pw_ro_str_index = NULL;
+    g_pw_ro_str_under = NULL;
+    g_pw_ro_stock_fn = NULL;
+    g_ps_ro_stock_fn = NULL;
+    g_pw_ro_class_idx = NULL;
+    sj_pw_mt_cache_invalidate_global();
+    return;
+  }
+  lua_pushliteral(L, "Ents");
+  g_pw_ro_str_ents = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pushliteral(L, "OnPhysicsWake");
+  g_pw_ro_str_onpw = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pushliteral(L, "OnPhysicsSleep");
+  g_ps_ro_str_onps = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pushliteral(L, "components");
+  g_pw_ro_str_comps = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pushliteral(L, "__index");
+  g_pw_ro_str_index = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pushliteral(L, "_");
+  g_pw_ro_str_under = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  g_pw_ro_L = L;
+  g_pw_ro_ents = ents;
+  g_pw_ro_stock_fn = stock_fn;
+  g_pw_ro_class_idx = class_idx;
+  sj_pw_mt_cache_invalidate_global();
+}
+
+SJ_OPT_API int sj_opt_ut_pw_ro_comp_safe_cached(const GCtab *ct, int in_batch)
+{
+  if (in_batch) {
+    return sj_pw_ro_comp_safe_cached(ct, g_pw_ro_str_onpw,
+                                     g_pw_ro_batch_mt_ptrs,
+                                     g_pw_ro_batch_mt_states,
+                                     g_pw_ro_batch_mt_gen,
+                                     g_pw_ro_batch_mt_epoch);
+  }
+  return sj_pw_ro_comp_safe_key(ct, g_pw_ro_str_onpw);
+}
+
+SJ_OPT_API uint32_t sj_opt_ut_pw_ro_slot_for_mt(const GCtab *mt,
+                                                uint8_t *out_state,
+                                                uint32_t *out_gen,
+                                                uint32_t *out_epoch)
+{
+  uint32_t slot = (uint32_t)((((uintptr_t)mt >> 4) * 2654435761u) & (SJ_PS_RO_MT_CACHE_SIZE - 1u));
+  if (out_state) *out_state = g_pw_ro_batch_mt_states[slot];
+  if (out_gen)   *out_gen   = g_pw_ro_batch_mt_gen[slot];
+  if (out_epoch) *out_epoch = g_pw_ro_batch_mt_epoch;
+  return slot;
+}
+
+SJ_OPT_API int sj_opt_ut_phys_can_skip_wake_ro(const uint8_t *comp, int in_batch)
+{
+  return sj_phys_can_skip_cb_readonly(comp, g_pw_ro_str_onpw, g_pw_ro_stock_fn,
+                                      0,
+                                      in_batch ? g_pw_ro_batch_mt_ptrs : NULL,
+                                      in_batch ? g_pw_ro_batch_mt_states : NULL,
+                                      in_batch ? g_pw_ro_batch_mt_gen : NULL,
+                                      g_pw_ro_batch_mt_epoch);
+}
+
+SJ_OPT_API void sj_opt_ut_flush_batch_invalidate_lua(int empu_v2,
+                                                     int *ents_verified_inout,
+                                                     uint32_t *pw_epoch_out,
+                                                     uint32_t *ew_epoch_out)
+{
+  SjFlushWakeBatch batch;
+  SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+  int saved_v2 = g_opt_empu_v2;
+  memset(&batch, 0, sizeof(batch));
+  batch.ents_verified = ents_verified_inout ? *ents_verified_inout : 1;
+  g_flush_wake_batch = &batch;
+  g_opt_empu_v2 = empu_v2;
+  sj_flush_batch_invalidate_lua();
+  g_flush_wake_batch = saved_b;
+  g_opt_empu_v2 = saved_v2;
+  if (ents_verified_inout) *ents_verified_inout = batch.ents_verified;
+  if (pw_epoch_out) *pw_epoch_out = g_pw_ro_batch_mt_epoch;
+  if (ew_epoch_out) *ew_epoch_out = g_ew_r12_mt_epoch;
+}
+
+SJ_OPT_API int sj_opt_ut_wk_check_comp_ew(lua_State *L, const GCtab *comp,
+                                          const void *class_idx, int in_batch,
+                                          uint8_t *out_state)
+{
+  int rc;
+  const GCtab *mt;
+  sj_wk_keys_ensure(L);
+  rc = sj_wk_check_comp_no_method_gctab(
+      comp, g_wk_key_gstrs[SJ_WKK_ON_WAKE], class_idx,
+      in_batch ? g_ew_r12_mt_ptrs : NULL,
+      in_batch ? g_ew_r12_mt_states : NULL,
+      in_batch ? g_ew_r12_mt_gen : NULL,
+      g_ew_r12_mt_epoch);
+  if (out_state) {
+    mt = tabref(comp->metatable);
+    if (mt) {
+      uint32_t slot = (uint32_t)((((uintptr_t)mt >> 4) ^ ((uintptr_t)mt >> 12)) &
+                                 (SJ_PW_MT_CACHE_SIZE - 1u));
+      *out_state = (g_ew_r12_mt_ptrs[slot] == (const void *)mt &&
+                    g_ew_r12_mt_gen[slot] == g_ew_r12_mt_epoch)
+                       ? g_ew_r12_mt_states[slot] : 0u;
+    } else {
+      *out_state = 0u;
+    }
+  }
+  return rc;
+}
+
+SJ_OPT_API int sj_opt_ut_wk_check_components_shared_api(lua_State *L, int ents_idx,
+                                                        uint32_t guid,
+                                                        const void *class_idx,
+                                                        int clear_first)
+{
+  if (clear_first) {
+    memset(g_ew_r12_mt_ptrs, 0, sizeof(g_ew_r12_mt_ptrs));
+    memset(g_ew_r12_mt_states, 0, sizeof(g_ew_r12_mt_states));
+    memset(g_ew_r12_mt_gen, 0, sizeof(g_ew_r12_mt_gen));
+    g_ew_r12_api_last_epoch = g_r12_api_mt_epoch;
+  } else {
+    /* 2A-10: Share production lazy epoch sync helper with unit tests. */
+    sj_r12_api_mt_sync_epoch(g_ew_r12_mt_states, sizeof(g_ew_r12_mt_states),
+                             &g_ew_r12_api_last_epoch);
+  }
+  return starvejit_check_components_no_field(
+      L, ents_idx, guid, "OnEntityWake", 12u,
+      class_idx, g_ew_r12_mt_ptrs, g_ew_r12_mt_states,
+      SJ_PW_MT_CACHE_SIZE - 1u);
+}
+
+SJ_OPT_API uint8_t sj_opt_ut_ew_r12_state_for_mt(const GCtab *mt)
+{
+  uint32_t slot;
+  if (!mt) return 0u;
+  slot = (uint32_t)((((uintptr_t)mt >> 4) ^ ((uintptr_t)mt >> 12)) &
+                    (SJ_PW_MT_CACHE_SIZE - 1u));
+  if (g_ew_r12_mt_ptrs[slot] != (const void *)mt)
+    return 0u;
+  /* 2A-10: Generation-aware inspection (distinguish stale post-invalidation entries). */
+  if (g_ew_r12_mt_gen[slot] != g_ew_r12_mt_epoch &&
+      g_ew_r12_api_last_epoch != g_r12_api_mt_epoch)
+    return 0u;
+  return g_ew_r12_mt_states[slot];
+}
+
+SJ_OPT_API int sj_opt_ut_pw_check_components_cached(lua_State *L, int ents_idx,
+                                                    uint32_t guid, int class_idx,
+                                                    int empu_v2, int in_batch)
+{
+  SjFlushWakeBatch batch;
+  SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+  int saved_v2 = g_opt_empu_v2;
+  int rc;
+  memset(&batch, 0, sizeof(batch));
+  batch.L = (void *)L;
+  g_flush_wake_batch = in_batch ? &batch : NULL;
+  g_opt_empu_v2 = empu_v2;
+  rc = sj_pw_check_components_cached(L, ents_idx, guid, class_idx);
+  g_flush_wake_batch = saved_b;
+  g_opt_empu_v2 = saved_v2;
+  return rc;
+}
+
+SJ_OPT_API int sj_opt_ut_try_skip_on_physics_wake(void *phys_comp, int in_batch,
+                                                  int *pw_verified_inout,
+                                                  int *ents_verified_inout,
+                                                  int *ew_verified_inout,
+                                                  int *es_verified_inout,
+                                                  uint32_t *pw_epoch_out,
+                                                  uint32_t *ew_epoch_out)
+{
+  SjFlushWakeBatch batch;
+  SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+  const uint8_t *p = (const uint8_t *)phys_comp;
+  const uint8_t *ent = p ? *(const uint8_t *const *)(p + 0x18) : NULL;
+  const uint8_t *sim = ent ? *(const uint8_t *const *)(ent + 0xc8) : NULL;
+  lua_State *L = sim ? *(lua_State *const *)(sim + 0xd8) : NULL;
+  int rc;
+  memset(&batch, 0, sizeof(batch));
+  batch.L = (void *)L;
+  batch.pw_verified = pw_verified_inout ? *pw_verified_inout : 0;
+  batch.ents_verified = ents_verified_inout ? *ents_verified_inout : 0;
+  batch.ew_verified = ew_verified_inout ? *ew_verified_inout : 0;
+  batch.es_verified = es_verified_inout ? *es_verified_inout : 0;
+  g_flush_wake_batch = in_batch ? &batch : NULL;
+  rc = sj_try_skip_on_physics_wake(phys_comp);
+  g_flush_wake_batch = saved_b;
+  if (pw_verified_inout) *pw_verified_inout = batch.pw_verified;
+  if (ents_verified_inout) *ents_verified_inout = batch.ents_verified;
+  if (ew_verified_inout) *ew_verified_inout = batch.ew_verified;
+  if (es_verified_inout) *es_verified_inout = batch.es_verified;
+  if (pw_epoch_out) *pw_epoch_out = g_pw_ro_batch_mt_epoch;
+  if (ew_epoch_out) *ew_epoch_out = g_ew_r12_mt_epoch;
+  return rc;
+}
+
+SJ_OPT_API void sj_opt_ut_bump_pw_lua_ran_seq(void)
+{
+  g_pw_lua_ran_seq++;
+}
+
+SJ_OPT_API void sj_opt_ut_set_batch_ents_verified(int v)
+{
+  if (g_flush_wake_batch)
+    g_flush_wake_batch->ents_verified = v;
+}
+
+SJ_OPT_API void sj_opt_ut_phys_update_active_hook(void *comp, uint8_t notify_lua,
+                                                  void (*mock_orig)(void *, uint8_t),
+                                                  int wake_skip_installed,
+                                                  int in_defer, int empu_v2,
+                                                  int *ents_verified_inout,
+                                                  int *ew_verified_inout,
+                                                  int *es_verified_inout,
+                                                  uint32_t *pw_epoch_out,
+                                                  uint32_t *ew_epoch_out)
+{
+  SjFlushWakeBatch batch;
+  SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+  phys_update_active_fn saved_orig = g_orig_phys_update_active;
+  int saved_skip_inst = g_phys_wake_skip_installed;
+  int saved_v2 = g_opt_empu_v2;
+  memset(&batch, 0, sizeof(batch));
+  batch.ents_verified = ents_verified_inout ? *ents_verified_inout : 1;
+  batch.ew_verified = ew_verified_inout ? *ew_verified_inout : 1;
+  batch.es_verified = es_verified_inout ? *es_verified_inout : 1;
+  g_flush_wake_batch = &batch;
+  g_orig_phys_update_active = mock_orig;
+  g_phys_wake_skip_installed = wake_skip_installed;
+  g_opt_empu_v2 = empu_v2;
+  if (in_defer)
+    sj_phys_defer_add(&g_phys_defer, comp);
+  sj_phys_update_active_hook(comp, notify_lua);
+  if (in_defer)
+    sj_phys_defer_remove(&g_phys_defer, comp);
+  g_flush_wake_batch = saved_b;
+  g_orig_phys_update_active = saved_orig;
+  g_phys_wake_skip_installed = saved_skip_inst;
+  g_opt_empu_v2 = saved_v2;
+  if (ents_verified_inout) *ents_verified_inout = batch.ents_verified;
+  if (ew_verified_inout) *ew_verified_inout = batch.ew_verified;
+  if (es_verified_inout) *es_verified_inout = batch.es_verified;
+  if (pw_epoch_out) *pw_epoch_out = g_pw_ro_batch_mt_epoch;
+  if (ew_epoch_out) *ew_epoch_out = g_ew_r12_mt_epoch;
+}
+
+SJ_OPT_API int sj_opt_ut_try_skip_on_entity_wake(const uint8_t *sim, uint32_t guid,
+                                                 int in_batch,
+                                                 int *ew_verified_inout,
+                                                 int *ew_recheck_inout)
+{
+  SjFlushWakeBatch batch;
+  SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+  lua_State *L = sim ? *(lua_State *const *)(sim + 0xd8) : NULL;
+  int rc;
+  memset(&batch, 0, sizeof(batch));
+  batch.L = (void *)L;
+  batch.ew_verified = ew_verified_inout ? *ew_verified_inout : 0;
+  batch.ew_recheck = ew_recheck_inout ? *ew_recheck_inout : 0;
+  g_flush_wake_batch = in_batch ? &batch : NULL;
+  rc = sj_try_skip_on_entity_wake(sim, guid);
+  g_flush_wake_batch = saved_b;
+  if (ew_verified_inout) *ew_verified_inout = batch.ew_verified;
+  if (ew_recheck_inout) *ew_recheck_inout = batch.ew_recheck;
+  return rc;
+}
+
+SJ_OPT_API int sj_opt_ut_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid,
+                                                  int in_batch,
+                                                  int *es_verified_inout,
+                                                  int *es_recheck_inout)
+{
+  SjFlushWakeBatch batch;
+  SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+  lua_State *L = sim ? *(lua_State *const *)(sim + 0xd8) : NULL;
+  int rc;
+  memset(&batch, 0, sizeof(batch));
+  batch.L = (void *)L;
+  batch.es_verified = es_verified_inout ? *es_verified_inout : 0;
+  batch.es_recheck = es_recheck_inout ? *es_recheck_inout : 0;
+  g_flush_wake_batch = in_batch ? &batch : NULL;
+  rc = sj_try_skip_on_entity_sleep(sim, guid);
+  g_flush_wake_batch = saved_b;
+  if (es_verified_inout) *es_verified_inout = batch.es_verified;
+  if (es_recheck_inout) *es_recheck_inout = batch.es_recheck;
+  return rc;
+}
+
+static SjLunaThunkSlot g_ut_luna_slot;
+
+SJ_OPT_API int sj_opt_ut_luna_mt_matches(lua_State *L, const GCstr *cn_str,
+                                         const GCtab *mt, int opt75d,
+                                         const void *poison_reg_node)
+{
+  int saved_opt75d = g_opt_opt75d_r34;
+  int rc;
+  if (!cn_str) {
+    memset(&g_ut_luna_slot, 0, sizeof(g_ut_luna_slot));
+    g_ut_luna_slot.cn_ref = LUA_NOREF;
+    return 0;
+  }
+  g_ut_luna_slot.cn_str = cn_str;
+  if (poison_reg_node)
+    g_ut_luna_slot.cached_reg_node = (const Node *)poison_reg_node;
+  g_opt_opt75d_r34 = opt75d;
+  rc = sj_luna_mt_matches(L, &g_ut_luna_slot, mt);
+  g_opt_opt75d_r34 = saved_opt75d;
+  return rc;
+}
+
+SJ_OPT_API int sj_opt_ut_source_is_stock_script(const char *src, const char *rel)
+{
+  return sj_source_is_stock_script(src, rel);
+}
 #endif
 
 void sj_dst_opt_on_lua_close(struct lua_State *L)
@@ -43405,14 +44091,15 @@ void sj_dst_opt_on_lua_close(struct lua_State *L)
   g_pw_ro_s_under_ref = LUA_NOREF;
   sj_pw_mt_cache_invalidate_global();
 
-  /* 3. 33-class Luna thunk pinned className GCstr/ref + cached registry MT Node* + tag hash cache */
+  /* 3. 33-class Luna thunk pinned className GCstr/ref + cached registry Node + tag hash cache */
   for (i = 0; i < SJ_LUNA_THUNK_COUNT; i++) {
     g_luna_slots[i].g = NULL;
     g_luna_slots[i].cn_str = NULL;
     g_luna_slots[i].cn_ref = LUA_NOREF;
     g_luna_slots[i].cached_reg_tab = NULL;
+    g_luna_slots[i].cached_reg_node = NULL;
     g_luna_slots[i].cached_reg_hmask = 0u;
-    g_luna_slots[i].cached_mt_node = NULL;
+    g_luna_slots[i].cached_node_idx = 0u;
     g_luna_slots[i].cached_mt = NULL;
   }
   memset(g_luna_tag_str_cache, 0, sizeof(g_luna_tag_str_cache));
@@ -43507,7 +44194,51 @@ void sj_dst_opt_on_lua_close(struct lua_State *L)
   g_ce_mt_ref = LUA_NOREF;
   g_ce_ent_str_ref = LUA_NOREF;
 #else
+#ifdef STARVEJIT_HAS_TABLE_HELPERS
+  g_pw_L = NULL;
+  g_pw_stock_fn_ptr = NULL;
+  g_pw_class_idx_found = 0;
+  g_pw_class_idx_ref = LUA_NOREF;
+  g_pw_class_idx_ptr = NULL;
+  g_pw_str_onpw_ref = LUA_NOREF;
+  g_pw_str_comps_ref = LUA_NOREF;
+  g_pw_str_index_ref = LUA_NOREF;
+  g_pw_str_under_ref = LUA_NOREF;
+  g_flush_ents_L = NULL;
+  g_flush_ents_ptr = NULL;
+  g_flush_ents_ref = LUA_NOREF;
+#endif
+#ifdef STARVEJIT_HAS_ENTITY_SKIP_PROBES
+  g_wk_keys_L = NULL;
+  g_wk_keys_ready = 0;
+  for (i = 0; i < SJ_WKK_COUNT; i++) {
+    g_wk_key_refs[i] = LUA_NOREF;
+    g_wk_key_gstrs[i] = NULL;
+  }
+  g_es_stock_L = NULL;
+  g_es_stock_g = NULL;
+  g_es_stock_sleep_fn = NULL;
+  g_es_stock_push_ev_fn = NULL;
+  g_es_stock_push_ev_int_fn = NULL;
+  g_es_stock_disable_brain_fn = NULL;
+  g_es_stock_es_mt = NULL;
+  g_es_verified_ok = 0;
+  g_es_g_tab = NULL;
+  g_es_on_sleep_str = NULL;
+  g_es_on_sleep_ref = LUA_NOREF;
+
+  g_ew_stock_L = NULL;
+  g_ew_stock_wake_fn = NULL;
+  g_ew_stock_push_ev_fn = NULL;
+  g_ew_stock_push_ev_int_fn = NULL;
+  g_ew_stock_enable_brain_fn = NULL;
+  g_ew_stock_is_in_limbo_fn = NULL;
+  g_ew_stock_es_mt = NULL;
+  g_ew_verified_ok = 0;
+#else
   (void)i;
+#endif
+  sj_pw_mt_cache_invalidate_global();
 #endif
 }
 

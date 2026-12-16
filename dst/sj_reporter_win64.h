@@ -24,26 +24,79 @@
 static HANDLE g_sj_telem_map = NULL;
 static HANDLE g_sj_telem_file = NULL;
 static wchar_t g_sj_telem_path[MAX_PATH + 64] = {0};
-static lua_State * volatile g_sj_active_L = NULL;
+#define SJ_MAX_ACTIVE_LUA_STATES 8
+typedef struct SJActiveLuaSlot {
+  SRWLOCK lock;
+  lua_State *L;
+} SJActiveLuaSlot;
+
+static SJActiveLuaSlot g_sj_active_states[SJ_MAX_ACTIVE_LUA_STATES] = {
+  { SRWLOCK_INIT, NULL }, { SRWLOCK_INIT, NULL },
+  { SRWLOCK_INIT, NULL }, { SRWLOCK_INIT, NULL },
+  { SRWLOCK_INIT, NULL }, { SRWLOCK_INIT, NULL },
+  { SRWLOCK_INIT, NULL }, { SRWLOCK_INIT, NULL }
+};
+static volatile LONG g_sj_active_cursor = 0;
 
 static void sj_telemetry_set_lua_state_win64(lua_State *L)
 {
-  g_sj_active_L = L;
+  int i;
+  if (!L) return;
+  for (i = 0; i < SJ_MAX_ACTIVE_LUA_STATES; i++) {
+    int found;
+    AcquireSRWLockShared(&g_sj_active_states[i].lock);
+    found = (g_sj_active_states[i].L == L);
+    ReleaseSRWLockShared(&g_sj_active_states[i].lock);
+    if (found) return;
+  }
+  for (i = 0; i < SJ_MAX_ACTIVE_LUA_STATES; i++) {
+    int placed = 0;
+    AcquireSRWLockExclusive(&g_sj_active_states[i].lock);
+    if (g_sj_active_states[i].L == NULL || g_sj_active_states[i].L == L) {
+      g_sj_active_states[i].L = L;
+      placed = 1;
+    }
+    ReleaseSRWLockExclusive(&g_sj_active_states[i].lock);
+    if (placed) return;
+  }
+  {
+    LONG idx = (InterlockedIncrement(&g_sj_active_cursor) - 1) & (SJ_MAX_ACTIVE_LUA_STATES - 1);
+    AcquireSRWLockExclusive(&g_sj_active_states[idx].lock);
+    g_sj_active_states[idx].L = L;
+    ReleaseSRWLockExclusive(&g_sj_active_states[idx].lock);
+  }
 }
 
 static void sj_telemetry_clear_lua_state_win64(lua_State *L)
 {
-  if (g_sj_active_L == L) g_sj_active_L = NULL;
+  int i;
+  if (!L) return;
+  for (i = 0; i < SJ_MAX_ACTIVE_LUA_STATES; i++) {
+    AcquireSRWLockExclusive(&g_sj_active_states[i].lock);
+    if (g_sj_active_states[i].L == L)
+      g_sj_active_states[i].L = NULL;
+    ReleaseSRWLockExclusive(&g_sj_active_states[i].lock);
+  }
 }
 
 #ifdef STARVEJIT_HAS_FIND_TRACE_BY_PC
 static uint32_t sj_win64_trace_lookup(uint64_t pc, char *loc, size_t loc_sz)
 {
-  lua_State *L = g_sj_active_L;
-  uint32_t traceno = 0;
-  if (!L) return 0;
-  if (luaSJ_find_trace_by_pc(L, (uintptr_t)pc, &traceno, loc, loc_sz))
-    return traceno;
+  int i;
+  for (i = 0; i < SJ_MAX_ACTIVE_LUA_STATES; i++) {
+    SJActiveLuaSlot *slot = &g_sj_active_states[i];
+    lua_State *L;
+    uint32_t traceno = 0;
+    int found = 0;
+    if (!TryAcquireSRWLockShared(&slot->lock))
+      continue;
+    L = slot->L;
+    if (L)
+      found = luaSJ_find_trace_by_pc(L, (uintptr_t)pc, &traceno, loc, loc_sz);
+    ReleaseSRWLockShared(&slot->lock);
+    if (found)
+      return traceno;
+  }
   return 0;
 }
 #endif

@@ -202,7 +202,7 @@ string event_id()
 }
 
 bool transient(long status) {
-    return status == 0 || status == 429 || (status >= 500 && status <= 599);
+    return status == 0 || status == 408 || status == 429 || (status >= 500 && status <= 599);
 }
 
 // A separate nonblocking retry lock elects a single uploader. The queue

@@ -17,6 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #include "lua.h"
 #include "lauxlib.h"
@@ -83,6 +86,18 @@ static void reset_counters(void)
   g_direct_hits = 0;
   g_lua_hits = 0;
   g_total_side_effects = 0;
+}
+
+/* UBSan-clean 64-bit truncating double -> uint32_t matching hardware CVTTSD2SI. */
+static uint32_t test_num_to_u32(double d)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+  return (uint32_t)_mm_cvttsd_si64(_mm_set_sd(d));
+#else
+  if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
+    return 0u;
+  return (uint32_t)(int64_t)d;
+#endif
 }
 
 /* SDBM lowercase hash (same algorithm as DST StringHash). */
@@ -422,7 +437,7 @@ static int mock_lunar_thunk(lua_State *L)
     lua_pushnumber(L, o->x + o->y + o->z);
     return 1;
   case M_ADD_INT32: {
-    int32_t d = (int32_t)luaL_checknumber(L, 2);
+    int32_t d = (int32_t)test_num_to_u32(luaL_checknumber(L, 2));
     o->i32 += d;
     lua_pushnumber(L, (double)o->i32);
     return 1;
@@ -469,7 +484,7 @@ static int mock_lunar_thunk(lua_State *L)
       h = test_sdbm_hash(s, len);
     } else {
       double d = luaL_checknumber(L, 2);
-      h = (uint32_t)(int64_t)d;
+      h = test_num_to_u32(d);
     }
     o->last_hash = h;
     for (i = 0; i < o->ntags; i++) {
@@ -1242,7 +1257,10 @@ static void test_mjit_direct_ic(void)
   obj.bool_state = 1;
   obj.tags[0] = test_sdbm_hash("player", 6);
   obj.tags[1] = test_sdbm_hash("hero", 4);
-  obj.ntags = 2;
+  obj.tags[2] = 0xdeadbeefu;
+  obj.tags[3] = 0x80000001u;
+  obj.tags[4] = 0xffffffffu;
+  obj.ntags = 5;
   push_mock_ud(L, &obj, g_mock_mt_name, (void *)&g_mock_mt_name, sizeof(MockProxy));
   lua_setglobal(L, "obj");
 
@@ -1295,6 +1313,56 @@ static void test_mjit_direct_ic(void)
   assert(g_lua_hits >= 1);
   if (mjit_on)
     assert(g_direct_hits >= 25);
+
+  /* VM P1-1: Verify high-bit uint32_t hashes (>= 0x80000000, e.g. 0xdeadbeef)
+  ** pass cleanly through BOTH mjit_try_direct_call AND STUB_CALL_IC
+  ** (CIC_ARG_NUM_OR_STRHASH_1) without 32-bit cvttsd2si 0x80000000 saturation! */
+  reset_counters();
+  obj.last_hash = 0;
+  run_lua(L,
+    "local function mjit_highbit_hash(o, i)\n"
+    "  local keep_t1 = function() return i end\n"
+    "  assert(o:has_tag_num_or_hash(0xdeadbeef) == true)\n"
+    "  assert(o:has_tag_num_or_hash(0x80000001) == true)\n"
+    "  assert(o:has_tag_num_or_hash(0xffffffff) == true)\n"
+    "  assert(o:has_tag_num_or_hash(0xdeadbeee) == false)\n"
+    "  assert(o:has_tag_num_or_hash('player') == true)\n"
+    "  return keep_t1()\n"
+    "end\n"
+    "for i = 1, 200 do\n"
+    "  assert(mjit_highbit_hash(obj, i) == i)\n"
+    "end\n"
+    "assert(obj:has_tag_num_or_hash(0xdeadbeef) == true)\n"
+  );
+  assert(obj.last_hash == 0xdeadbeefu);
+  if (mjit_on)
+    assert(g_direct_hits >= 180 * 5);
+  else
+    assert(g_lua_hits + g_direct_hits >= 200 * 5);
+
+  /* VM R2 P2-2: Cold (1st-call, un-warmed IC) mjit_try_direct_call with
+  ** out-of-range doubles (2^63, +inf, -inf, NaN) on BOTH SJ_DARG_INT32 and
+  ** SJ_DARG_NUM_OR_STRHASH must execute cleanly with zero UBSan float-cast traps. */
+  obj.i32 = 100;
+  run_lua(L,
+    "local vals = { 9223372036854775808.0, math.huge, -math.huge, 0/0 }\n"
+    "for k = 1, #vals do\n"
+    "  local v = vals[k]\n"
+    "  -- Fresh closure per value so every site warms into Tier-1 then hits\n"
+    "  -- cold mjit_try_direct_call with v on the very first Tier-1 call!\n"
+    "  local fn = assert(loadstring(\n"
+    "    'return function(o, val, dummy) '\n"
+    "    ..'local keep = function() return dummy end '\n"
+    "    ..'if dummy then return o:add_int32(val), o:has_tag_num_or_hash(val), keep() end '\n"
+    "    ..'return keep() end'))()\n"
+    "  for w = 1, 10 do assert(fn(obj, 0, false) == false) end\n"
+    "  local r_i32, r_tag, r_k = fn(obj, v, true)\n"
+    "  assert(type(r_i32) == 'number' and type(r_tag) == 'boolean' and r_k == true)\n"
+    "  -- Second call exercises warmed STUB_CALL_IC with the same extreme value.\n"
+    "  local r_i32_2, r_tag_2, r_k2 = fn(obj, v, true)\n"
+    "  assert(type(r_i32_2) == 'number' and type(r_tag_2) == 'boolean' and r_k2 == true)\n"
+    "end\n"
+  );
 
   /* Measure pure Tier-1.5 Direct-Bridge IC speed (get_pos + has_tag_hash inside Tier-1.5) */
   if (is_jit_enabled(L)) {

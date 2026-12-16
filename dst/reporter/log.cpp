@@ -46,7 +46,7 @@ bool TelemetrySnapshot::classify_code_addr(uint64_t addr, string &region,
                                            string &label, string &range_desc,
                                            uint64_t &rel_off) const
 {
-    if (!valid || !addr) return false;
+    if ((!valid && !crash_recorded) || !addr) return false;
     for (const auto &r : ranges) {
         if (addr >= r.base && addr - r.base < r.size) {
             rel_off = addr - r.base;
@@ -243,14 +243,64 @@ string FoldedLog::render(size_t limit) const
     return text;
 }
 
+static bool ends_with_lua(const string &file)
+{
+    if (file.size() < 4) return false;
+    const size_t n = file.size();
+    return file[n - 4] == '.' &&
+           tolower(static_cast<unsigned char>(file[n - 3])) == 'l' &&
+           tolower(static_cast<unsigned char>(file[n - 2])) == 'u' &&
+           tolower(static_cast<unsigned char>(file[n - 1])) == 'a';
+}
+
+static bool is_inline_console_snippet(const Frame &f, bool from_string)
+{
+    if (!from_string || f.line != 1) return false;
+    if (ends_with_lua(f.file)) return false;
+    if (f.file.find_first_of("/\\") != string::npos) return false;
+    return true;
+}
+
+static bool is_remote_execute_line(const string &tbody)
+{
+    static constexpr char kMarker[] = "] ReceiveRemoteExecute(";
+    static constexpr size_t kMarkerLen = sizeof(kMarker) - 1;
+    if (tbody.rfind("Remote execute:", 0) == 0) return true;
+    if (!tbody.empty() && tbody[0] == '[') {
+        size_t rb = tbody.find(']');
+        if (rb != string::npos &&
+            tbody.compare(rb, kMarkerLen, kMarker) == 0)
+            return true;
+    }
+    return false;
+}
+
 void Diagnostics::finish_trace()
 {
-    if (collecting || (header_pending && !current.frames.empty())) {
+    bool suppress_console_error = false;
+    if (!collecting && header_pending && !header_wrapped && !current.frames.empty()) {
+        // DST's ExecuteConsoleCommand() runs pcall(fn) and calls nolineprint(r)
+        // with no "LUA ERROR stack traceback:" block. Never suppress any error
+        // that has a traceback (collecting == true) or a crash-logger wrapper.
+        if (!last_remote_exec_stamp.empty() &&
+            !header_stamp.empty() &&
+            header_stamp == last_remote_exec_stamp) {
+            suppress_console_error = true;
+            last_remote_exec_stamp.clear();
+        } else if (current.frames.size() == 1 &&
+                   is_inline_console_snippet(current.frames[0], header_from_string)) {
+            suppress_console_error = true;
+        }
+    }
+    if (!suppress_console_error && (collecting || (header_pending && !current.frames.empty()))) {
         if (!current.frames.empty() || !current.message.empty()) {
             const auto key = current.fingerprint_key();
             if (sent_lua_keys.count(key)) {
                 current = {};
                 collecting = first_frame_seen = speculative_message = in_panic_var = header_pending = false;
+                header_stamp.clear();
+                header_from_string = false;
+                header_wrapped = false;
                 return;
             }
             const string norm_msg = normalize_for_fingerprint(current.reason());
@@ -283,13 +333,18 @@ void Diagnostics::finish_trace()
     speculative_message = false;
     in_panic_var = false;
     header_pending = false;
+    header_stamp.clear();
+    header_from_string = false;
+    header_wrapped = false;
 }
 
 // Recognize quoted chunks and paths with spaces, drive letters or UTF-8.
 // Supports both file.lua:line and DST ModSafeStartup file.lua(line,col) syntax.
 // Leave the message/function text outside the location parser.
-static bool location(string_view &text, Frame &frame, bool traceback)
+static bool location(string_view &text, Frame &frame, bool traceback,
+                     bool *from_string = nullptr)
 {
+    if (from_string) *from_string = false;
     auto start = text.find_first_not_of(" \t");
     if (start == string_view::npos) return false;
     text.remove_prefix(start);
@@ -299,6 +354,7 @@ static bool location(string_view &text, Frame &frame, bool traceback)
         if (end == string_view::npos) return false;
         frame.file = text.substr(9,end-9);
         text.remove_prefix(end+2);
+        if (from_string) *from_string = true;
     } else if (traceback && (text.substr(0,4) == "=[C]" || text.substr(0,12) == "=(tail call)")) {
         size_t len = text[1] == '[' ? 4 : 12;
         frame.file = text.substr(1,len-1);
@@ -348,9 +404,17 @@ static bool location(string_view &text, Frame &frame, bool traceback)
     return true;
 }
 
-static bool parse_lua_error_header(string_view body, Frame &frame, string &msg)
+static bool parse_lua_error_header(string_view body, Frame &frame, string &msg,
+                                   bool *from_string = nullptr,
+                                   bool *wrapped_error = nullptr)
 {
-    if (body.substr(0, 6) == "ERROR\t") body.remove_prefix(6);
+    if (from_string) *from_string = false;
+    if (wrapped_error) *wrapped_error = false;
+    bool wrapped = false;
+    if (body.substr(0, 6) == "ERROR\t") {
+        body.remove_prefix(6);
+        wrapped = true;
+    }
     // Strip mod crash-logger wrappers such as:
     //   "[workshop-2189004162 (Insight)]:\t\tText:\t[string \"...\"]:364: ..."
     if (!body.empty() && body.front() == '[') {
@@ -361,17 +425,22 @@ static bool parse_lua_error_header(string_view body, Frame &frame, string &msg)
             if (p != string_view::npos && rest.substr(p, 5) == "Text:") {
                 rest.remove_prefix(p + 5);
                 auto q = rest.find_first_not_of(" \t");
-                if (q != string_view::npos) body = rest.substr(q);
+                if (q != string_view::npos) {
+                    body = rest.substr(q);
+                    wrapped = true;
+                }
             }
         }
     }
-    if (!location(body,frame,false) || body.empty() || body.front() != ':') return false;
+    if (!location(body, frame, false, from_string) || body.empty() || body.front() != ':') return false;
     body.remove_prefix(1);
     if (!body.empty() && body.front() == ' ') body.remove_prefix(1);
     while (!body.empty() && (body.back() == ' ' || body.back() == '\t' || body.back() == '\r'))
         body.remove_suffix(1);
     msg = body;
-    return !msg.empty();
+    if (msg.empty()) return false;
+    if (wrapped_error) *wrapped_error = wrapped;
+    return true;
 }
 
 static bool parse_traceback_frame(string_view body, Frame &frame)
@@ -513,6 +582,9 @@ void Diagnostics::parse(const string &line)
             speculative_message = true;
         }
         header_pending = false;
+        header_stamp.clear();
+        header_from_string = false;
+        header_wrapped = false;
         return;
     }
 
@@ -573,11 +645,25 @@ void Diagnostics::parse(const string &line)
     if (!stamped) {
         Frame f;
         string msg;
-        if (parse_lua_error_header(body, f, msg)) {
+        bool from_str = false;
+        bool wrapped = false;
+        if (parse_lua_error_header(body, f, msg, &from_str, &wrapped)) {
+            // Chain consecutive outer modimport header -> inner error header
+            // rather than emitting the outer wrapper as a separate 1-frame error;
+            // commit any other pending header so consecutive unstamped errors
+            // are never silently dropped.
+            bool chain_nested = header_pending &&
+                current.message.find("Error in modimport") != string::npos;
+            if (header_pending && !chain_nested) {
+                finish_trace();
+            }
             current = {};
             current.message = move(msg);
             current.frames.push_back(move(f));
             header_pending = true;
+            header_stamp.clear();
+            header_from_string = from_str;
+            header_wrapped = wrapped || (chain_nested && header_wrapped);
             prev_was_lifecycle = false;
         }
         prev_stamped_body.clear();
@@ -585,11 +671,24 @@ void Diagnostics::parse(const string &line)
         return;
     }
 
+    // Track remote console commands so same-second header-only pcall errors
+    // from ExecuteConsoleCommand() (with no stack traceback) are suppressed.
+    if (is_remote_execute_line(tbody)) {
+        if (header_pending) finish_trace();
+        last_remote_exec_stamp = stamp;
+        prev_stamped_body.clear();
+        prev_stamp.clear();
+        prev_was_lifecycle = true;
+        return;
+    }
+
     // Check if this stamped line is a Lua error header (usually immediately before traceback).
     {
         Frame f;
         string msg;
-        if (parse_lua_error_header(body, f, msg)) {
+        bool from_str = false;
+        bool wrapped = false;
+        if (parse_lua_error_header(body, f, msg, &from_str, &wrapped)) {
             // Chain consecutive outer modimport header -> inner error header
             // rather than emitting the outer wrapper as a separate 1-frame error.
             bool chain_nested = header_pending &&
@@ -601,6 +700,9 @@ void Diagnostics::parse(const string &line)
             current.message = move(msg);
             current.frames.push_back(move(f));
             header_pending = true;
+            header_stamp = stamp;
+            header_from_string = from_str;
+            header_wrapped = wrapped || (chain_nested && header_wrapped);
             prev_stamped_body.clear();
             prev_stamp.clear();
             prev_was_lifecycle = true;

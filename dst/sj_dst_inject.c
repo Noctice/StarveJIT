@@ -162,10 +162,64 @@ static int sj_dst_load_hook(lua_State *L, lua_Reader reader, void *dt,
 #else
   int rc = lua_load(L, reader, dt, chunkname);
 #endif
+  sj_telemetry_on_chunk_load(L);
   if (rc == 0 && sj_dst_has_error())
     rc = LUA_ERRRUN;
   return rc;
 }
+
+#ifndef STARVEJIT_ORACLE_TRACE
+static int sj_dst_loadbuffer_hook(lua_State *L, const char *buff, size_t sz,
+                                  const char *name)
+{
+  int rc = luaL_loadbuffer(L, buff, sz, name);
+  sj_telemetry_on_chunk_load(L);
+  return rc;
+}
+
+static int sj_dst_loadstring_hook(lua_State *L, const char *s)
+{
+  int rc = luaL_loadstring(L, s);
+  sj_telemetry_on_chunk_load(L);
+  return rc;
+}
+#endif
+
+#ifdef STARVEJIT_HAS_DIRECT_REENTRY_CB
+static void sj_direct_reentry_cb_linux(lua_State *L, void *retaddr)
+{
+  Dl_info dli;
+  char msg[512];
+  long pid = (long)getpid();
+  if (retaddr && dladdr(retaddr, &dli)) {
+    const char *fname = dli.dli_fname ? dli.dli_fname : "<unknown>";
+    const char *slash = strrchr(fname, '/');
+    const char *mod = slash ? (slash + 1) : fname;
+    uintptr_t off = (uintptr_t)retaddr - (uintptr_t)dli.dli_fbase;
+    if (dli.dli_sname) {
+      snprintf(msg, sizeof(msg),
+               "[StarveJIT pid=%ld] WARNING [STARVEJIT-6S]: unexpected Lua C-API re-entry from Direct-Bridge leaf at %s+0x%lx (%s+0x%lx, ra=%p, L=%p) — deferred trace flush armed\n",
+               pid, mod, (unsigned long)off, dli.dli_sname,
+               (unsigned long)((uintptr_t)retaddr - (uintptr_t)dli.dli_saddr),
+               retaddr, (void *)L);
+    } else {
+      snprintf(msg, sizeof(msg),
+               "[StarveJIT pid=%ld] WARNING [STARVEJIT-6S]: unexpected Lua C-API re-entry from Direct-Bridge leaf at %s+0x%lx (ra=%p, L=%p) — deferred trace flush armed\n",
+               pid, mod, (unsigned long)off, retaddr, (void *)L);
+    }
+  } else {
+    snprintf(msg, sizeof(msg),
+             "[StarveJIT pid=%ld] WARNING [STARVEJIT-6S]: unexpected Lua C-API re-entry from Direct-Bridge leaf at pie+0x%lx (ra=%p, L=%p) — deferred trace flush armed\n",
+             pid,
+             (retaddr && g_pie_base) ? (unsigned long)((uintptr_t)retaddr - g_pie_base) : 0UL,
+             retaddr, (void *)L);
+  }
+  fputs(msg, stderr);
+  fflush(stderr);
+  sj_report_append_log_linux(msg);
+  sj_telemetry_sync_lua(L);
+}
+#endif
 
 static int sj_dst_lua_pcall(lua_State *L)
 {
@@ -397,6 +451,9 @@ static void sj_dst_openlibs(lua_State *L)
     }
   }
 
+#ifdef STARVEJIT_HAS_DIRECT_REENTRY_CB
+  starvejit_set_direct_reentry_cb(L, sj_direct_reentry_cb_linux);
+#endif
   sj_telemetry_sync_lua(L);
 
   if (g_dst_debug && !g_sj_crash_installed) {
@@ -739,8 +796,8 @@ static const HookEntry g_hooks_765779[] = {
   { 0x42f660, (void *)sj_trace_lual_loadbuffer, "luaL_loadbuffer" },
   { 0x42f6b0, (void *)sj_trace_lual_loadstring, "luaL_loadstring" },
 #else
-  { 0x42f660, (void *)luaL_loadbuffer,       "luaL_loadbuffer" },
-  { 0x42f6b0, (void *)luaL_loadstring,       "luaL_loadstring" },
+  { 0x42f660, (void *)sj_dst_loadbuffer_hook,  "luaL_loadbuffer" },
+  { 0x42f6b0, (void *)sj_dst_loadstring_hook,  "luaL_loadstring" },
 #endif
   { 0x42f720, (void *)sj_dst_openlibs,       "luaL_openlibs" },
 };

@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace std;
@@ -197,7 +198,14 @@ struct LinuxProcess final : Process {
         auto st=stats(proc);
         if (st.start!=start) return true;
         if (st.state=='Z' || st.state=='X') {
-            if ((st.status&127)==0) result=(st.status>>8)&255;
+            int status = static_cast<int>(st.status);
+            if (WIFEXITED(status)) {
+                result = static_cast<uint32_t>(WEXITSTATUS(status));
+            } else if (WIFSIGNALED(status)) {
+                int sig = WTERMSIG(status);
+                if (sig != SIGINT && sig != SIGTERM)
+                    result = 128u + static_cast<uint32_t>(sig);
+            }
             return true;
         }
         return n>0 && pfd.revents;

@@ -563,6 +563,15 @@ static void run_suite(const char *root)
     "assert(ctx.get_config('missing_key') == nil)\n"
     "ctx.config.fallback_k = 777\n"
     "assert(ctx.get_config('fallback_k') == 777)\n"
+    "-- B09: ctx.get_config() must isolate ordinary mod GetModConfigData from private plugin_depth\n"
+    "-- and restore plugin_depth unwind-safely on both normal return and error.\n"
+    "if GLOBAL.TEST_B09_PROBE then\n"
+    "  assert(ctx.get_config('probe_ffi') == 'ISOLATED_OK')\n"
+    "  assert(GLOBAL.require('ffi') == ffi, 'plugin_depth not restored after get_config return!')\n"
+    "  local ok_ce, ce = pcall(ctx.get_config, 'boom_key')\n"
+    "  assert(not ok_ce and tostring(ce):find('cfg_boom', 1, true), 'expected cfg_boom error')\n"
+    "  assert(GLOBAL.require('ffi') == ffi, 'plugin_depth not restored after get_config error!')\n"
+    "end\n"
     "-- Test 1LL literal directly in plugin_main.lua\n"
     "local direct_ll = 42LL\n"
     "assert(tonumber(direct_ll) == 42)\n"
@@ -589,6 +598,13 @@ static void run_suite(const char *root)
     "assert(not pcall(io2.open, GLOBAL.TEST_UTF8_FILE, 'z'))\n"
     "assert(not pcall(io2.open, GLOBAL.TEST_UTF8_FILE, 'r++'))\n"
     "assert(not pcall(io2.popen, 'echo hi', 'invalid'))\n"
+    "-- B25: POSIX io2.popen must strip 'b' from 'rb'/'wb' instead of failing with EINVAL\n"
+    "if not ctx.is_windows then\n"
+    "  local pf = assert(io2.popen('echo sj_popen_rb_ok', 'rb'))\n"
+    "  local pout = pf:read('*a')\n"
+    "  assert(pout and pout:find('sj_popen_rb_ok', 1, true), 'unexpected popen output: ' .. tostring(pout))\n"
+    "  assert(pf:close())\n"
+    "end\n"
     "local wf = assert(io2.open(GLOBAL.TEST_UTF8_FILE, 'wb'))\n"
     "assert(io2.type(wf) == 'file')\n"
     "assert(wf:write('line1\\nline2\\n42\\n'))\n"
@@ -689,12 +705,24 @@ static void run_suite(const char *root)
     "-- Test ffi.gc finalizer registration\n"
     "local gced = ffi.gc(ffi.new('int32_t[1]', 9), function() end)\n"
     "assert(gced[0] == 9)\n"
-    "-- Verify reserved service publish rejection\n"
+    "-- Verify reserved & undeclared (B24) service publish rejection\n"
     "assert(not pcall(function() ctx.services:publish('vm.luajit', 1) end))\n"
     "assert(not pcall(function() ctx.services:publish('io2', 1) end))\n"
+    "assert(not pcall(function() ctx.services:publish('undeclared.hijack', 1) end))\n"
+    "-- B10: Unqualified writes to ffi/jit/io2 must remain plugin-local (never leak to _G)\n"
+    "ffi = ffi\n"
+    "jit = jit_tbl\n"
+    "io2 = io2\n"
+    "assert(ffi == require('ffi') and jit == jit_tbl and io2 == ctx.services:get('io2')())\n"
+    "assert(GLOBAL.rawget(GLOBAL, 'ffi') == nil and GLOBAL.rawget(GLOBAL, 'jit') == nil and GLOBAL.rawget(GLOBAL, 'io2') == nil)\n"
     "-- Register a post-init lazy callback calling plugin-scoped require('lazy_helper')\n"
     "GLOBAL.LAZY_PLUGIN_CB = function()\n"
     "  return require('lazy_helper')\n"
+    "end\n"
+    "-- 2B-11: Ordinary global writes from a plugin callback inside a coroutine\n"
+    "-- with setfenv(0, custom_env) must still target captured original _G.\n"
+    "GLOBAL.CORO_GLOBAL_CB = function()\n"
+    "  SJ_2B11_ORDINARY = 'CAPTURED_G_OK'\n"
     "end\n"
     "-- Publish custom service and record execution order\n"
     "ctx.services:publish('svc.math_ffi', { mul = function(x, y) return x * y end })\n"
@@ -858,6 +886,7 @@ static void run_suite(const char *root)
 
     must_dostring(L,
       "EXEC_ORDER = {}\n"
+      "TEST_B09_PROBE = true\n"
       "package.preload['test_mod_helper'] = function()\n"
       "  local f2 = require('ffi')\n"
       "  assert(type(f2) == 'table')\n"
@@ -880,7 +909,17 @@ static void run_suite(const char *root)
       "      local e = { modname = name, MODROOT = name .. '/', require = require }\n"
       "      e.env = e\n"
       "      if cfg then\n"
-      "        e.GetModConfigData = function(k) return cfg[k] end\n"
+      "        e.GetModConfigData = function(k)\n"
+      "          if k == 'probe_ffi' then\n"
+      "            local ok_f = pcall(require, 'ffi')\n"
+      "            local ok_j = pcall(require, 'jit')\n"
+      "            assert(not ok_f and not ok_j, 'GetModConfigData leaked private ffi/jit!')\n"
+      "            return 'ISOLATED_OK'\n"
+      "          elseif k == 'boom_key' then\n"
+      "            error('cfg_boom')\n"
+      "          end\n"
+      "          return cfg[k]\n"
+      "        end\n"
       "      end\n"
       "      return e\n"
       "    end\n"
@@ -907,17 +946,31 @@ static void run_suite(const char *root)
       "    self.failedmods = { { name = 'failed_mod', error = 'boom' } }\n"
       "    return 'LOADMODS_RET_OK', 2, 3, 4, 5\n"
       "  end\n"
+      "  ORIG_LOADMODS = ModManager.LoadMods\n"
       "  return true\n"
       "end\n"
       "require('mods')\n"
+      "assert(ModManager.LoadMods ~= ORIG_LOADMODS, 'ModManager.LoadMods was not hooked')\n"
       "local r1, r2, r3, r4, r5 = ModManager:LoadMods()\n"
       "assert(r1 == 'LOADMODS_RET_OK' and r2 == 2 and r5 == 5)\n"
+      "-- B08: ModManager.LoadMods restored to original function after dispatch\n"
+      "assert(ModManager.LoadMods == ORIG_LOADMODS, 'ModManager.LoadMods was not restored after dispatch!')\n"
       "assert(#EXEC_ORDER == 3, 'Expected 3 executed plugins, got ' .. tostring(#EXEC_ORDER))\n"
       "assert(EXEC_ORDER[1] == 'provider', 'Expected provider first, got ' .. tostring(EXEC_ORDER[1]))\n"
       "assert(EXEC_ORDER[2] == 'consumer', 'Expected consumer second, got ' .. tostring(EXEC_ORDER[2]))\n"
       "assert(EXEC_ORDER[3] == 'after_crash', 'Expected after_crash third, got ' .. tostring(EXEC_ORDER[3]))\n"
       "-- Verify post-init lazy plugin callback can still require('ffi') inside helper\n"
       "assert(LAZY_PLUGIN_CB() == 'LAZY_OK')\n"
+      "-- 2B-11: Plugin callback in coroutine with setfenv(0, custom_env) still writes ordinary globals to original _G\n"
+      "local custom_env = { marker = true }\n"
+      "local co = coroutine.create(function()\n"
+      "  setfenv(0, custom_env)\n"
+      "  CORO_GLOBAL_CB()\n"
+      "end)\n"
+      "local ok_co, err_co = coroutine.resume(co)\n"
+      "assert(ok_co, '2B-11 coroutine failed: ' .. tostring(err_co))\n"
+      "assert(rawget(_G, 'SJ_2B11_ORDINARY') == 'CAPTURED_G_OK', '2B-11 did not write to captured _G!')\n"
+      "assert(rawget(custom_env, 'SJ_2B11_ORDINARY') == nil, '2B-11 leaked write into coroutine thread env!')\n"
       "-- Verify second ModManager:LoadMods() on SAME lua_State does NOT double-run\n"
       "ModManager:LoadMods()\n"
       "assert(#EXEC_ORDER == 3, 'Plugin double-ran or leaked consumer on second LoadMods!')\n"
@@ -942,7 +995,7 @@ static void run_suite(const char *root)
     lua_close(L);
   }
 
-  /* --- Test Pass 2: WorldGen guards (ModManager.worldgen & WORLDGEN_MAIN) --- */
+  /* --- Test Pass 2: WorldGen guards (LoadMods(true) arg, ModManager.worldgen & WORLDGEN_MAIN) --- */
   {
     lua_State *Lw = new_dst_like_state(1);
     must_dostring(Lw,
@@ -950,18 +1003,125 @@ static void run_suite(const char *root)
       "package.preload['mods'] = function()\n"
       "  ModManager = { mods = {}, failedmods = {}, worldgen = false }\n"
       "  function ModManager:LoadMods(wg)\n"
-      "    self.worldgen = wg or false\n"
+      "    -- B23: Intentionally leave self.worldgen == false to verify LoadMods(true) arg capture\n"
+      "    self.worldgen = false\n"
       "    self.mods = { { modname = 'after_crash' } }\n"
       "  end\n"
       "end\n"
       "require('mods')\n"
       "ModManager:LoadMods(true)\n"
-      "assert(#EXEC_ORDER == 0, 'WorldGen LoadMods(true) must skip plugins!')\n"
+      "assert(#EXEC_ORDER == 0, 'WorldGen LoadMods(true) arg must skip plugins even if self.worldgen is false!')\n"
       "WORLDGEN_MAIN = 1\n"
       "ModManager:LoadMods(false)\n"
       "assert(#EXEC_ORDER == 0, 'WORLDGEN_MAIN global must skip plugins!')\n"
     );
     lua_close(Lw);
+  }
+
+  /* --- Test Pass 2b: B08 restore preserves an intervening mod wrapper on ModManager.LoadMods --- */
+  {
+    lua_State *Lwrap = new_dst_like_state(1);
+    must_dostring(Lwrap,
+      "EXEC_ORDER = {}\n"
+      "package.preload['mods'] = function()\n"
+      "  ModManager = { mods = {}, failedmods = {}, worldgen = false }\n"
+      "  function ModManager:LoadMods()\n"
+      "    self.mods = { { modname = 'after_crash' } }\n"
+      "  end\n"
+      "end\n"
+      "require('mods')\n"
+      "local prev = ModManager.LoadMods\n"
+      "local mod_wrapper = function(self, ...) return prev(self, ...) end\n"
+      "ModManager.LoadMods = mod_wrapper\n"
+      "ModManager:LoadMods()\n"
+      "assert(#EXEC_ORDER == 1 and EXEC_ORDER[1] == 'after_crash')\n"
+      "assert(ModManager.LoadMods == mod_wrapper, 'restore clobbered mod wrapper on ModManager.LoadMods!')\n"
+    );
+    lua_close(Lwrap);
+  }
+
+  /* --- Test Pass 2c: 2B-06 early bail keeps LoadMods wrapper armed; 0-mod run restores --- */
+  {
+    lua_State *Lb6 = new_dst_like_state(1);
+    must_dostring(Lb6,
+      "EXEC_ORDER = {}\n"
+      "package.preload['mods'] = function()\n"
+      "  ModManager = { mods = nil, failedmods = {}, worldgen = true }\n"
+      "  function ModManager:LoadMods(wg)\n"
+      "    if not self.worldgen and self.mods ~= nil then\n"
+      "      self.mods = { { modname = 'after_crash' } }\n"
+      "    end\n"
+      "  end\n"
+      "  ORIG_LOADMODS = ModManager.LoadMods\n"
+      "end\n"
+      "require('mods')\n"
+      "assert(ModManager.LoadMods ~= ORIG_LOADMODS)\n"
+      "-- Early bail #1: self.worldgen == true must leave wrapper armed\n"
+      "ModManager:LoadMods(false)\n"
+      "assert(#EXEC_ORDER == 0)\n"
+      "assert(ModManager.LoadMods ~= ORIG_LOADMODS, '2B-06 disarmed wrapper on self.worldgen bail!')\n"
+      "-- Early bail #2: non-table self.mods must leave wrapper armed\n"
+      "ModManager.worldgen = false\n"
+      "ModManager:LoadMods(false)\n"
+      "assert(#EXEC_ORDER == 0)\n"
+      "assert(ModManager.LoadMods ~= ORIG_LOADMODS, '2B-06 disarmed wrapper on non-table self.mods bail!')\n"
+      "-- Real LoadMods(false) afterwards must still dispatch and then restore\n"
+      "ModManager.mods = {}\n"
+      "ModManager:LoadMods(false)\n"
+      "assert(#EXEC_ORDER == 1 and EXEC_ORDER[1] == 'after_crash', '2B-06 missed real LoadMods after early bail!')\n"
+      "assert(ModManager.LoadMods == ORIG_LOADMODS, '2B-06 did not restore LoadMods after real dispatch!')\n"
+    );
+    lua_close(Lb6);
+  }
+  {
+    lua_State *Lb6_empty = new_dst_like_state(1);
+    must_dostring(Lb6_empty,
+      "EXEC_ORDER = {}\n"
+      "package.preload['mods'] = function()\n"
+      "  ModManager = { mods = {}, failedmods = {}, worldgen = false }\n"
+      "  function ModManager:LoadMods() self.mods = {} end\n"
+      "  ORIG_LOADMODS = ModManager.LoadMods\n"
+      "end\n"
+      "require('mods')\n"
+      "assert(ModManager.LoadMods ~= ORIG_LOADMODS)\n"
+      "ModManager:LoadMods(false)\n"
+      "assert(#EXEC_ORDER == 0)\n"
+      "assert(ModManager.LoadMods == ORIG_LOADMODS, '2B-06 did not restore LoadMods on 0-mod run!')\n"
+    );
+    lua_close(Lb6_empty);
+  }
+
+  /* --- Test Pass 2d: 2B-07 inherited ModWrangler.LoadMods restored via rawset(..., nil) --- */
+  {
+    lua_State *Lb7 = new_dst_like_state(1);
+    must_dostring(Lb7,
+      "EXEC_ORDER = {}\n"
+      "PATCH_CALLS = 0\n"
+      "package.preload['mods'] = function()\n"
+      "  ModWrangler = {}\n"
+      "  ModWrangler.__index = ModWrangler\n"
+      "  function ModWrangler:LoadMods()\n"
+      "    self.mods = { { modname = 'after_crash' } }\n"
+      "  end\n"
+      "  ModManager = setmetatable({ mods = {}, failedmods = {}, worldgen = false }, ModWrangler)\n"
+      "  assert(rawget(ModManager, 'LoadMods') == nil)\n"
+      "end\n"
+      "require('mods')\n"
+      "assert(rawget(ModManager, 'LoadMods') ~= nil, '2B-07 hook not installed')\n"
+      "ModManager:LoadMods(false)\n"
+      "assert(#EXEC_ORDER == 1 and EXEC_ORDER[1] == 'after_crash')\n"
+      "assert(rawget(ModManager, 'LoadMods') == nil, '2B-07 restore left raw shadow on ModManager!')\n"
+      "assert(ModManager.LoadMods == ModWrangler.LoadMods)\n"
+      "local orig = ModWrangler.LoadMods\n"
+      "function ModWrangler:LoadMods(...)\n"
+      "  PATCH_CALLS = PATCH_CALLS + 1\n"
+      "  return orig(self, ...)\n"
+      "end\n"
+      "assert(ModManager.LoadMods == ModWrangler.LoadMods)\n"
+      "ModManager:LoadMods(false)\n"
+      "assert(PATCH_CALLS == 1, '2B-07 ModWrangler.LoadMods class patch was shadowed!')\n"
+    );
+    lua_close(Lb7);
   }
 
   /* --- Test Pass 3: Fresh lua_State (simulating DST Reset()) re-runs cleanly --- */

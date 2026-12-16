@@ -372,9 +372,41 @@ static void test_opt48_bullet_mt_v2(void)
   sj_bt_compute_substep_params(dt30, 0, 0, dt30, dt60, &max_sub, &fixed_dt);
   assert(max_sub == 4 && fabsf(fixed_dt - dt60) < 1e-7f);
 
-  /* True 60 Hz tick (dt = 1/60) in 60 Hz mode with cap == 1 -> maxSubSteps == 1. */
+  /* ALL 60 Hz physics worlds unconditionally floor eff_cap >= 2 (eliminating
+     41..59 FPS & 1.01x..1.49x m_localTime rollover substep loss, with 0% extra
+     work at steady 60 Hz 1x since Bullet runs min(numSubSteps, maxSubSteps)). */
   sj_bt_compute_substep_params(dt60, 0, 1, dt30, dt60, &max_sub, &fixed_dt);
-  assert(max_sub == 1 && fabsf(fixed_dt - dt60) < 1e-7f);
+  assert(max_sub == 2 && fabsf(fixed_dt - dt60) < 1e-7f);
+
+  sj_bt_compute_substep_params(1.0f / 50.0f, 0, 1, dt30, dt60, &max_sub, &fixed_dt);
+  assert(max_sub == 2 && fabsf(fixed_dt - dt60) < 1e-7f);
+
+  /* Rollover regression: 60 frames at 50 FPS (dt = 0.020s, total 1.20s) MUST
+     match uncapped stock Bullet (maxSubSteps=4) with 0 dropped rollover substeps
+     (whereas capping at 1 would drop to 60 substeps, losing ~16% physics speed). */
+  {
+    float local_time = 0.0f, stock_lt = 0.0f;
+    int total_sub = 0, stock_sub = 0;
+    int f;
+    for (f = 0; f < 60; f++) {
+      int n = 0, sn = 0;
+      sj_bt_compute_substep_params(0.020f, 0, 1, dt30, dt60, &max_sub, &fixed_dt);
+      local_time += 0.020f;
+      if (local_time >= fixed_dt) {
+        n = (int)(local_time / fixed_dt);
+        local_time -= (float)n * fixed_dt;
+      }
+      total_sub += (n > max_sub) ? max_sub : n;
+
+      stock_lt += 0.020f;
+      if (stock_lt >= fixed_dt) {
+        sn = (int)(stock_lt / fixed_dt);
+        stock_lt -= (float)sn * fixed_dt;
+      }
+      stock_sub += (sn > 4) ? 4 : sn;
+    }
+    assert(total_sub == stock_sub && total_sub >= 71);
+  }
 
   printf("  [PASS] test_opt48_bullet_mt_v2\n");
 }

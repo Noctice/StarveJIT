@@ -237,7 +237,7 @@ static int l_kleiregistermods(lua_State *L)
 /*
 ** Sandboxed io.open(filename [, mode])
 ** Matches official DST:
-**   - Rejects absolute paths and ".." traversal with (nil, "invalid filepath")
+**   - Rejects absolute paths and ".." traversal by raising luaL_error("invalid filepath")
 **   - For write/append/update modes ('w', 'a', '+'), requires first path
 **     component to be "unsafedata" (matching DST's liolib.c check!)
 **   - Resolves path relative to data_root and delegates to original io.open
@@ -278,12 +278,24 @@ static int l_sandboxed_io_open(lua_State *L)
 
 static void apply_io_os_sandbox(lua_State *L)
 {
-  /* Sandbox io: wrap io.open, remove io.popen & io.tmpfile (matching DST). */
+  /* Sandbox io: wrap io.open idempotently, remove io.popen & io.tmpfile (matching DST). */
   lua_getglobal(L, "io");
   if (lua_istable(L, -1)) {
-    lua_getfield(L, -1, "open");
+    lua_getfield(L, LUA_REGISTRYINDEX, SJ_DST_IO_ORIG);
+    if (lua_isnil(L, -1)) {
+      lua_pop(L, 1);
+      lua_getfield(L, -1, "open");
+      if (lua_isfunction(L, -1) && lua_tocfunction(L, -1) != l_sandboxed_io_open) {
+        lua_setfield(L, LUA_REGISTRYINDEX, SJ_DST_IO_ORIG);
+      } else {
+        lua_pop(L, 1);
+      }
+    } else {
+      lua_pop(L, 1);
+    }
+    lua_getfield(L, LUA_REGISTRYINDEX, SJ_DST_IO_ORIG);
     if (lua_isfunction(L, -1)) {
-      lua_setfield(L, LUA_REGISTRYINDEX, SJ_DST_IO_ORIG);
+      lua_pop(L, 1);
       lua_pushcfunction(L, l_sandboxed_io_open);
       lua_setfield(L, -2, "open");
     } else {
@@ -346,8 +358,8 @@ static int l_dst_errhandler(lua_State *L)
 int starvejit_dst_open(lua_State *L, const StarveJITDSTConfig *cfg)
 {
   SJDSTState *st;
-  const char *data_root = (cfg && cfg->data_root) ? cfg->data_root : ".";
-  const char *mods_root = (cfg && cfg->mods_root) ? cfg->mods_root : "";
+  const char *data_root = (cfg && cfg->data_root && cfg->data_root[0]) ? cfg->data_root : ".";
+  const char *mods_root = (cfg && cfg->mods_root) ? cfg->mods_root : "../mods";
 
   st = (SJDSTState *)lua_newuserdata(L, sizeof(SJDSTState));
   memset(st, 0, sizeof(*st));

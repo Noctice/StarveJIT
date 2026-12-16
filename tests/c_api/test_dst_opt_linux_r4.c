@@ -96,20 +96,42 @@ static void test_opt14_fixed_update_pacing(void)
     TEST_ASSERT(total_ticks == (int)floor(total_in / (double)TICK_DT + 1e-6));
   }
 
-  /* 3. Non-unit time_scale (0.5x and 2.0x) respects scaled budget & zero drift. */
+  /* 3. Non-unit time_scale:
+        - time_scale > 1.01f (e.g. TheSim:SetTimeScale(2)) clears backlog and
+          passes dt directly so accelerated simulation is NEVER throttled!
+        - time_scale <= 1.01f (e.g. 0.5x slow motion) respects scaled budget. */
   {
     SjFixedUpdatePacer p = { NULL, 0.0f };
-    float step = sj_fixed_update_pace(&p, &sim_a, 0.10f, 2.0f, 0.0f, 0.0f, 0);
-    /* scaled = step * 2.0 <= 0.033330f -> step <= 0.016665f */
-    TEST_ASSERT(step * 2.0f <= TICK_DT);
-    TEST_ASSERT(step > 0.016f);
-    TEST_ASSERT(fabsf((step + p.backlog) - 0.10f) < 1e-6f);
+    /* Prime non-zero backlog at 1.0x, then switch to 2.0x -> clears backlog & passes dt directly */
+    (void)sj_fixed_update_pace(&p, &sim_a, 0.12f, 1.0f, 0.0f, 0.0f, 0);
+    TEST_ASSERT(p.backlog > 0.05f);
+    float step = sj_fixed_update_pace(&p, &sim_a, 0.033333335f, 2.0f, 0.0f, 0.0f, 0);
+    TEST_ASSERT(fabsf(step - 0.033333335f) < 1e-7f);
+    TEST_ASSERT(p.backlog == 0.0f);
+
+    /* Large dt at time_scale = 2.0f passes through untouched (never throttled) */
+    float step_hi = sj_fixed_update_pace(&p, &sim_a, 0.10f, 2.0f, 0.0f, 0.0f, 0);
+    TEST_ASSERT(fabsf(step_hi - 0.10f) < 1e-7f);
+    TEST_ASSERT(p.backlog == 0.0f);
+
+    /* Boundary check: 1.01f still paces; 1.02f passes through */
+    float step_b1 = sj_fixed_update_pace(&p, &sim_a, 0.10f, 1.01f, 0.0f, 0.0f, 0);
+    TEST_ASSERT(step_b1 * 1.01f <= TICK_DT);
+    TEST_ASSERT(p.backlog > 0.05f);
+    float step_b2 = sj_fixed_update_pace(&p, &sim_a, 0.10f, 1.02f, 0.0f, 0.0f, 0);
+    TEST_ASSERT(fabsf(step_b2 - 0.10f) < 1e-7f);
+    TEST_ASSERT(p.backlog == 0.0f);
 
     /* time_scale = 0.5x: 0.05s raw -> 0.025s scaled < max_scaled -> full passthrough */
     SjFixedUpdatePacer p2 = { NULL, 0.0f };
     float step2 = sj_fixed_update_pace(&p2, &sim_a, 0.05f, 0.5f, 0.0f, 0.0f, 0);
     TEST_ASSERT(fabsf(step2 - 0.05f) < 1e-6f);
     TEST_ASSERT(p2.backlog == 0.0f);
+
+    /* time_scale = 0.5x: 0.10s raw -> 0.05s scaled > max_scaled -> paced with zero drift */
+    float step3 = sj_fixed_update_pace(&p2, &sim_a, 0.10f, 0.5f, 0.0f, 0.0f, 0);
+    TEST_ASSERT(step3 * 0.5f <= TICK_DT);
+    TEST_ASSERT(fabsf((step3 + p2.backlog) - 0.10f) < 1e-6f);
   }
 
   /* 4. Pause/reset and sim switch clear backlog; time_scale <= 0 passes through. */

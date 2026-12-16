@@ -61,6 +61,58 @@ extern int32_t sj_opt_ut_dir_ent_flush_local_dirty_nv(void *proxy);
 extern int32_t sj_opt_ut_dir_ent_retire(void *proxy, void (*fn_ent_retire)(void *));
 extern int     sj_opt_ut_luna_ent_retire(lua_State *L, void *proxy,
                                          void (*fn_ent_retire)(void *));
+extern size_t   sj_opt_ut_pw_ro_batch_cache_len(void);
+extern void     sj_opt_ut_pw_ro_setup(lua_State *L, const GCtab *ents,
+                                      const void *stock_fn, const void *class_idx);
+extern int      sj_opt_ut_pw_ro_comp_safe_cached(const GCtab *ct, int in_batch);
+extern uint32_t sj_opt_ut_pw_ro_slot_for_mt(const GCtab *mt, uint8_t *out_state,
+                                            uint32_t *out_gen, uint32_t *out_epoch);
+extern int      sj_opt_ut_phys_can_skip_wake_ro(const uint8_t *comp, int in_batch);
+extern void     sj_opt_ut_flush_batch_invalidate_lua(int empu_v2,
+                                                     int *ents_verified_inout,
+                                                     uint32_t *pw_epoch_out,
+                                                     uint32_t *ew_epoch_out);
+extern int      sj_opt_ut_wk_check_comp_ew(lua_State *L, const GCtab *comp,
+                                           const void *class_idx, int in_batch,
+                                           uint8_t *out_state);
+extern int      sj_opt_ut_wk_check_components_shared_api(lua_State *L, int ents_idx,
+                                                         uint32_t guid,
+                                                         const void *class_idx,
+                                                         int clear_first);
+extern uint8_t  sj_opt_ut_ew_r12_state_for_mt(const GCtab *mt);
+extern int      sj_opt_ut_luna_mt_matches(lua_State *L, const GCstr *cn_str,
+                                          const GCtab *mt, int opt75d,
+                                          const void *poison_reg_node);
+extern int      sj_opt_ut_source_is_stock_script(const char *src, const char *rel);
+extern int      sj_opt_ut_pw_check_components_cached(lua_State *L, int ents_idx,
+                                                     uint32_t guid, int class_idx,
+                                                     int empu_v2, int in_batch);
+extern int      sj_opt_ut_try_skip_on_physics_wake(void *phys_comp, int in_batch,
+                                                   int *pw_verified_inout,
+                                                   int *ents_verified_inout,
+                                                   int *ew_verified_inout,
+                                                   int *es_verified_inout,
+                                                   uint32_t *pw_epoch_out,
+                                                   uint32_t *ew_epoch_out);
+extern void     sj_opt_ut_bump_pw_lua_ran_seq(void);
+extern void     sj_opt_ut_set_batch_ents_verified(int v);
+extern void     sj_opt_ut_phys_update_active_hook(void *comp, uint8_t notify_lua,
+                                                   void (*mock_orig)(void *, uint8_t),
+                                                   int wake_skip_installed,
+                                                   int in_defer, int empu_v2,
+                                                   int *ents_verified_inout,
+                                                   int *ew_verified_inout,
+                                                   int *es_verified_inout,
+                                                   uint32_t *pw_epoch_out,
+                                                   uint32_t *ew_epoch_out);
+extern int      sj_opt_ut_try_skip_on_entity_wake(const uint8_t *sim, uint32_t guid,
+                                                  int in_batch,
+                                                  int *ew_verified_inout,
+                                                  int *ew_recheck_inout);
+extern int      sj_opt_ut_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid,
+                                                   int in_batch,
+                                                   int *es_verified_inout,
+                                                   int *es_recheck_inout);
 
 static int g_fail = 0;
 
@@ -502,6 +554,13 @@ static void test_wave12_starvejit_2r_and_setpos_linux(void)
         g_w12_lin_retire_calls == 1 && g_w12_lin_retire_last_ent == (void *)ent,
         "Linux DB Retire: live entity succeeds");
 
+  /* A-06: Direct-Bridge Entity:Retire skips when sim->mGameState (+0xe0)->+0x38 == 2 */
+  *(uint32_t *)(gs + 0x38) = 2u;
+  CHECK(sj_opt_ut_dir_ent_retire(proxy, w12_lin_mock_ent_retire) == 0 &&
+        g_w12_lin_retire_calls == 1,
+        "A-06 Linux DB Retire: skips cleanly when game state == 2");
+  *(uint32_t *)(gs + 0x38) = 1u;
+
   /* 3. Luna-thunk Linux Entity:Retire (stale, extra args, state==2 skip, stack growth) */
   {
     lua_State *L = luaL_newstate();
@@ -563,6 +622,702 @@ static void test_wave12_starvejit_2r_and_setpos_linux(void)
   }
 }
 
+/* =========================================================================
+** Wave 15 Linux P0/P1/P2 Regression Tests:
+**   - DST P0-1: RO batch MT cache sized to 256 (slots 64..255 safe)
+**   - DST P0-2: LunaThunk cached registry Node UAF on lj_tab_resize (opt75d=0 & 1)
+**   - DST P0-3: Canonical component-MT encoding 1=SAFE / 2=UNSAFE / 3=PROP parity
+**   - A-01/A-02/A-03/A-05/A-16: batch scope, O(1) epoch invalidation, ents_verified
+**     reset, Ents metatable on missing GUID, normalized mainfunctions.lua, comp._ bail
+** ========================================================================= */
+static void test_wave15_p0_and_soundness_linux(void)
+{
+  /* 1. DST P0-1: Batch MT cache size == 256 and slots 64..255 work cleanly */
+  CHECK(sj_opt_ut_pw_ro_batch_cache_len() == 256u,
+        "P0-1: g_pw_ro_batch_mt_ptrs has 256 slots (matching SJ_PS_RO_MT_CACHE_SIZE)");
+
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(L != NULL, "luaL_newstate for Wave 15 Linux tests");
+    if (L) {
+      const GCtab *ents_t;
+      const void *stock_pw_fn;
+      const void *class_idx_fn;
+      int i, high_slots_hit = 0;
+
+      luaL_openlibs(L);
+
+      CHECK(luaL_dostring(L,
+          "Ents = {}\n"
+          "function OnPhysicsWake(guid) end\n"
+          "function ClassIndex(t, k) local p = rawget(t, '_')[k]; if p ~= nil then return p[1] end return getmetatable(t)[k] end\n"
+          "ALL_COMPS = {}\n"
+          "for i = 1, 320 do\n"
+          "  local mt = {}; mt.__index = mt\n"
+          "  local c = setmetatable({}, mt)\n"
+          "  ALL_COMPS[i] = { c = c, mt = mt }\n"
+          "end\n") == 0,
+          "P0-1: build 320 component classes");
+
+      lua_getglobal(L, "Ents");
+      ents_t = tabV(L->top - 1);
+      lua_pop(L, 1);
+      lua_getglobal(L, "OnPhysicsWake");
+      stock_pw_fn = (const void *)funcV(L->top - 1);
+      lua_pop(L, 1);
+      lua_getglobal(L, "ClassIndex");
+      class_idx_fn = (const void *)funcV(L->top - 1);
+      lua_pop(L, 1);
+
+      sj_opt_ut_pw_ro_setup(L, ents_t, stock_pw_fn, class_idx_fn);
+
+      lua_getglobal(L, "ALL_COMPS");
+      for (i = 1; i <= 320; i++) {
+        const GCtab *ct, *mt;
+        uint8_t st = 0u;
+        uint32_t gen = 0u, ep = 0u, slot;
+        lua_rawgeti(L, -1, i);
+        lua_getfield(L, -1, "c");
+        ct = tabV(L->top - 1);
+        lua_pop(L, 1);
+        lua_getfield(L, -1, "mt");
+        mt = tabV(L->top - 1);
+        lua_pop(L, 2);
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(ct, 1) == 1,
+              "P0-1: plain safe component returns 1 in batch");
+        slot = sj_opt_ut_pw_ro_slot_for_mt(mt, &st, &gen, &ep);
+        CHECK(slot < 256u && st == 1u && gen == ep,
+              "P0-1: slot < 256 populated with SAFE(1) & current epoch");
+        if (slot >= 64u)
+          high_slots_hit++;
+      }
+      lua_pop(L, 1);
+      CHECK(high_slots_hit >= 100,
+            "P0-1: exercised >= 100 cache writes into indices 64..255 cleanly");
+
+      /* 2. A-01 & A-02: Outside-batch NULL vs inside-batch O(1) epoch invalidation */
+      CHECK(luaL_dostring(L,
+          "MT_MUT = {}; MT_MUT.__index = MT_MUT\n"
+          "C_MUT = setmetatable({}, MT_MUT)\n") == 0,
+          "A-01: build mutable component MT");
+      {
+        const GCtab *c_mut, *mt_mut;
+        uint32_t ep_pw0 = 0u, ep_ew0 = 0u, ep_pw1 = 0u, ep_ew1 = 0u;
+        uint8_t st = 0u;
+        int ents_v = 1;
+
+        lua_getglobal(L, "C_MUT");
+        c_mut = tabV(L->top - 1);
+        lua_pop(L, 1);
+        lua_getglobal(L, "MT_MUT");
+        mt_mut = tabV(L->top - 1);
+        lua_pop(L, 1);
+
+        /* Warm batch cache as SAFE (1) for both PW RO and EW WK */
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_mut, 1) == 1,
+              "A-01: PW RO caches MT_MUT as SAFE inside batch");
+        (void)sj_opt_ut_pw_ro_slot_for_mt(mt_mut, &st, NULL, &ep_pw0);
+        CHECK(st == 1u, "A-01: PW RO state == 1 (SAFE)");
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_mut, class_idx_fn, 1, &st) == 1 && st == 1u,
+              "A-01: EW WK caches MT_MUT as SAFE(1) inside batch");
+
+        /* Lua adds OnPhysicsWake & OnEntityWake to MT_MUT */
+        CHECK(luaL_dostring(L,
+            "MT_MUT.OnPhysicsWake = function() end\n"
+            "MT_MUT.OnEntityWake  = function() end\n") == 0,
+            "A-01: mutate MT_MUT in Lua");
+
+        /* Outside batch (in_batch=0 -> NULL cache): MUST immediately return 0! */
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_mut, 0) == 0,
+              "A-01: outside-batch PW RO ignores stale batch cache and observes mutation");
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_mut, class_idx_fn, 0, NULL) == 0,
+              "A-01: outside-batch EW WK ignores stale batch cache and observes mutation");
+
+        /* Inside batch after sj_flush_batch_invalidate_lua(empu_v2=1):
+           A-02 clears ents_verified=0, A-01 bumps epochs O(1) without memset! */
+        sj_opt_ut_flush_batch_invalidate_lua(1, &ents_v, &ep_pw1, &ep_ew1);
+        CHECK(ents_v == 0, "A-02: sj_flush_batch_invalidate_lua(empu_v2=1) clears ents_verified=0");
+        CHECK(ep_pw1 != ep_pw0, "A-01: PW RO batch epoch bumped O(1)");
+        CHECK(ep_ew1 > 1u || ep_ew1 != ep_ew0, "A-01: EW R12 batch epoch bumped O(1)");
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_mut, 1) == 0,
+              "A-01: in-batch PW RO immediately observes OnPhysicsWake after epoch bump");
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_mut, class_idx_fn, 1, &st) == 0 && st == 2u,
+              "A-01/P0-3: in-batch EW WK immediately observes OnEntityWake & stores UNSAFE(2)");
+      }
+
+      /* 3. P0-3 & A-16: Canonical 1=SAFE / 2=UNSAFE / 3=PROP parity + comp._ bail */
+      CHECK(luaL_dostring(L,
+          "MT_UNSAFE = { OnPhysicsWake = function() end, OnEntityWake = function() end }\n"
+          "MT_UNSAFE.__index = MT_UNSAFE\n"
+          "C_UNSAFE = setmetatable({}, MT_UNSAFE)\n"
+          "MT_PROP = { __index = ClassIndex }\n"
+          "C_PROP_OK     = setmetatable({ _ = {} }, MT_PROP)\n"
+          "C_PROP_HAS    = setmetatable({ _ = { OnPhysicsWake = { function() end }, OnEntityWake = { function() end } } }, MT_PROP)\n"
+          "C_PROP_NIL_U  = setmetatable({}, MT_PROP)\n"
+          "C_PROP_NUM_U  = setmetatable({ _ = 42 }, MT_PROP)\n"
+          "Ents[701] = { components = { u = C_UNSAFE } }\n"
+          "Ents[702] = { components = { p = C_PROP_OK } }\n"
+          "Ents[703] = { components = { p = C_PROP_HAS } }\n") == 0,
+          "P0-3/A-16: build unsafe & Class(props) components");
+      {
+        const GCtab *c_unsafe, *c_prop_ok, *c_prop_has, *c_prop_nil, *c_prop_num;
+        uint8_t st = 0u;
+        int ents_idx;
+
+        lua_getglobal(L, "C_UNSAFE");    c_unsafe   = tabV(L->top - 1); lua_pop(L, 1);
+        lua_getglobal(L, "C_PROP_OK");   c_prop_ok  = tabV(L->top - 1); lua_pop(L, 1);
+        lua_getglobal(L, "C_PROP_HAS");  c_prop_has = tabV(L->top - 1); lua_pop(L, 1);
+        lua_getglobal(L, "C_PROP_NIL_U");c_prop_nil = tabV(L->top - 1); lua_pop(L, 1);
+        lua_getglobal(L, "C_PROP_NUM_U");c_prop_num = tabV(L->top - 1); lua_pop(L, 1);
+
+        /* P0-3: UNSAFE -> 2u, PROP -> 3u in BOTH PW RO and EW WK */
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_unsafe, 1) == 0,
+              "P0-3: PW RO rejects C_UNSAFE");
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_prop_ok, 1) == 1,
+              "P0-3: PW RO accepts C_PROP_OK (comp._ = {})");
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_prop_has, 1) == 0,
+              "P0-3: PW RO rejects C_PROP_HAS (comp._.OnPhysicsWake != nil)");
+
+        /* A-16: Missing or non-table comp._ MUST bail (return 0) in cached AND uncached paths! */
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_prop_nil, 1) == 0,
+              "A-16: PW RO cached bails on Class(props) with missing comp._");
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_prop_nil, 0) == 0,
+              "A-16: PW RO uncached bails on Class(props) with missing comp._");
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_prop_num, 1) == 0,
+              "A-16: PW RO cached bails on Class(props) with non-table comp._");
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_prop_num, 0) == 0,
+              "A-16: PW RO uncached bails on Class(props) with non-table comp._");
+
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_unsafe, class_idx_fn, 1, &st) == 0 && st == 2u,
+              "P0-3: EW WK caches C_UNSAFE as 2u (UNSAFE)");
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_prop_ok, class_idx_fn, 1, &st) == 1 && st == 3u,
+              "P0-3: EW WK caches C_PROP_OK as 3u (PROP)");
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_prop_has, class_idx_fn, 1, &st) == 0 && st == 3u,
+              "P0-3: EW WK rejects C_PROP_HAS via state 3u (PROP)");
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_prop_nil, class_idx_fn, 1, NULL) == 0 &&
+              sj_opt_ut_wk_check_comp_ew(L, c_prop_nil, class_idx_fn, 0, NULL) == 0 &&
+              sj_opt_ut_wk_check_comp_ew(L, c_prop_num, class_idx_fn, 1, NULL) == 0,
+              "A-16: EW WK cached & uncached bail when comp._ is nil or non-table");
+
+        /* P0-3 Cross-check: starvejit_check_components_no_field reading the EXACT cache
+           populated by sj_wk_check_comp_no_method_gctab (and vice versa!) */
+        lua_getglobal(L, "Ents");
+        ents_idx = lua_gettop(L);
+        CHECK(sj_opt_ut_wk_check_components_shared_api(L, ents_idx, 701u, class_idx_fn, 0) == 0,
+              "P0-3 parity: VM API reads state 2u (UNSAFE) written by Linux WK and returns 0");
+        CHECK(sj_opt_ut_wk_check_components_shared_api(L, ents_idx, 702u, class_idx_fn, 0) == 1,
+              "P0-3 parity: VM API reads state 3u (PROP) written by Linux WK and returns 1");
+        CHECK(sj_opt_ut_wk_check_components_shared_api(L, ents_idx, 703u, class_idx_fn, 0) == 0,
+              "P0-3 parity: VM API reads state 3u (PROP) with comp._.OnEntityWake and returns 0");
+        /* Reverse direction: VM API writes fresh cache -> assert exact raw state bytes! */
+        CHECK(sj_opt_ut_wk_check_components_shared_api(L, ents_idx, 701u, class_idx_fn, 1) == 0,
+              "P0-3 reverse: VM API writes UNSAFE(2) cleanly");
+        CHECK(sj_opt_ut_ew_r12_state_for_mt(tabref(c_unsafe->metatable)) == 2u,
+              "P0-3 reverse: VM API stored exact canonical 2u (UNSAFE) in g_ew_r12_mt_states");
+        CHECK(sj_opt_ut_wk_check_components_shared_api(L, ents_idx, 702u, class_idx_fn, 0) == 1,
+              "P0-3 reverse: VM API writes PROP(3) cleanly");
+        CHECK(sj_opt_ut_ew_r12_state_for_mt(tabref(c_prop_ok->metatable)) == 3u,
+              "P0-3 reverse: VM API stored exact canonical 3u (PROP) in g_ew_r12_mt_states");
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_unsafe, class_idx_fn, 1, &st) == 0 && st == 2u,
+              "P0-3 reverse: Linux WK observes UNSAFE(2) cleanly");
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_prop_ok, class_idx_fn, 1, &st) == 1 && st == 3u,
+              "P0-3 reverse: Linux WK observes PROP(3) cleanly");
+        lua_pop(L, 1);
+      }
+
+      /* 4. A-03: Ents metatable check inside cold missing-GUID branch */
+      {
+        uint8_t fake_sim[0x100], fake_ent[0x100], fake_comp[0x40];
+        memset(fake_sim, 0, sizeof(fake_sim));
+        memset(fake_ent, 0, sizeof(fake_ent));
+        memset(fake_comp, 0, sizeof(fake_comp));
+        *(lua_State **)(fake_sim + 0xd8) = L;
+        *(uint32_t *)(fake_ent + 0x08) = 999999u; /* Missing GUID in Ents */
+        *(void **)(fake_ent + 0xc8) = fake_sim;
+        *(void **)(fake_comp + 0x18) = fake_ent;
+
+        CHECK(sj_opt_ut_phys_can_skip_wake_ro(fake_comp, 0) == 1,
+              "A-03: missing GUID skips when Ents has no metatable");
+        CHECK(luaL_dostring(L, "setmetatable(Ents, { __index = function() return nil end })") == 0,
+              "A-03: attach metatable to Ents");
+        CHECK(sj_opt_ut_phys_can_skip_wake_ro(fake_comp, 0) == 0,
+              "A-03: missing GUID bails to Lua when Ents has a metatable");
+        CHECK(luaL_dostring(L, "setmetatable(Ents, nil)") == 0,
+              "A-03: clear Ents metatable");
+      }
+
+      /* 5. DST P0-2: Linux LunaThunk cached registry Node UAF safety (opt75d=1 AND opt75d=0) */
+      {
+        const GCstr *cn_str;
+        const GCtab *ent_mt, *other_mt;
+        int opt_mode;
+
+        luaL_newmetatable(L, "Entity");
+        ent_mt = tabV(L->top - 1);
+        lua_pop(L, 1);
+        lua_pushliteral(L, "Entity");
+        cn_str = strV(L->top - 1);
+        (void)luaL_ref(L, LUA_REGISTRYINDEX);
+
+        for (opt_mode = 0; opt_mode <= 1; opt_mode++) {
+          (void)sj_opt_ut_luna_mt_matches(L, NULL, NULL, opt_mode, NULL); /* reset */
+          CHECK(sj_opt_ut_luna_mt_matches(L, cn_str, ent_mt, opt_mode, NULL) == 1,
+                "P0-2 Linux: cold Luna MT match succeeds");
+          CHECK(sj_opt_ut_luna_mt_matches(L, cn_str, ent_mt, opt_mode, NULL) == 1,
+                "P0-2 Linux: warm Luna MT match succeeds");
+          /* Poison cached_reg_node to unmapped 0xdeadbeef while hmask matches! */
+          CHECK(sj_opt_ut_luna_mt_matches(L, cn_str, ent_mt, opt_mode,
+                                          (const void *)(uintptr_t)0xdeadbeefULL) == 1,
+                "P0-2 Linux: poisoned cached_reg_node safely re-probes without UAF");
+          /* Force real lj_tab_resize on LUA_REGISTRYINDEX */
+          for (i = 0; i < 600; i++) {
+            char kbuf[40];
+            snprintf(kbuf, sizeof(kbuf), "w15_lin_reg_%d_%d", opt_mode, i);
+            lua_pushinteger(L, i);
+            lua_setfield(L, LUA_REGISTRYINDEX, kbuf);
+          }
+          CHECK(sj_opt_ut_luna_mt_matches(L, cn_str, ent_mt, opt_mode, NULL) == 1,
+                "P0-2 Linux: survives 600-key lj_tab_resize on registry");
+        }
+        /* Replace registry["Entity"] -> rejects old MT, accepts new MT */
+        lua_newtable(L);
+        other_mt = tabV(L->top - 1);
+        lua_setfield(L, LUA_REGISTRYINDEX, "Entity");
+        CHECK(sj_opt_ut_luna_mt_matches(L, cn_str, ent_mt, 1, NULL) == 0 &&
+              sj_opt_ut_luna_mt_matches(L, cn_str, ent_mt, 0, NULL) == 0 &&
+              sj_opt_ut_luna_mt_matches(L, cn_str, other_mt, 1, NULL) == 1,
+              "P0-2 Linux: rejects stale MT and accepts replaced registry MT");
+      }
+
+      /* 6. A-05: Exact normalized scripts/mainfunctions.lua check */
+      CHECK(sj_opt_ut_source_is_stock_script("scripts/mainfunctions.lua", "scripts/mainfunctions.lua") == 1 &&
+            sj_opt_ut_source_is_stock_script("@scripts/mainfunctions.lua", "scripts/mainfunctions.lua") == 1 &&
+            sj_opt_ut_source_is_stock_script("@scripts\\mainfunctions.lua", "scripts/mainfunctions.lua") == 1 &&
+            sj_opt_ut_source_is_stock_script("@../data/scripts/mainfunctions.lua", "scripts/mainfunctions.lua") == 1 &&
+            sj_opt_ut_source_is_stock_script("@../mods/workshop-123/scripts/mainfunctions.lua", "scripts/mainfunctions.lua") == 0 &&
+            sj_opt_ut_source_is_stock_script("@scripts/mainfunctions.lua.bak", "scripts/mainfunctions.lua") == 0 &&
+            sj_opt_ut_source_is_stock_script("mainfunctions.lua", "scripts/mainfunctions.lua") == 0,
+            "A-05 Linux: normalized stock script check accepts stock and rejects mod paths");
+
+      sj_opt_ut_pw_ro_setup(NULL, NULL, NULL, NULL);
+      sj_dst_opt_on_lua_close(L);
+      lua_close(L);
+    }
+  }
+}
+
+/* =========================================================================
+** Round-2 Codex Track-2A Linux Regression Tests:
+**   - 2A-01: Legacy g_opt_empu_v2==0 out-of-batch MT cache scope
+**   - 2A-02: Physics sleep/wake & early-bail batch-cache invalidation
+**   - 2A-03: Cold missing raw inst.components inherited check
+**   - 2A-04: Self-indexing component metatable secondary __index check
+**   - 2A-05: EntityScript method monkey-patch invalidation (in-batch & out-of-batch)
+**   - 2A-06: Cyclic rawset(comp, "_", comp) terminates cleanly without stack overflow
+**   - 2A-10: Shared lazy epoch sync & generation-aware test state accessor
+** ========================================================================= */
+static int g_r2_phys_orig_calls = 0;
+static uint8_t g_r2_phys_orig_last_notify = 0u;
+static int g_r2_phys_mock_sim_lua_wake = 0;
+static int g_r2_phys_mock_repopulate_ents = 0;
+
+static void r2_mock_orig_phys_update_active(void *comp, uint8_t notify_lua)
+{
+  (void)comp;
+  g_r2_phys_orig_calls++;
+  g_r2_phys_orig_last_notify = notify_lua;
+  if (g_r2_phys_mock_sim_lua_wake)
+    sj_opt_ut_bump_pw_lua_ran_seq();
+  if (g_r2_phys_mock_repopulate_ents)
+    sj_opt_ut_set_batch_ents_verified(1);
+}
+
+static int r2_load_chunk_named(lua_State *L, const char *src, const char *name)
+{
+  if (luaL_loadbuffer(L, src, strlen(src), name) != 0)
+    return 0;
+  return lua_pcall(L, 0, 0, 0) == 0;
+}
+
+static void test_round2_track2a_linux(void)
+{
+  /* 1. 2A-02: sj_phys_update_active_hook sleep & post-wake invalidation */
+  {
+    uint8_t comp[0x100], body[0x100], ent[0x240];
+    int ents_v, ew_v, es_v;
+    uint32_t ep_pw0 = 0u, ep_ew0 = 0u, ep_pw1 = 0u, ep_ew1 = 0u;
+
+    memset(comp, 0, sizeof(comp));
+    memset(body, 0, sizeof(body));
+    memset(ent, 0, sizeof(ent));
+    *(void **)(comp + 0x18) = ent;
+    *(void **)(comp + 0x78) = body;
+
+    /* Baseline epochs */
+    sj_opt_ut_flush_batch_invalidate_lua(1, NULL, &ep_pw0, &ep_ew0);
+
+    /* (a) Sleep (want==0, in_bullet==1, notify_lua==0): skipped sleep -> ZERO invalidation */
+    comp[0xa4] = 0u; /* want = 0 */
+    *(void **)(body + 0xc0) = (void *)(uintptr_t)0x1234; /* in_bullet = 1 */
+    ents_v = 1; ew_v = 1; es_v = 1;
+    g_r2_phys_orig_calls = 0;
+    g_r2_phys_mock_sim_lua_wake = 0;
+    g_r2_phys_mock_repopulate_ents = 0;
+    sj_opt_ut_phys_update_active_hook(comp, 0u, r2_mock_orig_phys_update_active,
+                                      1, 0, 1, &ents_v, &ew_v, &es_v, &ep_pw1, &ep_ew1);
+    CHECK(g_r2_phys_orig_calls == 1 && ents_v == 1 && ew_v == 1 && es_v == 1 &&
+          ep_pw1 == ep_pw0 && ep_ew1 == ep_ew0,
+          "2A-02: skipped OnPhysicsSleep (notify_lua=0) leaves batch caches untouched");
+
+    /* (b) Sleep (want==0, in_bullet==1, notify_lua==1) WITH recursive repopulation during Lua! */
+    ents_v = 1; ew_v = 1; es_v = 1;
+    g_r2_phys_orig_calls = 0;
+    g_r2_phys_mock_repopulate_ents = 1; /* simulates recursive wake during OnPhysicsSleep */
+    sj_opt_ut_phys_update_active_hook(comp, 1u, r2_mock_orig_phys_update_active,
+                                      1, 0, 1, &ents_v, &ew_v, &es_v, &ep_pw1, &ep_ew1);
+    CHECK(g_r2_phys_orig_calls == 1 && ents_v == 0 && ew_v == 0 && es_v == 0 &&
+          ep_pw1 != ep_pw0 && ep_ew1 != ep_ew0,
+          "2A-02: OnPhysicsSleep (in_bullet, notify_lua=1) invalidates batch AFTER return");
+    ep_pw0 = ep_pw1; ep_ew0 = ep_ew1;
+
+    /* (c) Sleep (want==0, in_defer==1, notify_lua==1 vs 0) */
+    *(void **)(body + 0xc0) = NULL; /* in_bullet = 0 */
+    ents_v = 1; ew_v = 1; es_v = 1;
+    g_r2_phys_mock_repopulate_ents = 0;
+    sj_opt_ut_phys_update_active_hook(comp, 0u, r2_mock_orig_phys_update_active,
+                                      1, 1, 1, &ents_v, &ew_v, &es_v, &ep_pw1, &ep_ew1);
+    CHECK(ents_v == 1 && ew_v == 1 && es_v == 1 && ep_pw1 == ep_pw0 && ep_ew1 == ep_ew0,
+          "2A-02: skipped deferred OnPhysicsSleep (notify_lua=0) leaves batch untouched");
+
+    ents_v = 1; ew_v = 1; es_v = 1;
+    sj_opt_ut_phys_update_active_hook(comp, 1u, r2_mock_orig_phys_update_active,
+                                      1, 1, 1, &ents_v, &ew_v, &es_v, &ep_pw1, &ep_ew1);
+    CHECK(ents_v == 0 && ew_v == 0 && es_v == 0 && ep_pw1 != ep_pw0 && ep_ew1 != ep_ew0,
+          "2A-02: deferred OnPhysicsSleep (notify_lua=1) invalidates batch");
+    ep_pw0 = ep_pw1; ep_ew0 = ep_ew1;
+
+    /* (d) Wake (want==1, wake_skip_installed==1): skipped wake leaves batch hot! */
+    comp[0xa4] = 1u; /* want = 1 */
+    *(void **)(body + 0xc0) = NULL; /* !in_bullet && !in_defer */
+    ents_v = 1; ew_v = 1; es_v = 1;
+    g_r2_phys_orig_calls = 0;
+    g_r2_phys_mock_sim_lua_wake = 0;
+    g_r2_phys_mock_repopulate_ents = 0;
+    sj_opt_ut_phys_update_active_hook(comp, 1u, r2_mock_orig_phys_update_active,
+                                      1, 0, 1, &ents_v, &ew_v, &es_v, &ep_pw1, &ep_ew1);
+    CHECK(g_r2_phys_orig_calls == 1 && ents_v == 1 && ew_v == 1 && es_v == 1 &&
+          ep_pw1 == ep_pw0 && ep_ew1 == ep_ew0,
+          "2A-02: skipped OnPhysicsWake leaves batch caches untouched");
+
+    /* (e) Wake (want==1, wake_skip_installed==1): Lua wake ran + repopulated -> post-call invalidation! */
+    ents_v = 1; ew_v = 1; es_v = 1;
+    g_r2_phys_mock_sim_lua_wake = 1;
+    g_r2_phys_mock_repopulate_ents = 1;
+    sj_opt_ut_phys_update_active_hook(comp, 1u, r2_mock_orig_phys_update_active,
+                                      1, 0, 1, &ents_v, &ew_v, &es_v, &ep_pw1, &ep_ew1);
+    CHECK(ents_v == 0 && ew_v == 0 && es_v == 0 && ep_pw1 != ep_pw0 && ep_ew1 != ep_ew0,
+          "2A-02: non-skipped OnPhysicsWake invalidates batch AFTER return (even with recursive wake)");
+    ep_pw0 = ep_pw1; ep_ew0 = ep_ew1;
+
+    /* (f) Wake (want==1, wake_skip_installed==0, notify_lua==1): invalidates cleanly */
+    ents_v = 1; ew_v = 1; es_v = 1;
+    g_r2_phys_mock_sim_lua_wake = 0;
+    g_r2_phys_mock_repopulate_ents = 1;
+    sj_opt_ut_phys_update_active_hook(comp, 1u, r2_mock_orig_phys_update_active,
+                                      0, 0, 1, &ents_v, &ew_v, &es_v, &ep_pw1, &ep_ew1);
+    CHECK(ents_v == 0 && ew_v == 0 && es_v == 0 && ep_pw1 != ep_pw0 && ep_ew1 != ep_ew0,
+          "2A-02: OnPhysicsWake with wake_skip_installed=0 invalidates batch");
+  }
+
+  /* 2. 2A-01, 2A-02 (early-bail), 2A-03, 2A-04, 2A-05, 2A-06, 2A-10 in live Lua VM */
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(L != NULL, "luaL_newstate for Round-2 Track-2A Linux tests");
+    if (L) {
+      const GCtab *ents_t;
+      const void *stock_pw_fn, *class_idx_fn;
+      uint8_t fake_sim[0x100], fake_ent[0x100], fake_comp[0x40];
+
+      luaL_openlibs(L);
+      CHECK(r2_load_chunk_named(L,
+          "Ents = {}\n"
+          "function OnPhysicsWake(guid) end\n"
+          "function OnPhysicsSleep(guid) end\n"
+          "function OnEntityWake(guid) end\n"
+          "function OnEntitySleep(guid) end\n",
+          "@scripts/mainfunctions.lua"),
+          "R2: load stock mainfunctions.lua callbacks");
+      CHECK(r2_load_chunk_named(L,
+          "EntityScript = {}\n"
+          "EntityScript.__index = EntityScript\n"
+          "setmetatable(EntityScript, { __call = function() end })\n"
+          "function EntityScript:PushEvent(ev, data) end\n"
+          "function EntityScript:PushEvent_Internal(ev, data) end\n"
+          "function EntityScript:_EnableBrain_Internal() end\n"
+          "function EntityScript:_DisableBrain_Internal() end\n"
+          "function EntityScript:IsInLimbo() return false end\n",
+          "@scripts/entityscript.lua"),
+          "R2: load stock entityscript.lua methods");
+      CHECK(luaL_dostring(L,
+          "function ClassIndex(t, k) local p = rawget(t, '_')[k]; if p ~= nil then return p[1] end return getmetatable(t)[k] end\n") == 0,
+          "R2: define ClassIndex");
+
+      lua_getglobal(L, "Ents"); ents_t = tabV(L->top - 1); lua_pop(L, 1);
+      lua_getglobal(L, "OnPhysicsWake"); stock_pw_fn = (const void *)funcV(L->top - 1); lua_pop(L, 1);
+      lua_getglobal(L, "ClassIndex"); class_idx_fn = (const void *)funcV(L->top - 1); lua_pop(L, 1);
+
+      memset(fake_sim, 0, sizeof(fake_sim));
+      memset(fake_ent, 0, sizeof(fake_ent));
+      memset(fake_comp, 0, sizeof(fake_comp));
+      *(lua_State **)(fake_sim + 0xd8) = L;
+      *(void **)(fake_ent + 0xc8) = fake_sim;
+      *(void **)(fake_comp + 0x18) = fake_ent;
+
+      sj_opt_ut_pw_ro_setup(L, ents_t, stock_pw_fn, class_idx_fn);
+
+      /* --- 2A-02: early-bail return 0 exits in sj_try_skip_on_physics_wake invalidate batch! --- */
+      {
+        int pw_v = -1, ents_v = 1, ew_v = 1, es_v = 1;
+        uint32_t ep_pw0 = 0u, ep_ew0 = 0u, ep_pw1 = 0u, ep_ew1 = 0u;
+        sj_opt_ut_flush_batch_invalidate_lua(1, NULL, &ep_pw0, &ep_ew0);
+
+        *(uint32_t *)(fake_ent + 0x08) = 1001u;
+        /* (a) pw_verified < 0 early bail (line 29047) */
+        CHECK(sj_opt_ut_try_skip_on_physics_wake(fake_comp, 1, &pw_v, &ents_v, &ew_v, &es_v,
+                                                 &ep_pw1, &ep_ew1) == 0,
+              "2A-02: pw_verified < 0 returns 0");
+        CHECK(ents_v == 0 && ew_v == 0 && es_v == 0 && ep_pw1 != ep_pw0 && ep_ew1 != ep_ew0,
+              "2A-02: pw_verified < 0 early bail invalidates batch caches");
+        ep_pw0 = ep_pw1; ep_ew0 = ep_ew1;
+
+        /* (b) luaSJ_in_jit early bail (line 29006) */
+        pw_v = 0; ents_v = 1; ew_v = 1; es_v = 1;
+        setmref(G(L)->jit_base, L->base);
+        CHECK(sj_opt_ut_try_skip_on_physics_wake(fake_comp, 1, &pw_v, &ents_v, &ew_v, &es_v,
+                                                 &ep_pw1, &ep_ew1) == 0,
+              "2A-02: luaSJ_in_jit returns 0");
+        setmref(G(L)->jit_base, NULL);
+        CHECK(ents_v == 0 && ew_v == 0 && es_v == 0 && ep_pw1 != ep_pw0 && ep_ew1 != ep_ew0,
+              "2A-02: luaSJ_in_jit early bail invalidates batch caches");
+        ep_pw0 = ep_pw1; ep_ew0 = ep_ew1;
+
+        /* (c) Non-table _G.Ents early bail (line 29095) */
+        CHECK(luaL_dostring(L, "SavedEnts = Ents; Ents = nil") == 0, "2A-02: nil Ents");
+        pw_v = 0; ents_v = 1; ew_v = 1; es_v = 1;
+        CHECK(sj_opt_ut_try_skip_on_physics_wake(fake_comp, 1, &pw_v, &ents_v, &ew_v, &es_v,
+                                                 &ep_pw1, &ep_ew1) == 0,
+              "2A-02: nil _G.Ents returns 0");
+        CHECK(ents_v == 0 && ew_v == 0 && es_v == 0 && ep_pw1 != ep_pw0 && ep_ew1 != ep_ew0,
+              "2A-02: nil _G.Ents early bail invalidates batch caches");
+        CHECK(luaL_dostring(L, "Ents = SavedEnts; SavedEnts = nil") == 0, "2A-02: restore Ents");
+      }
+
+      /* --- 2A-01: Legacy g_opt_empu_v2==0 out-of-batch cache does NOT persist across mutations --- */
+      CHECK(luaL_dostring(L,
+          "MT_LEG = {}; MT_LEG.__index = MT_LEG\n"
+          "Ents[2001] = { components = { c = setmetatable({}, MT_LEG) } }\n") == 0,
+          "2A-01: build legacy test entity");
+      {
+        int ents_idx;
+        lua_getglobal(L, "Ents");
+        ents_idx = lua_gettop(L);
+        /* Out-of-batch (in_batch=0, empu_v2=0): SAFE initially */
+        CHECK(sj_opt_ut_pw_check_components_cached(L, ents_idx, 2001u, 0, 0, 0) == 1,
+              "2A-01: legacy out-of-batch safe component returns 1");
+        /* Mutate MT_LEG in Lua without batch invalidation */
+        CHECK(luaL_dostring(L, "MT_LEG.OnPhysicsWake = function() end") == 0,
+              "2A-01: mutate MT_LEG.OnPhysicsWake");
+        /* Out-of-batch MUST immediately observe mutation (returns 0, NOT stale cached 1)! */
+        CHECK(sj_opt_ut_pw_check_components_cached(L, ents_idx, 2001u, 0, 0, 0) == 0,
+              "2A-01: legacy out-of-batch immediately sees MT_LEG.OnPhysicsWake without invalidation");
+        lua_pop(L, 1);
+      }
+
+      /* --- 2A-03: Cold missing raw inst.components inherited via metatable --- */
+      CHECK(luaL_dostring(L,
+          "MT_INH_COMPS = { components = { c = { OnPhysicsWake = function() end } } }\n"
+          "MT_INH_COMPS.__index = MT_INH_COMPS\n"
+          "Ents[2002] = setmetatable({}, MT_INH_COMPS)\n"
+          "Ents[2003] = {}\n") == 0,
+          "2A-03: build entities with missing raw components");
+      {
+        int ents_idx;
+        lua_getglobal(L, "Ents");
+        ents_idx = lua_gettop(L);
+        CHECK(sj_opt_ut_pw_check_components_cached(L, ents_idx, 2002u, 0, 0, 0) == -1,
+              "2A-03: legacy probe bails (-1) when raw inst.components is nil and inst has metatable");
+        CHECK(sj_opt_ut_pw_check_components_cached(L, ents_idx, 2003u, 0, 0, 0) == 1,
+              "2A-03: legacy probe accepts (1) when raw inst.components is nil and inst has NO metatable");
+        lua_pop(L, 1);
+      }
+      /* Direct EntityWake / EntitySleep probes with missing raw inst.components on EntityScript */
+      CHECK(luaL_dostring(L,
+          "EntityScript.components = { c = { OnEntityWake = function() end, OnEntitySleep = function() end } }\n"
+          "Ents[2004] = setmetatable({}, EntityScript)\n" /* NO raw .components! */
+          "Ents[2005] = setmetatable({ components = {} }, EntityScript)\n") == 0,
+          "2A-03: build EntityScript instances with inherited vs raw empty components");
+      {
+        int ew_v = 0, ew_rc = 0, es_v = 0, es_rc = 0;
+        CHECK(sj_opt_ut_try_skip_on_entity_wake(fake_sim, 2005u, 1, &ew_v, &ew_rc) == 1,
+              "2A-03: raw empty components skips OnEntityWake");
+        CHECK(sj_opt_ut_try_skip_on_entity_sleep(fake_sim, 2005u, 1, &es_v, &es_rc) == 1,
+              "2A-03: raw empty components skips OnEntitySleep");
+        CHECK(sj_opt_ut_try_skip_on_entity_wake(fake_sim, 2004u, 1, &ew_v, &ew_rc) == 0,
+              "2A-03: missing raw inst.components on EntityScript bails OnEntityWake to Lua");
+        CHECK(sj_opt_ut_try_skip_on_entity_sleep(fake_sim, 2004u, 1, &es_v, &es_rc) == 0,
+              "2A-03: missing raw inst.components on EntityScript bails OnEntitySleep to Lua");
+        CHECK(luaL_dostring(L, "EntityScript.components = nil") == 0,
+              "2A-03: clean up EntityScript.components");
+      }
+
+      /* --- 2A-04: Self-indexing component metatable with secondary __index inheritance --- */
+      /* Re-pin RO globals (2A-02's sj_try_skip_on_physics_wake initialized g_pw_L and cleared RO refs). */
+      sj_opt_ut_pw_ro_setup(L, ents_t, stock_pw_fn, class_idx_fn);
+      CHECK(luaL_dostring(L,
+          "OOP_BASE = { OnEntityWake = function() end, OnPhysicsWake = function() end }\n"
+          "OOP_MT = {}; OOP_MT.__index = OOP_MT\n"
+          "setmetatable(OOP_MT, { __index = OOP_BASE })\n"
+          "C_OOP = setmetatable({}, OOP_MT)\n"
+          "STOCK_MT = {}; STOCK_MT.__index = STOCK_MT\n"
+          "setmetatable(STOCK_MT, { __call = function() end })\n"
+          "C_STOCK = setmetatable({}, STOCK_MT)\n"
+          "OOP_PROP_MT = { __index = ClassIndex }\n"
+          "setmetatable(OOP_PROP_MT, { __index = OOP_BASE })\n"
+          "C_OOP_PROP = setmetatable({ _ = {} }, OOP_PROP_MT)\n"
+          "Ents[2006] = { components = { oop = C_OOP } }\n"
+          "Ents[2007] = { components = { st = C_STOCK } }\n"
+          "Ents[2008] = { components = { op = C_OOP_PROP } }\n") == 0,
+          "2A-04: build self-indexing mod OOP & stock Class() component metatables");
+      {
+        const GCtab *c_oop, *c_stock, *c_oop_prop;
+        uint8_t st = 0u;
+        int ents_idx, cidx_idx;
+        lua_getglobal(L, "C_OOP");      c_oop      = tabV(L->top - 1); lua_pop(L, 1);
+        lua_getglobal(L, "C_STOCK");    c_stock    = tabV(L->top - 1); lua_pop(L, 1);
+        lua_getglobal(L, "C_OOP_PROP"); c_oop_prop = tabV(L->top - 1); lua_pop(L, 1);
+
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_oop, class_idx_fn, 1, &st) == 0 && st == 2u,
+              "2A-04: WK classifies self-indexing mod OOP metatable as UNSAFE(2)");
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_oop_prop, class_idx_fn, 1, &st) == 0 && st == 2u,
+              "2A-04: WK classifies Class(props) metatable with secondary __index as UNSAFE(2)");
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_stock, class_idx_fn, 1, &st) == 1 && st == 1u,
+              "2A-04: WK still classifies stock Class() ({__call=...}, no __index) as SAFE(1)");
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_oop, 1) == 0 &&
+              sj_opt_ut_pw_ro_comp_safe_cached(c_oop, 0) == 0,
+              "2A-04: PW RO rejects self-indexing mod OOP metatable");
+
+        lua_getglobal(L, "Ents"); ents_idx = lua_gettop(L);
+        lua_getglobal(L, "ClassIndex"); cidx_idx = lua_gettop(L);
+        CHECK(sj_opt_ut_pw_check_components_cached(L, ents_idx, 2006u, cidx_idx, 0, 0) == 0,
+              "2A-04: legacy PW rejects self-indexing mod OOP metatable");
+        CHECK(sj_opt_ut_pw_check_components_cached(L, ents_idx, 2008u, cidx_idx, 0, 0) == 0,
+              "2A-04: legacy PW rejects Class(props) with secondary __index");
+        CHECK(sj_opt_ut_pw_check_components_cached(L, ents_idx, 2007u, cidx_idx, 0, 0) == 1,
+              "2A-04: legacy PW accepts stock Class() metatable");
+        lua_pop(L, 2);
+      }
+
+      /* --- 2A-05: EntityScript.PushEvent monkey-patch caught in-batch & out-of-batch --- */
+      {
+        int ew_v = 0, ew_rc = 0, es_v = 0, es_rc = 0;
+        /* Warm both in-batch and out-of-batch verification with stock EntityScript */
+        CHECK(sj_opt_ut_try_skip_on_entity_wake(fake_sim, 2005u, 1, &ew_v, &ew_rc) == 1 && ew_v == 1,
+              "2A-05: initial in-batch OnEntityWake skip succeeds");
+        CHECK(sj_opt_ut_try_skip_on_entity_sleep(fake_sim, 2005u, 1, &es_v, &es_rc) == 1 && es_v == 1,
+              "2A-05: initial in-batch OnEntitySleep skip succeeds");
+        CHECK(sj_opt_ut_try_skip_on_entity_sleep(fake_sim, 2005u, 0, NULL, NULL) == 1,
+              "2A-05: initial out-of-batch OnEntitySleep skip succeeds");
+
+        /* Mod monkey-patches EntityScript.PushEvent while keeping _G.OnEntityWake/Sleep UNCHANGED! */
+        CHECK(luaL_dostring(L,
+            "SavedPushEvent = EntityScript.PushEvent\n"
+            "EntityScript.PushEvent = function(self, ev, data) end\n") == 0,
+            "2A-05: monkey-patch EntityScript.PushEvent");
+
+        /* Out-of-batch OnEntitySleep MUST catch patch immediately even WITHOUT flush invalidation! */
+        CHECK(sj_opt_ut_try_skip_on_entity_sleep(fake_sim, 2005u, 0, NULL, NULL) == 0,
+              "2A-05: out-of-batch OnEntitySleep immediately detects patched EntityScript.PushEvent");
+
+        /* In-batch with ew_recheck=1 / es_recheck=1 MUST also detect patch! */
+        ew_v = 1; ew_rc = 1; es_v = 1; es_rc = 1;
+        CHECK(sj_opt_ut_try_skip_on_entity_wake(fake_sim, 2005u, 1, &ew_v, &ew_rc) == 0 && ew_v == -1,
+              "2A-05: in-batch OnEntityWake recheck detects patched EntityScript.PushEvent");
+        CHECK(sj_opt_ut_try_skip_on_entity_sleep(fake_sim, 2005u, 1, &es_v, &es_rc) == 0 && es_v == -1,
+              "2A-05: in-batch OnEntitySleep recheck detects patched EntityScript.PushEvent");
+
+        /* After sj_flush_batch_invalidate_lua(empu_v2=1), batch ew_verified/es_verified reset to 0 */
+        sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+        ew_v = 0; ew_rc = 0; es_v = 0; es_rc = 0;
+        CHECK(sj_opt_ut_try_skip_on_entity_wake(fake_sim, 2005u, 1, &ew_v, &ew_rc) == 0,
+              "2A-05: post-invalidation OnEntityWake rejects patched EntityScript.PushEvent");
+        CHECK(sj_opt_ut_try_skip_on_entity_sleep(fake_sim, 2005u, 1, &es_v, &es_rc) == 0,
+              "2A-05: post-invalidation OnEntitySleep rejects patched EntityScript.PushEvent");
+
+        /* Restore original EntityScript.PushEvent -> works again after invalidation */
+        CHECK(luaL_dostring(L, "EntityScript.PushEvent = SavedPushEvent; SavedPushEvent = nil") == 0,
+              "2A-05: restore EntityScript.PushEvent");
+        sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+        CHECK(sj_opt_ut_try_skip_on_entity_sleep(fake_sim, 2005u, 0, NULL, NULL) == 1,
+              "2A-05: post-invalidation out-of-batch OnEntitySleep recovers after PushEvent restored");
+      }
+
+      /* --- 2A-06: Cyclic rawset(comp, "_", comp) terminates cleanly returning 0 --- */
+      CHECK(luaL_dostring(L,
+          "MT_CYC = { __index = ClassIndex }\n"
+          "C_CYC = setmetatable({}, MT_CYC)\n"
+          "rawset(C_CYC, '_', C_CYC)\n"
+          "C_CYC_VALID = setmetatable({ _ = {} }, MT_CYC)\n") == 0,
+          "2A-06: build cyclic and valid Class(props) components");
+      {
+        const GCtab *c_cyc, *c_cyc_valid;
+        lua_getglobal(L, "C_CYC");       c_cyc       = tabV(L->top - 1); lua_pop(L, 1);
+        lua_getglobal(L, "C_CYC_VALID"); c_cyc_valid = tabV(L->top - 1); lua_pop(L, 1);
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_cyc_valid, 0) == 1 &&
+              sj_opt_ut_pw_ro_comp_safe_cached(c_cyc_valid, 1) == 1,
+              "2A-06: valid Class(props) with plain comp._ = {} returns 1 (proves ClassIndex active)");
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_cyc, 0) == 0,
+              "2A-06: Linux uncached PW RO handles cyclic rawset(comp, '_', comp) without recursion");
+        CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_cyc, 1) == 0,
+              "2A-06: Linux cached PW RO handles cyclic rawset(comp, '_', comp) without recursion");
+      }
+
+      /* --- 2A-10: Shared lazy epoch sync & generation-aware state accessor --- */
+      CHECK(luaL_dostring(L,
+          "MT_EP = {}; MT_EP.__index = MT_EP\n"
+          "C_EP = setmetatable({}, MT_EP)\n"
+          "Ents[2010] = { components = { e = C_EP } }\n") == 0,
+          "2A-10: build epoch-sync test component");
+      {
+        const GCtab *c_ep, *mt_ep;
+        int ents_idx;
+        uint8_t st = 0u;
+        lua_getglobal(L, "C_EP");  c_ep  = tabV(L->top - 1); lua_pop(L, 1);
+        lua_getglobal(L, "MT_EP"); mt_ep = tabV(L->top - 1); lua_pop(L, 1);
+        lua_getglobal(L, "Ents");  ents_idx = lua_gettop(L);
+
+        CHECK(sj_opt_ut_wk_check_comp_ew(L, c_ep, class_idx_fn, 1, &st) == 1 && st == 1u,
+              "2A-10: populate SAFE(1) in g_ew_r12_mt");
+        CHECK(sj_opt_ut_ew_r12_state_for_mt(mt_ep) == 1u,
+              "2A-10: live state accessor returns SAFE(1)");
+        sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+        CHECK(sj_opt_ut_ew_r12_state_for_mt(mt_ep) == 0u,
+              "2A-10: generation-aware accessor returns 0u after invalidation");
+        CHECK(luaL_dostring(L, "MT_EP.OnEntityWake = function() end") == 0,
+              "2A-10: mutate MT_EP.OnEntityWake");
+        CHECK(sj_opt_ut_wk_check_components_shared_api(L, ents_idx, 2010u, class_idx_fn, 0) == 0,
+              "2A-10: shared API helper syncs epoch and observes mutation (returns 0)");
+        CHECK(sj_opt_ut_ew_r12_state_for_mt(mt_ep) == 2u,
+              "2A-10: accessor observes freshly written UNSAFE(2) from VM API");
+        lua_pop(L, 1);
+      }
+
+      sj_opt_ut_pw_ro_setup(NULL, NULL, NULL, NULL);
+      sj_dst_opt_on_lua_close(L);
+      lua_close(L);
+    }
+  }
+}
+
 int main(void)
 {
   test_retire_phys_waker_linux();
@@ -572,6 +1327,8 @@ int main(void)
   test_v117_setrot_and_setfaced_linux();
   test_v117_flush_local_dirty_nv_linux();
   test_wave12_starvejit_2r_and_setpos_linux();
+  test_wave15_p0_and_soundness_linux();
+  test_round2_track2a_linux();
   if (g_fail) {
     fprintf(stderr, "FAILED: %d assertion(s)\n", g_fail);
     return 1;

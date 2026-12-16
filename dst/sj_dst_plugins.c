@@ -1732,7 +1732,13 @@ static int sj_io2_popen(lua_State *L)
     f->fp = _wpopen(wprog, wmode);
   }
 #else
-  f->fp = popen(prog, mode);
+  {
+    /* POSIX popen() rejects 'b' with EINVAL; strip it after validation. */
+    char posix_mode[2];
+    posix_mode[0] = mode[0];
+    posix_mode[1] = '\0';
+    f->fp = popen(prog, posix_mode);
+  }
 #endif
   if (f->fp == NULL)
     return sj_io2_push_result(L, 0, prog);
@@ -2266,18 +2272,61 @@ static int sj_plugin_env_index(lua_State *L)
   return 1;
 }
 
-/* ctx.get_config(key) or ctx:get_config(key): upvalues = (owner_tbl, config_tbl, ctx_tbl) */
+/* Plugin env __newindex(t, key, val): upvalue 1 = captured _G.
+** Forward ordinary global writes to the captured _G, while keeping writes to
+** private stealth keys ("ffi", "jit", "io2") strictly plugin-local. */
+static int sj_plugin_env_newindex(lua_State *L)
+{
+  if (lua_type(L, 2) == LUA_TSTRING) {
+    size_t klen = 0;
+    const char *k = lua_tolstring(L, 2, &klen);
+    if (k && klen == 3 &&
+        (memcmp(k, "ffi", 3) == 0 ||
+         memcmp(k, "jit", 3) == 0 ||
+         memcmp(k, "io2", 3) == 0)) {
+      lua_pushvalue(L, 2);
+      lua_pushvalue(L, 3);
+      lua_rawset(L, 1);
+      return 0;
+    }
+  }
+  lua_pushvalue(L, 2);
+  lua_pushvalue(L, 3);
+  lua_settable(L, lua_upvalueindex(1));
+  return 0;
+}
+
+/* ctx.get_config(key) or ctx:get_config(key):
+** upvalues = (owner_tbl, config_tbl, ctx_tbl, state_tbl) */
 static int sj_plugin_ctx_get_config(lua_State *L)
 {
+  int top = lua_gettop(L);
   int key_idx = 1;
-  if (lua_gettop(L) >= 2 && lua_rawequal(L, 1, lua_upvalueindex(3)))
+  if (top >= 2 && lua_rawequal(L, 1, lua_upvalueindex(3)))
     key_idx = 2;
 
+  luaL_checkstack(L, 8, "plugin get_config");
   lua_pushliteral(L, "GetModConfigData");
   lua_rawget(L, lua_upvalueindex(1));
   if (lua_isfunction(L, -1)) {
-    lua_pushvalue(L, key_idx);
-    lua_call(L, 1, 1);
+    int saved_depth, status;
+    /* Isolate ordinary mod GetModConfigData from private plugin_depth so it
+    ** cannot resolve private ffi/jit via _G.require; restore unwind-safely. */
+    lua_getfield(L, lua_upvalueindex(4), "plugin_depth");
+    saved_depth = (int)lua_tointeger(L, -1);
+    lua_pop(L, 1);
+    lua_pushinteger(L, 0);
+    lua_setfield(L, lua_upvalueindex(4), "plugin_depth");
+
+    if (key_idx <= top) lua_pushvalue(L, key_idx);
+    else lua_pushnil(L);
+    status = lua_pcall(L, 1, 1, 0);
+
+    lua_pushinteger(L, saved_depth);
+    lua_setfield(L, lua_upvalueindex(4), "plugin_depth");
+
+    if (status != 0)
+      return lua_error(L);
     if (!lua_isnil(L, -1))
       return 1;
     lua_pop(L, 1);
@@ -2285,7 +2334,8 @@ static int sj_plugin_ctx_get_config(lua_State *L)
     lua_pop(L, 1);
   }
 
-  lua_pushvalue(L, key_idx);
+  if (key_idx <= top) lua_pushvalue(L, key_idx);
+  else lua_pushnil(L);
   lua_gettable(L, lua_upvalueindex(2));
   return 1;
 }
@@ -2347,29 +2397,43 @@ static int sj_plugin_services_get(lua_State *L)
 
 /* ctx.services:publish(id, val) or ctx.services.publish(id, val):
 ** Stages publication into staged_services_tbl; committed ONLY on pcall == 0.
-** upvalues = (committed_services_tbl, staged_services_tbl, iface_tbl, plugin_id_str) */
+** upvalues = (committed_services_tbl, staged_services_tbl, iface_tbl,
+**             plugin_id_str, allowed_services_tbl) */
 static int sj_plugin_services_publish(lua_State *L)
 {
   int id_idx = 1;
   int val_idx = 2;
   const char *id;
+  const char *plugin_id;
   if (lua_gettop(L) >= 2 && lua_rawequal(L, 1, lua_upvalueindex(3))) {
     id_idx = 2;
     val_idx = 3;
   }
   id = luaL_checkstring(L, id_idx);
   luaL_checkany(L, val_idx);
+  plugin_id = lua_tostring(L, lua_upvalueindex(4));
+  if (!plugin_id) plugin_id = "<unknown>";
   if (!sj_is_safe_id(id, SJ_PLUGIN_ID_MAX))
     return luaL_error(L, "invalid service id '%s'", id);
   if (strcmp(id, "vm.luajit") == 0 || strcmp(id, "io2") == 0 ||
       strcmp(id, "core.vm") == 0)
     return luaL_error(L, "cannot publish reserved service '%s'", id);
 
+  /* Verify publisher owns this service ID (plugin id or manifest provides). */
+  lua_pushstring(L, id);
+  lua_rawget(L, lua_upvalueindex(5));
+  if (!lua_toboolean(L, -1)) {
+    lua_pop(L, 1);
+    return luaL_error(L, "plugin '%s' is not authorized to publish service '%s'",
+                      plugin_id, id);
+  }
+  lua_pop(L, 1);
+
   lua_pushstring(L, id);
   lua_rawget(L, lua_upvalueindex(1));
   if (!lua_isnil(L, -1)) {
     lua_pop(L, 1);
-    return luaL_error(L, "service '%s' is already published", id);
+    return luaL_error(L, "plugin '%s': service '%s' is already published", plugin_id, id);
   }
   lua_pop(L, 1);
 
@@ -2377,7 +2441,7 @@ static int sj_plugin_services_publish(lua_State *L)
   lua_rawget(L, lua_upvalueindex(2));
   if (!lua_isnil(L, -1)) {
     lua_pop(L, 1);
-    return luaL_error(L, "service '%s' is already staged by this plugin", id);
+    return luaL_error(L, "plugin '%s': service '%s' is already staged", plugin_id, id);
   }
   lua_pop(L, 1);
 
@@ -2393,7 +2457,7 @@ static void sj_build_plugin_env_and_ctx(lua_State *L,
                                         int owner_idx,
                                         const SJPluginManifest *m)
 {
-  int bindings_idx, env_idx, ctx_idx, cfg_idx, svc_iface_idx, staged_idx;
+  int bindings_idx, env_idx, ctx_idx, cfg_idx, svc_iface_idx, staged_idx, k;
 
   luaL_checkstack(L, 24, "build plugin env/ctx");
   state_idx = sj_absindex(L, state_idx);
@@ -2432,7 +2496,7 @@ static void sj_build_plugin_env_and_ctx(lua_State *L,
   lua_pushcclosure(L, sj_plugin_scoped_require, 2);
   lua_setfield(L, bindings_idx, "require");
 
-  /* 2. Build plugin sandbox env = setmetatable({}, { __index = ..., __newindex = _G }) */
+  /* 2. Build plugin sandbox env = setmetatable({}, { __index = ..., __newindex = ... }) */
   lua_createtable(L, 0, 0);
   env_idx = lua_gettop(L);
   lua_createtable(L, 0, 2);
@@ -2441,6 +2505,7 @@ static void sj_build_plugin_env_and_ctx(lua_State *L,
   lua_pushcclosure(L, sj_plugin_env_index, 2);
   lua_setfield(L, -2, "__index");
   lua_pushvalue(L, LUA_GLOBALSINDEX);
+  lua_pushcclosure(L, sj_plugin_env_newindex, 1);
   lua_setfield(L, -2, "__newindex");
   lua_setmetatable(L, env_idx);
 
@@ -2472,7 +2537,8 @@ static void sj_build_plugin_env_and_ctx(lua_State *L,
   lua_pushvalue(L, owner_idx);
   lua_pushvalue(L, cfg_idx);
   lua_pushvalue(L, ctx_idx);
-  lua_pushcclosure(L, sj_plugin_ctx_get_config, 3);
+  lua_pushvalue(L, state_idx);
+  lua_pushcclosure(L, sj_plugin_ctx_get_config, 4);
   lua_setfield(L, ctx_idx, "get_config");
 
   lua_pop(L, 1); /* pop cfg_idx */
@@ -2500,7 +2566,14 @@ static void sj_build_plugin_env_and_ctx(lua_State *L,
   lua_pushvalue(L, staged_idx);
   lua_pushvalue(L, svc_iface_idx);
   lua_pushstring(L, m->id);
-  lua_pushcclosure(L, sj_plugin_services_publish, 4);
+  lua_createtable(L, 0, m->n_provides + 1);
+  lua_pushboolean(L, 1);
+  lua_setfield(L, -2, m->id);
+  for (k = 0; k < m->n_provides; k++) {
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, m->provides_ids[k]);
+  }
+  lua_pushcclosure(L, sj_plugin_services_publish, 5);
   lua_setfield(L, svc_iface_idx, "publish");
   lua_setfield(L, ctx_idx, "services");
 
@@ -3026,15 +3099,17 @@ int sj_dst_plugins_dispatch_mods(lua_State *L, int mods_idx)
 /* --- ModManager.LoadMods Post-Hook & Stealth _G.require Wrapper ---------- */
 
 /* Collect successfully loaded, mode-compatible mods from ModManager into a fresh
-** array table and dispatch their Lua plugins. */
-static void sj_dispatch_from_modmanager(lua_State *L, int modmgr_idx)
+** array table and dispatch their Lua plugins. Returns 1 once an eligible
+** non-worldgen self.mods table was inspected (including empty {}), or 0 on
+** early bail (worldgen / WORLDGEN_MAIN / non-table self.mods). */
+static int sj_dispatch_from_modmanager(lua_State *L, int modmgr_idx)
 {
   int failed_idx, out_idx, n_mods, i, out_n = 0;
   int has_compat_fn = 0, kmi_idx = 0, compat_fn_idx = 0;
 
-  if (!lua_checkstack(L, 32)) return;
+  if (!lua_checkstack(L, 32)) return 0;
   modmgr_idx = sj_absindex(L, modmgr_idx);
-  if (!lua_istable(L, modmgr_idx)) return;
+  if (!lua_istable(L, modmgr_idx)) return 0;
 
   /* Never execute Client/Server FFI plugins inside DST's background WorldGen
   ** thread (which runs scripts/worldgen_main.lua -> ModManager:LoadMods(true)
@@ -3042,7 +3117,7 @@ static void sj_dispatch_from_modmanager(lua_State *L, int modmgr_idx)
   lua_getfield(L, modmgr_idx, "worldgen");
   if (lua_toboolean(L, -1)) {
     lua_pop(L, 1);
-    return;
+    return 0;
   }
   lua_pop(L, 1);
 
@@ -3050,14 +3125,14 @@ static void sj_dispatch_from_modmanager(lua_State *L, int modmgr_idx)
   lua_rawget(L, LUA_GLOBALSINDEX);
   if (!lua_isnil(L, -1)) {
     lua_pop(L, 1);
-    return;
+    return 0;
   }
   lua_pop(L, 1);
 
   lua_getfield(L, modmgr_idx, "mods");
   if (!lua_istable(L, -1)) {
     lua_pop(L, 1);
-    return;
+    return 0;
   }
 
   /* Build failedmods set */
@@ -3150,13 +3225,43 @@ static void sj_dispatch_from_modmanager(lua_State *L, int modmgr_idx)
   lua_pop(L, 1); /* out_idx */
   if (has_compat_fn) lua_pop(L, 2); /* compat_fn_idx, kmi_idx */
   lua_pop(L, 2); /* failed_idx, self.mods */
+  return 1;
 }
 
-/* Post-hook wrapper for ModManager:LoadMods(...): upvalue 1 = orig_LoadMods */
+static int sj_plugin_loadmods_wrap(lua_State *L);
+
+static void sj_restore_loadmods_if_wrapper(lua_State *L, int tbl_idx,
+                                           int wrap_idx, int orig_idx,
+                                           int was_raw)
+{
+  tbl_idx = sj_absindex(L, tbl_idx);
+  wrap_idx = sj_absindex(L, wrap_idx);
+  orig_idx = sj_absindex(L, orig_idx);
+  if (!lua_istable(L, tbl_idx)) return;
+  lua_pushliteral(L, "LoadMods");
+  lua_rawget(L, tbl_idx);
+  if (lua_rawequal(L, -1, wrap_idx)) {
+    lua_pop(L, 1);
+    lua_pushliteral(L, "LoadMods");
+    if (was_raw)
+      lua_pushvalue(L, orig_idx);
+    else
+      lua_pushnil(L);
+    lua_rawset(L, tbl_idx);
+  } else {
+    lua_pop(L, 1);
+  }
+}
+
+/* Post-hook wrapper for ModManager:LoadMods(...):
+**   upvalue 1 = orig_LoadMods
+**   upvalue 2 = was_raw (boolean: ModManager originally had a raw "LoadMods" key) */
 static int sj_plugin_loadmods_wrap(lua_State *L)
 {
   int nargs = lua_gettop(L);
   int had_self = (nargs >= 1 && lua_istable(L, 1));
+  /* Capture LoadMods(true) worldgen argument before lua_call pops args. */
+  int is_worldgen_arg = (had_self && nargs >= 2 && lua_toboolean(L, 2));
   int self_ref_idx = 0;
   int nret;
 
@@ -3173,7 +3278,22 @@ static int sj_plugin_loadmods_wrap(lua_State *L)
 
   nret = lua_gettop(L) - self_ref_idx;
   if (had_self) {
-    sj_dispatch_from_modmanager(L, self_ref_idx);
+    if (!is_worldgen_arg && sj_dispatch_from_modmanager(L, self_ref_idx)) {
+      int was_raw = lua_toboolean(L, lua_upvalueindex(2));
+      lua_Debug ar;
+      if (lua_getstack(L, 0, &ar) && lua_getinfo(L, "f", &ar)) {
+        int wrap_idx = lua_gettop(L);
+        /* Restore original ModManager.LoadMods (or remove raw shadow if inherited)
+        ** only if no mod has wrapped/replaced it. */
+        sj_restore_loadmods_if_wrapper(L, self_ref_idx, wrap_idx,
+                                       lua_upvalueindex(1), was_raw);
+        lua_pushliteral(L, "ModManager");
+        lua_rawget(L, LUA_GLOBALSINDEX);
+        sj_restore_loadmods_if_wrapper(L, -1, wrap_idx,
+                                       lua_upvalueindex(1), was_raw);
+        lua_pop(L, 2); /* ModManager, wrap_idx */
+      }
+    }
     lua_remove(L, self_ref_idx);
   }
   return nret;
@@ -3192,10 +3312,20 @@ static void sj_try_hook_modmanager(lua_State *L, int state_idx)
   lua_pushliteral(L, "ModManager");
   lua_rawget(L, LUA_GLOBALSINDEX);
   if (lua_istable(L, -1)) {
-    lua_getfield(L, -1, "LoadMods");
+    int modmgr_idx = lua_gettop(L);
+    int was_raw;
+    lua_pushliteral(L, "LoadMods");
+    lua_rawget(L, modmgr_idx);
+    was_raw = !lua_isnil(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, modmgr_idx, "LoadMods");
     if (lua_isfunction(L, -1)) {
-      lua_pushcclosure(L, sj_plugin_loadmods_wrap, 1);
-      lua_setfield(L, -2, "LoadMods");
+      lua_pushboolean(L, was_raw);
+      lua_pushcclosure(L, sj_plugin_loadmods_wrap, 2);
+      lua_pushliteral(L, "LoadMods");
+      lua_insert(L, -2);
+      lua_rawset(L, modmgr_idx);
       lua_pushboolean(L, 1);
       lua_setfield(L, state_idx, "hooked_mods");
     } else {

@@ -114,9 +114,24 @@ static void test_opt7_bloom_cull(void)
     const float tiny[16] = {
       0.2f,0,0,0, 0,0.2f,0,0, 0,0,0.2f,0, 0,0,0,1
     };
+    /* A-17: Row-major nonuniform scale S=diag(4,1,1) * R_y(45 deg) with large
+       translation in [3, 7, 11]. Row 0 = [4*c, 0, 4*s] has L1 norm 8*c = 5.65685,
+       whereas buggy column sums only gave 5*c = 3.53553 (under-sizing AABB!). */
+    const float c45 = 0.70710678f;
+    const float nonunif_rot[16] = {
+      4.0f * c45, 0.0f,  4.0f * c45, 1000.0f,
+      0.0f,       1.0f,  0.0f,       2000.0f,
+      -c45,       0.0f,  c45,        3000.0f,
+      0.0f,       0.0f,  0.0f,       1.0f
+    };
+    const float with_nan[16] = {
+      0.0f / 0.0f, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1
+    };
     assert(approx_eq(sj_bloom_mat4_max_scale(ident), 1.0f, 1e-5f));
     assert(approx_eq(sj_bloom_mat4_max_scale(rot90_scale3), 3.0f, 1e-5f));
     assert(approx_eq(sj_bloom_mat4_max_scale(tiny), 1.0f, 1e-5f));
+    assert(approx_eq(sj_bloom_mat4_max_scale(nonunif_rot), 8.0f * c45, 1e-4f));
+    assert(approx_eq(sj_bloom_mat4_max_scale(with_nan), 1.0f, 1e-5f));
   }
 }
 
@@ -229,19 +244,55 @@ static void test_opt9a_bt_substeps(void)
   assert(sj_bt_clamp_step_params(4, fixed60, 1, &lt) == 1);
   assert(approx_eq(lt, 0.005f, 1e-6f));
 
-  /* Custom cap = 2 */
+  /* Custom cap = 2: preserves 1.5*fixed60 and clamps excessive lt to 2*fixed60 */
+  lt = 1.5f * fixed60;
+  assert(sj_bt_clamp_step_params(10, fixed60, 2, &lt) == 2);
+  assert(approx_eq(lt, 1.5f * fixed60, 1e-6f));
   lt = 0.1f;
   assert(sj_bt_clamp_step_params(10, fixed60, 2, &lt) == 2);
+  assert(approx_eq(lt, 2.0f * fixed60, 1e-6f));
+
+  /* Effective cap on client: default uncapped (0), explicit override respected */
+  assert(sj_bt_effective_substep_cap(1, 0, 1) == 0);
+  assert(sj_bt_effective_substep_cap(1, 0, 0) == 0);
+  assert(sj_bt_effective_substep_cap(1, 1, 1) == 1);
+  assert(sj_bt_effective_substep_cap(2, 1, 1) == 2);
+  assert(sj_bt_effective_substep_cap(0, 1, 1) == 0);
+
+  /* A-11: Aligned with sj_srv_bt_clamp_step_params (no >=4 or <0.02s gate). */
+  lt = 0.1f;
+  assert(sj_bt_clamp_step_params(3, fixed60, 1, &lt) == 1);
+  assert(approx_eq(lt, fixed60, 1e-6f));
+  lt = 0.1f;
+  assert(sj_bt_clamp_step_params(10, 1.0f / 30.0f, 1, &lt) == 1);
+  assert(approx_eq(lt, 1.0f / 30.0f, 1e-6f));
+  lt = 0.1f;
+  assert(sj_bt_clamp_step_params(10, 0.0f, 1, &lt) == 1);
+  assert(approx_eq(lt, 0.1f, 1e-6f));
+
+  /* Resolve policy (mirrors sj_srv_bt_resolve_step_params):
+     - Client default (cap_explicit=0): uncapped.
+     - Client explicit override: clamped to cap.
+     - Server 60Hz default (cap_explicit=0): floored to eff_cap >= 2.
+     - Server 30Hz default (cap_explicit=0): clamped to cap (1).
+     - Server explicit override (cap_explicit=1): clamped to exact cap (1). */
+  lt = 0.1f;
+  assert(sj_bt_resolve_step_params(1, 4, fixed60, 1, 0, &lt) == 4);
+  assert(approx_eq(lt, 0.1f, 1e-6f));
+  assert(sj_bt_resolve_step_params(1, 4, fixed60, 1, 1, &lt) == 1);
+  assert(approx_eq(lt, fixed60, 1e-6f));
+  lt = 0.1f;
+  assert(sj_bt_resolve_step_params(0, 4, fixed60, 1, 0, &lt) == 2);
+  assert(approx_eq(lt, 2.0f * fixed60, 1e-6f));
+  lt = 0.1f;
+  assert(sj_bt_resolve_step_params(0, 4, 1.0f / 30.0f, 1, 0, &lt) == 1);
+  assert(approx_eq(lt, 1.0f / 30.0f, 1e-6f));
+  lt = 0.1f;
+  assert(sj_bt_resolve_step_params(0, 4, fixed60, 1, 1, &lt) == 1);
   assert(approx_eq(lt, fixed60, 1e-6f));
 
-  /* Non-60Hz or small maxSubSteps (<4) left untouched */
-  lt = 0.1f;
-  assert(sj_bt_clamp_step_params(3, fixed60, 1, &lt) == 3);
-  assert(approx_eq(lt, 0.1f, 1e-6f));
-  assert(sj_bt_clamp_step_params(10, 1.0f / 30.0f, 1, &lt) == 10);
-  assert(approx_eq(lt, 0.1f, 1e-6f));
-
   /* Disabled (cap=0) left untouched */
+  lt = 0.1f;
   assert(sj_bt_clamp_step_params(10, fixed60, 0, &lt) == 10);
   assert(approx_eq(lt, 0.1f, 1e-6f));
 }

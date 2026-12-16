@@ -4617,6 +4617,632 @@ static void test_wave12_setpos_mworldpos_and_retire_uaf(void)
   sj_srv_ut_setup_phys_mocks(NULL);
 }
 
+/* =========================================================================
+** [40] Wave 15 Audit P0/P1/P2 Fixes:
+**      - DST P0-2: Win64 LunaThunk cached registry Node UAF on lj_tab_resize
+**      - A-05: Exact normalized scripts/mainfunctions.lua path verification
+**      - A-07 & A-14: FindEntities_Registered re-entrancy & uint32 GUID > INT_MAX
+**      - A-08 & A-09: FindEntities nil holes, t[0], 1-entry hash, duplicate musttags
+**      - A-12: FindEntities NaN radius & NaN entity/query coords across all 3 paths
+** ========================================================================= */
+extern int  sj_srv_ut_luna_mt_matches_slot0(lua_State *L, const GCtab *mt);
+extern void sj_srv_ut_luna_slot0_poison_reg_node(const void *bad_node);
+extern int  sj_srv_ut_source_is_stock_script(const char *src, const char *rel);
+extern int  sj_srv_ut_call_find_ents_reg_hook(void *proxy, lua_State *L,
+                                              void *mock_em_fereg,
+                                              void *mock_orig_fn,
+                                              void *mock_vec_reserve,
+                                              int preset_in_use);
+extern int  sj_srv_ut_fereg_is_in_use(void);
+
+static int g_w15_fereg_orig_calls = 0;
+static uint8_t g_w15_fereg_ent_hi[0x40];
+static uint8_t g_w15_fereg_ent_lo[0x40];
+static void *g_w15_fereg_buf[8];
+static int g_w15_fereg_saw_in_use_in_lua = -1;
+
+static void w15_mock_vec_reserve(SjMsvcPtrVec *v, size_t n)
+{
+  (void)n;
+  v->begin = g_w15_fereg_buf;
+  v->end   = g_w15_fereg_buf;
+  v->cap   = g_w15_fereg_buf + 8;
+}
+
+static void w15_mock_em_fereg(void *em, const float pos[3], float radius,
+                              uint16_t reg_id, SjMsvcPtrVec *out_vec)
+{
+  (void)em; (void)pos; (void)radius; (void)reg_id;
+  out_vec->begin = g_w15_fereg_buf;
+  out_vec->cap   = g_w15_fereg_buf + 8;
+  g_w15_fereg_buf[0] = g_w15_fereg_ent_lo;
+  g_w15_fereg_buf[1] = g_w15_fereg_ent_hi;
+  out_vec->end = g_w15_fereg_buf + 2;
+}
+
+static int w15_mock_fereg_orig(void *proxy, lua_State *L)
+{
+  (void)proxy;
+  g_w15_fereg_orig_calls++;
+  lua_createtable(L, 0, 0);
+  return 1;
+}
+
+static int w15_g_index_check_in_use(lua_State *L)
+{
+  const char *k = lua_tostring(L, 2);
+  if (k && strcmp(k, "Ents") == 0) {
+    g_w15_fereg_saw_in_use_in_lua = sj_srv_ut_fereg_is_in_use();
+    lua_getfield(L, LUA_REGISTRYINDEX, "w15_real_ents");
+    return 1;
+  }
+  return 0;
+}
+
+static int w15_fereg_trampoline(lua_State *L)
+{
+  void *proxy = lua_touserdata(L, lua_upvalueindex(1));
+  int preset  = (int)lua_tointeger(L, lua_upvalueindex(2));
+  return sj_srv_ut_call_find_ents_reg_hook(proxy, L,
+                                           (void *)w15_mock_em_fereg,
+                                           (void *)w15_mock_fereg_orig,
+                                           (void *)w15_mock_vec_reserve,
+                                           preset);
+}
+
+static void test_wave15_p0_and_soundness_fixes(void)
+{
+  printf("[40] Testing Wave 15 P0-2 LunaThunk UAF, FindEntities A-07/A-08/A-09/A-12/A-14, A-05...\n");
+
+  /* 40A: DST P0-2 — Win64 LunaThunk cached registry Node UAF on lj_tab_resize */
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(L != NULL, "luaL_newstate for P0-2 Win64 LunaThunk UAF test");
+    if (L) {
+      const GCtab *ent_mt, *other_mt;
+      int i;
+      sj_srv_ut_setup_luna_ent_retire(NULL, NULL, NULL, NULL);
+      luaL_newmetatable(L, "Entity");
+      ent_mt = tabV(L->top - 1);
+      lua_pop(L, 1);
+
+      /* Cold probe populates cached_reg_tab / cached_reg_node / cached_node_idx */
+      CHECK(sj_srv_ut_luna_mt_matches_slot0(L, ent_mt) == 1,
+            "P0-2 Win64: cold Luna MT match succeeds");
+      /* Warm cache hit */
+      CHECK(sj_srv_ut_luna_mt_matches_slot0(L, ent_mt) == 1,
+            "P0-2 Win64: warm Luna MT match succeeds");
+
+      /* Poison cached_reg_node to unmapped 0xdeadbeef while hmask STILL MATCHES!
+         Old code dereferenced cn->key/cn->val before check -> instant SIGSEGV! */
+      sj_srv_ut_luna_slot0_poison_reg_node((const void *)(uintptr_t)0xdeadbeefULL);
+      CHECK(sj_srv_ut_luna_mt_matches_slot0(L, ent_mt) == 1,
+            "P0-2 Win64: poisoned cached_reg_node (same hmask) safely re-probes without UAF");
+
+      /* Force multiple real lj_tab_resize reallocations on LUA_REGISTRYINDEX */
+      for (i = 0; i < 600; i++) {
+        char kbuf[32];
+        snprintf(kbuf, sizeof(kbuf), "w15_reg_grow_%d", i);
+        lua_pushinteger(L, i);
+        lua_setfield(L, LUA_REGISTRYINDEX, kbuf);
+      }
+      CHECK(sj_srv_ut_luna_mt_matches_slot0(L, ent_mt) == 1,
+            "P0-2 Win64: Luna MT match survives 600-key lj_tab_resize on registry");
+
+      /* Replace registry["Entity"] with a different table -> must return 0 */
+      lua_newtable(L);
+      other_mt = tabV(L->top - 1);
+      lua_setfield(L, LUA_REGISTRYINDEX, "Entity");
+      CHECK(sj_srv_ut_luna_mt_matches_slot0(L, ent_mt) == 0,
+            "P0-2 Win64: rejects stale MT after registry replacement");
+      CHECK(sj_srv_ut_luna_mt_matches_slot0(L, other_mt) == 1,
+            "P0-2 Win64: matches newly installed registry MT");
+
+      sj_dst_opt_win64_server_on_lua_close(L);
+      lua_close(L);
+    }
+  }
+
+  /* 40B: A-08 & A-09 — FindEntities nil holes, t[0], 1-entry hash, duplicate musttags */
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(L != NULL, "luaL_newstate for A-08/A-09 FindEntities tag parser tests");
+    if (L) {
+      uint32_t out[16];
+      uint32_t h_tree  = sj_srv_string_hash("tree");
+      uint32_t h_stump = sj_srv_string_hash("stump");
+      uint32_t h_zero  = sj_srv_string_hash("zero");
+      uint32_t h_one   = sj_srv_string_hash("one");
+      int n;
+
+      /* Sparse array with nil hole: {[1]="tree", [3]="stump"} must keep BOTH tags! */
+      CHECK(luaL_dostring(L,
+          "T_HOLE = { 'tree', 'mid', 'stump' }; T_HOLE[2] = nil\n"
+          "T_ZERO = { 'one' }\n"
+          "T_ZERO_LIT = { [0] = 'zero', [1] = 'one' }\n"
+          "T_DUP  = { 'tree', 'tree', 'tree' }\n"
+          "T_H1   = { [1000] = 'far' }\n") == 0,
+          "A-08/A-09: construct test tag tables");
+
+      lua_getglobal(L, "T_HOLE");
+      n = sj_srv_ut_fe_parse_tag_tv(L->top - 1, out, 16);
+      CHECK(n == 2 && out[0] == h_tree && out[1] == h_stump,
+            "A-08: nil hole continues and preserves tag after hole");
+      lua_pop(L, 1);
+
+      /* Populate arrayslot(t, 0) directly (in StarveJIT Lua key 0 goes to hash
+         part for PUC-Rio pairs() parity, tested by T_ZERO_LIT below). */
+      lua_getglobal(L, "T_ZERO");
+      {
+        GCtab *tz = tabV(L->top - 1);
+        lua_pushliteral(L, "zero");
+        tvref(tz->array)[0] = *(L->top - 1);
+        lua_pop(L, 1);
+      }
+      n = sj_srv_ut_fe_parse_tag_tv(L->top - 1, out, 16);
+      CHECK(n == 2 && out[0] == h_zero && out[1] == h_one,
+            "A-08: visits array[0] as well as array[1..]");
+      lua_pop(L, 1);
+
+      lua_getglobal(L, "T_ZERO_LIT");
+      n = sj_srv_ut_fe_parse_tag_tv(L->top - 1, out, 16);
+      CHECK(n == -1,
+            "A-08: literal {[0]=...,[1]=...} with hash entry falls back cleanly to stock");
+      lua_pop(L, 1);
+
+      lua_getglobal(L, "T_H1");
+      n = sj_srv_ut_fe_parse_tag_tv(L->top - 1, out, 16);
+      CHECK(n == -1,
+            "A-08: 1-entry hash table (hmask==0, node[0].val!=nil) falls back cleanly to stock");
+      lua_pop(L, 1);
+
+      /* Duplicate musttags deduplicated -> matches entity with 1 tag! */
+      lua_getglobal(L, "T_DUP");
+      n = sj_srv_ut_fe_parse_tag_tv(L->top - 1, out, 16);
+      CHECK(n == 1 && out[0] == h_tree,
+            "A-09: duplicate musttags {'tree','tree','tree'} deduplicated to 1 hash");
+      {
+        uint32_t ent_tags[1] = { h_tree };
+        CHECK(sj_srv_find_ent_match_tags_sse2(ent_tags, 1u, out, (uint32_t)n,
+                                              NULL, 0u, NULL, 0u) == 1,
+              "A-09: deduplicated musttags match 1-tag entity");
+      }
+      lua_pop(L, 1);
+
+      sj_dst_opt_win64_server_on_lua_close(L);
+      lua_close(L);
+    }
+  }
+
+  /* 40C: A-12 — FindEntities NaN radius & NaN coordinate consistency across all 3 paths */
+  {
+    uint8_t big_ents[10][0x220];
+    void *big_ptrs[10];
+    uint8_t small_ents[3][0x220];
+    void *small_ptrs[3];
+    SjMsvcSpatialCell big_cell, small_cell;
+    SjSrvFindEntItem out[16];
+    float nan_v = 0.0f / 0.0f;
+    size_t n_nan_r, n_cold, n_warm, n_uncached, n_nan_qy_cold, n_nan_qy_warm, n_nan_qy_unc;
+    int i;
+
+    memset(big_ents, 0, sizeof(big_ents));
+    for (i = 0; i < 10; i++) {
+      *(uint32_t *)(big_ents[i] + 0x08) = (uint32_t)(5000 + i);
+      *(float *)(big_ents[i] + 0x200) = 2.0f;
+      *(float *)(big_ents[i] + 0x204) = (i == 0) ? nan_v : 0.0f; /* ent 0 has NaN y! */
+      *(float *)(big_ents[i] + 0x208) = 2.0f;
+      big_ptrs[i] = big_ents[i];
+    }
+    memset(&big_cell, 0, sizeof(big_cell));
+    big_cell.cx = 0; big_cell.cz = 0;
+    big_cell.ents.begin = big_ptrs; big_cell.ents.end = big_ptrs + 10;
+
+    memset(small_ents, 0, sizeof(small_ents));
+    for (i = 0; i < 3; i++) {
+      *(uint32_t *)(small_ents[i] + 0x08) = (uint32_t)(6000 + i);
+      *(float *)(small_ents[i] + 0x200) = 2.0f;
+      *(float *)(small_ents[i] + 0x204) = (i == 0) ? nan_v : 0.0f; /* ent 0 has NaN y! */
+      *(float *)(small_ents[i] + 0x208) = 2.0f;
+      small_ptrs[i] = small_ents[i];
+    }
+    memset(&small_cell, 0, sizeof(small_cell));
+    small_cell.cx = 0; small_cell.cz = 0;
+    small_cell.ents.begin = small_ptrs; small_cell.ents.end = small_ptrs + 3;
+
+    sj_srv_fe_cell_snap_invalidate();
+    n_nan_r = sj_srv_fe_scan_cells_raw(&big_cell, &big_cell + 1, 8.0f,
+                                       2.0f, 0.0f, 2.0f, nan_v,
+                                       NULL, 0, NULL, 0, NULL, 0, out, 16);
+    CHECK(n_nan_r == 0u, "A-12: NaN radius returns 0 entities");
+
+    /* Cold snapshot build (>=8 ents): excludes ent 0 with NaN y -> 9 */
+    n_cold = sj_srv_fe_scan_cells_raw(&big_cell, &big_cell + 1, 8.0f,
+                                      2.0f, 0.0f, 2.0f, 5.0f,
+                                      NULL, 0, NULL, 0, NULL, 0, out, 16);
+    /* Warm snapshot hit (>=8 ents): MUST also exclude ent 0 with NaN y -> 9! */
+    n_warm = sj_srv_fe_scan_cells_raw(&big_cell, &big_cell + 1, 8.0f,
+                                      2.0f, 0.0f, 2.0f, 5.0f,
+                                      NULL, 0, NULL, 0, NULL, 0, out, 16);
+    /* Uncached path (<8 ents): MUST also exclude ent 0 with NaN y -> 2! */
+    n_uncached = sj_srv_fe_scan_cells_raw(&small_cell, &small_cell + 1, 8.0f,
+                                          2.0f, 0.0f, 2.0f, 5.0f,
+                                          NULL, 0, NULL, 0, NULL, 0, out, 16);
+    CHECK(n_cold == 9u && n_warm == 9u && n_uncached == 2u,
+          "A-12: NaN entity coord excluded consistently across cold, warm, and uncached paths");
+
+    /* NaN query Y returns 0 across cold, warm, and uncached paths */
+    n_nan_qy_warm = sj_srv_fe_scan_cells_raw(&big_cell, &big_cell + 1, 8.0f,
+                                             2.0f, nan_v, 2.0f, 5.0f,
+                                             NULL, 0, NULL, 0, NULL, 0, out, 16);
+    sj_srv_fe_cell_snap_invalidate();
+    n_nan_qy_cold = sj_srv_fe_scan_cells_raw(&big_cell, &big_cell + 1, 8.0f,
+                                             2.0f, nan_v, 2.0f, 5.0f,
+                                             NULL, 0, NULL, 0, NULL, 0, out, 16);
+    n_nan_qy_unc  = sj_srv_fe_scan_cells_raw(&small_cell, &small_cell + 1, 8.0f,
+                                             2.0f, nan_v, 2.0f, 5.0f,
+                                             NULL, 0, NULL, 0, NULL, 0, out, 16);
+    CHECK(n_nan_qy_cold == 0u && n_nan_qy_warm == 0u && n_nan_qy_unc == 0u,
+          "A-12: NaN query coord returns 0 across cold, warm, and uncached paths");
+  }
+
+  /* 40D: A-05 — Exact normalized scripts/mainfunctions.lua check */
+  CHECK(sj_srv_ut_source_is_stock_script("scripts/mainfunctions.lua", "scripts/mainfunctions.lua") == 1,
+        "A-05 Win64: exact scripts/mainfunctions.lua accepted");
+  CHECK(sj_srv_ut_source_is_stock_script("@scripts/mainfunctions.lua", "scripts/mainfunctions.lua") == 1,
+        "A-05 Win64: @scripts/mainfunctions.lua accepted");
+  CHECK(sj_srv_ut_source_is_stock_script("@scripts\\mainfunctions.lua", "scripts/mainfunctions.lua") == 1,
+        "A-05 Win64: @scripts\\mainfunctions.lua accepted");
+  CHECK(sj_srv_ut_source_is_stock_script("@../data/scripts/mainfunctions.lua", "scripts/mainfunctions.lua") == 1,
+        "A-05 Win64: @../data/scripts/mainfunctions.lua accepted");
+  CHECK(sj_srv_ut_source_is_stock_script("@../mods/workshop-123/scripts/mainfunctions.lua", "scripts/mainfunctions.lua") == 0,
+        "A-05 Win64: mod path rejected");
+  CHECK(sj_srv_ut_source_is_stock_script("@scripts/mainfunctions.lua.bak", "scripts/mainfunctions.lua") == 0,
+        "A-05 Win64: suffix path rejected");
+  CHECK(sj_srv_ut_source_is_stock_script("mainfunctions.lua", "scripts/mainfunctions.lua") == 0,
+        "A-05 Win64: bare filename without scripts/ rejected");
+
+  /* 40E: A-07 & A-14 — FindEntities_Registered re-entrancy & uint32 GUID > INT_MAX */
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(L != NULL, "luaL_newstate for A-07/A-14 FindEntities_Registered test");
+    if (L) {
+      uint8_t fake_em[0x10], fake_sim[0x100], fake_proxy[0x20];
+      memset(fake_em, 0, sizeof(fake_em));
+      memset(fake_sim, 0, sizeof(fake_sim));
+      memset(fake_proxy, 0, sizeof(fake_proxy));
+      memset(g_w15_fereg_ent_lo, 0, sizeof(g_w15_fereg_ent_lo));
+      memset(g_w15_fereg_ent_hi, 0, sizeof(g_w15_fereg_ent_hi));
+      *(void **)(fake_sim + 0x78) = fake_em;
+      *(void **)(fake_proxy + 0x00) = fake_sim;
+      *(uint32_t *)(g_w15_fereg_ent_lo + 0x08) = 42u;
+      *(uint32_t *)(g_w15_fereg_ent_hi + 0x08) = 0x80000005u; /* > INT32_MAX! */
+
+      /* Build Ents with both low (42) and high (>INT32_MAX) uint32 GUIDs, served via
+         _G.__index so we ALSO verify g_srv_fereg_in_use == 0 BEFORE lua_getfield("Ents")! */
+      lua_newtable(L);
+      lua_pushliteral(L, "ent_lo");
+      lua_rawseti(L, -2, 42);
+      lua_pushnumber(L, (lua_Number)0x80000005u);
+      lua_pushliteral(L, "ent_hi");
+      lua_rawset(L, -3);
+      lua_setfield(L, LUA_REGISTRYINDEX, "w15_real_ents");
+
+      lua_newtable(L);
+      lua_pushcfunction(L, w15_g_index_check_in_use);
+      lua_setfield(L, -2, "__index");
+      lua_setmetatable(L, LUA_GLOBALSINDEX);
+
+      /* 1. Normal call: releases g_srv_fereg_in_use BEFORE lua_getfield("Ents") & gathers >INT_MAX GUID */
+      g_w15_fereg_orig_calls = 0;
+      g_w15_fereg_saw_in_use_in_lua = -1;
+      lua_pushlightuserdata(L, fake_proxy);
+      lua_pushinteger(L, 0);
+      lua_pushcclosure(L, w15_fereg_trampoline, 2);
+      lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 10.0);
+      lua_pushnumber(L, 1.0);
+      lua_call(L, 5, 1);
+      CHECK(g_w15_fereg_orig_calls == 0 && g_w15_fereg_saw_in_use_in_lua == 0,
+            "A-07: g_srv_fereg_in_use released BEFORE lua_getfield('Ents')");
+      lua_rawgeti(L, -1, 1);
+      lua_rawgeti(L, -2, 2);
+      CHECK(lua_isstring(L, -2) && strcmp(lua_tostring(L, -2), "ent_lo") == 0 &&
+            lua_isstring(L, -1) && strcmp(lua_tostring(L, -1), "ent_hi") == 0,
+            "A-14: FindEntities_Registered resolves uint32 GUID > INT32_MAX without truncation");
+      lua_pop(L, 3);
+
+      /* 2. Re-entrant call while g_srv_fereg_in_use == 1 -> falls back cleanly to orig_fn */
+      g_w15_fereg_orig_calls = 0;
+      lua_pushlightuserdata(L, fake_proxy);
+      lua_pushinteger(L, 1);
+      lua_pushcclosure(L, w15_fereg_trampoline, 2);
+      lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 10.0);
+      lua_pushnumber(L, 1.0);
+      lua_call(L, 5, 1);
+      CHECK(g_w15_fereg_orig_calls == 1,
+            "A-07: re-entrant FindEntities_Registered falls back to orig_fn");
+      lua_pop(L, 1);
+
+      sj_dst_opt_win64_server_on_lua_close(L);
+      lua_close(L);
+    }
+  }
+}
+
+/* =========================================================================
+** [41] Round-2 Codex Track-2A Win64 Regression Tests:
+**      - 2A-08: FindEntities_Registered count > 256 heap guids freed on Lua error
+**      - 2A-06: Win64 cyclic rawset(comp, "_", comp) terminates cleanly returning 0
+**      - 2A-09: NaN coords & +inf radius rejected cleanly in spatial query & cell scan
+** ========================================================================= */
+extern void sj_srv_ut_fereg_get_alloc_counts(uint64_t *allocs, uint64_t *frees);
+extern void sj_srv_ut_call_spatial_query_impl(void *sh, const float *center2,
+                                              float radius, void *ctx,
+                                              uint8_t (*visitor)(void *, void *),
+                                              uint8_t (*cell_circle_fn)(void *, const float *, float, float, float, float, float));
+extern void sj_srv_ut_pw_ro_setup_direct(lua_State *L, const GCtab *ents,
+                                         const void *stock_fn, const void *class_idx);
+extern int  sj_srv_ut_pw_ro_chain_lacks_onpw(const GCtab *t);
+
+static uint8_t g_r2_big_ents[300][0x40];
+static void   *g_r2_big_buf[300];
+
+static void r2_mock_vec_reserve_big(SjMsvcPtrVec *v, size_t n)
+{
+  (void)n;
+  v->begin = g_r2_big_buf;
+  v->end   = g_r2_big_buf;
+  v->cap   = g_r2_big_buf + 300;
+}
+
+static void r2_mock_em_fereg_300(void *em, const float pos[3], float radius,
+                                 uint16_t reg_id, SjMsvcPtrVec *out_vec)
+{
+  int i;
+  (void)em; (void)pos; (void)radius; (void)reg_id;
+  out_vec->begin = g_r2_big_buf;
+  out_vec->cap   = g_r2_big_buf + 300;
+  for (i = 0; i < 300; i++)
+    g_r2_big_buf[i] = g_r2_big_ents[i];
+  out_vec->end = g_r2_big_buf + 300;
+}
+
+static int r2_fereg_big_trampoline(lua_State *L)
+{
+  void *proxy = lua_touserdata(L, lua_upvalueindex(1));
+  return sj_srv_ut_call_find_ents_reg_hook(proxy, L,
+                                           (void *)r2_mock_em_fereg_300,
+                                           (void *)w15_mock_fereg_orig,
+                                           (void *)r2_mock_vec_reserve_big,
+                                           0);
+}
+
+static int r2_g_index_throw_on_ents(lua_State *L)
+{
+  const char *k = lua_tostring(L, 2);
+  if (k && strcmp(k, "Ents") == 0)
+    return luaL_error(L, "boom_ents_2a08");
+  return 0;
+}
+
+static int g_r2_sq_vis_calls = 0;
+static int g_r2_sq_cc_calls = 0;
+
+static uint8_t r2_mock_sq_visitor(void *ctx, void *ent)
+{
+  (void)ctx; (void)ent;
+  g_r2_sq_vis_calls++;
+  return 1u;
+}
+
+static uint8_t r2_mock_sq_cell_circle(void *sh, const float *center2, float radius,
+                                      float x0, float z0, float x1, float z1)
+{
+  (void)sh; (void)center2; (void)radius; (void)x0; (void)z0; (void)x1; (void)z1;
+  g_r2_sq_cc_calls++;
+  return 1u;
+}
+
+static void test_round2_track2a_win64(void)
+{
+  printf("[41] Testing Round-2 Track-2A Win64 fixes (2A-08 leak, 2A-06 cyclic _, 2A-09 NaN/Inf)...\n");
+
+  /* 41A: 2A-08 — FindEntities_Registered count > 256 frees guids on Lua error AND on success */
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(L != NULL, "luaL_newstate for 2A-08 test");
+    if (L) {
+      uint8_t fake_em[0x10], fake_sim[0x100], fake_proxy[0x20];
+      uint64_t a0 = 0, f0 = 0, a1 = 0, f1 = 0, a2 = 0, f2 = 0;
+      int i, rc;
+
+      memset(fake_em, 0, sizeof(fake_em));
+      memset(fake_sim, 0, sizeof(fake_sim));
+      memset(fake_proxy, 0, sizeof(fake_proxy));
+      *(void **)(fake_sim + 0x78) = fake_em;
+      *(void **)(fake_proxy + 0x00) = fake_sim;
+
+      for (i = 0; i < 300; i++) {
+        memset(g_r2_big_ents[i], 0, sizeof(g_r2_big_ents[i]));
+        *(uint32_t *)(g_r2_big_ents[i] + 0x08) = (i == 299) ? 0x8000012cu : (uint32_t)(1000 + i);
+      }
+
+      /* (1) Throwing _G.__index on "Ents" with count=300 (>256): MUST free guids & propagate error! */
+      lua_newtable(L);
+      lua_pushcfunction(L, r2_g_index_throw_on_ents);
+      lua_setfield(L, -2, "__index");
+      lua_setmetatable(L, LUA_GLOBALSINDEX);
+
+      sj_srv_ut_fereg_get_alloc_counts(&a0, &f0);
+      lua_pushlightuserdata(L, fake_proxy);
+      lua_pushcclosure(L, r2_fereg_big_trampoline, 1);
+      lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 10.0);
+      lua_pushnumber(L, 1.0);
+      rc = lua_pcall(L, 5, 1, 0);
+      sj_srv_ut_fereg_get_alloc_counts(&a1, &f1);
+
+      CHECK(rc != 0 && lua_isstring(L, -1) &&
+            strstr(lua_tostring(L, -1), "boom_ents_2a08") != NULL,
+            "2A-08: Lua error from _G.__index on Ents propagates cleanly");
+      CHECK(a1 == a0 + 1u && f1 == f0 + 1u && sj_srv_ut_fereg_is_in_use() == 0,
+            "2A-08: heap guids buffer freed on Lua error with zero leak");
+      lua_pop(L, 1);
+
+      /* (2) Normal non-throwing Ents with count=300 (>256): returns all 300 entities & frees guids! */
+      lua_pushnil(L);
+      lua_setmetatable(L, LUA_GLOBALSINDEX);
+      lua_newtable(L);
+      for (i = 0; i < 299; i++) {
+        lua_pushinteger(L, 1000 + i);
+        lua_rawseti(L, -2, 1000 + i);
+      }
+      lua_pushnumber(L, (lua_Number)0x8000012cu);
+      lua_pushliteral(L, "ent_high_299");
+      lua_rawset(L, -3);
+      lua_setglobal(L, "Ents");
+
+      lua_pushlightuserdata(L, fake_proxy);
+      lua_pushcclosure(L, r2_fereg_big_trampoline, 1);
+      lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 10.0);
+      lua_pushnumber(L, 1.0);
+      rc = lua_pcall(L, 5, 1, 0);
+      sj_srv_ut_fereg_get_alloc_counts(&a2, &f2);
+
+      CHECK(rc == 0 && lua_istable(L, -1) && lua_objlen(L, -1) == 300u,
+            "2A-08: count=300 heap path returns full 300-element table via lua_pcall");
+      lua_rawgeti(L, -1, 1);
+      lua_rawgeti(L, -2, 300);
+      CHECK(lua_tointeger(L, -2) == 1000 &&
+            lua_isstring(L, -1) && strcmp(lua_tostring(L, -1), "ent_high_299") == 0,
+            "2A-08: first and >INT32_MAX last entries intact in heap result table");
+      CHECK(a2 == a1 + 1u && f2 == f1 + 1u,
+            "2A-08: heap guids buffer freed on normal completion");
+      lua_pop(L, 3);
+
+      sj_dst_opt_win64_server_on_lua_close(L);
+      lua_close(L);
+    }
+  }
+
+  /* 41B: 2A-06 — Win64 cyclic rawset(comp, "_", comp) terminates cleanly returning 0 */
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(L != NULL, "luaL_newstate for 2A-06 Win64 test");
+    if (L) {
+      const GCtab *ents_t, *c_cyc, *c_ok;
+      const void *stock_fn, *class_idx;
+      luaL_openlibs(L);
+      CHECK(luaL_dostring(L,
+          "Ents = {}\n"
+          "function OnPhysicsWake(guid) end\n"
+          "function ClassIndex(t, k) local p = rawget(t, '_')[k]; if p ~= nil then return p[1] end return getmetatable(t)[k] end\n"
+          "MT_PROP = { __index = ClassIndex }\n"
+          "C_CYC = setmetatable({}, MT_PROP); rawset(C_CYC, '_', C_CYC)\n"
+          "C_OK  = setmetatable({ _ = {} }, MT_PROP)\n") == 0,
+          "2A-06 Win64: build cyclic and valid Class(props) components");
+      lua_getglobal(L, "Ents");          ents_t    = tabV(L->top - 1); lua_pop(L, 1);
+      lua_getglobal(L, "OnPhysicsWake"); stock_fn  = (const void *)funcV(L->top - 1); lua_pop(L, 1);
+      lua_getglobal(L, "ClassIndex");    class_idx = (const void *)funcV(L->top - 1); lua_pop(L, 1);
+      lua_getglobal(L, "C_CYC");         c_cyc     = tabV(L->top - 1); lua_pop(L, 1);
+      lua_getglobal(L, "C_OK");          c_ok      = tabV(L->top - 1); lua_pop(L, 1);
+
+      sj_srv_ut_pw_ro_setup_direct(L, ents_t, stock_fn, class_idx);
+      CHECK(sj_srv_ut_pw_ro_chain_lacks_onpw(c_cyc) == 0,
+            "2A-06 Win64: cyclic rawset(comp, '_', comp) returns 0 without stack overflow");
+      CHECK(sj_srv_ut_pw_ro_chain_lacks_onpw(c_ok) == 1,
+            "2A-06 Win64: valid plain-table comp._ = {} returns 1");
+      sj_srv_ut_pw_ro_setup_direct(NULL, NULL, NULL, NULL);
+
+      sj_dst_opt_win64_server_on_lua_close(L);
+      lua_close(L);
+    }
+  }
+
+  /* 41C: 2A-09 — NaN coords / +inf radius / overflow bounds in spatial query & cell scan */
+  {
+    uint8_t sh[0x80];
+    uint8_t ent[0x220];
+    void *ent_ptrs[1];
+    SjMsvcSpatialCell cell;
+    SjSrvFindEntItem out[8];
+    float nan_v = 0.0f / 0.0f;
+    float inf_v = 1.0f / 0.0f;
+    float c_ok[2]    = { 2.0f, 2.0f };
+    float c_nan_x[2] = { nan_v, 2.0f };
+    float c_nan_z[2] = { 2.0f, nan_v };
+    float c_inf_x[2] = { inf_v, 2.0f };
+    float c_huge[2]  = { 1e30f, 0.0f };
+
+    memset(ent, 0, sizeof(ent));
+    *(uint32_t *)(ent + 0x08) = 777u;
+    *(float *)(ent + 0x200) = 2.0f;
+    *(float *)(ent + 0x204) = 0.0f;
+    *(float *)(ent + 0x208) = 2.0f;
+    ent_ptrs[0] = ent;
+
+    memset(&cell, 0, sizeof(cell));
+    cell.cx = 0; cell.cz = 0;
+    cell.ents.begin = ent_ptrs;
+    cell.ents.end   = ent_ptrs + 1;
+
+    memset(sh, 0, sizeof(sh));
+    *(const SjMsvcSpatialCell **)(sh + 0x08) = &cell;
+    *(const SjMsvcSpatialCell **)(sh + 0x10) = &cell + 1;
+    *(float *)(sh + 0x38) = 8.0f; /* cell_sz */
+
+    /* Primary sj_srv_fe_scan_cells_raw rejects +inf radius, +inf coord, huge overflow, NaN cell_sz */
+    sj_srv_fe_cell_snap_invalidate();
+    CHECK(sj_srv_fe_scan_cells_raw(&cell, &cell + 1, 8.0f, 2.0f, 0.0f, 2.0f, inf_v,
+                                   NULL, 0, NULL, 0, NULL, 0, out, 8) == 0u,
+          "2A-09: fe_scan_cells_raw rejects +inf radius");
+    CHECK(sj_srv_fe_scan_cells_raw(&cell, &cell + 1, 8.0f, inf_v, 0.0f, 2.0f, 5.0f,
+                                   NULL, 0, NULL, 0, NULL, 0, out, 8) == 0u,
+          "2A-09: fe_scan_cells_raw rejects +inf qx");
+    CHECK(sj_srv_fe_scan_cells_raw(&cell, &cell + 1, 8.0f, 1e30f, 0.0f, 2.0f, 5.0f,
+                                   NULL, 0, NULL, 0, NULL, 0, out, 8) == 0u,
+          "2A-09: fe_scan_cells_raw rejects out-of-int32 cell coord");
+    CHECK(sj_srv_fe_scan_cells_raw(&cell, &cell + 1, inf_v, 2.0f, 0.0f, 2.0f, 5.0f,
+                                   NULL, 0, NULL, 0, NULL, 0, out, 8) == 0u,
+          "2A-09: fe_scan_cells_raw rejects +inf cell_sz");
+    CHECK(sj_srv_fe_scan_cells_raw(&cell, &cell + 1, 8.0f, 2.0f, 0.0f, 2.0f, 5.0f,
+                                   NULL, 0, NULL, 0, NULL, 0, out, 8) == 1u,
+          "2A-09: fe_scan_cells_raw accepts valid finite query");
+
+    /* Secondary sj_srv_spatial_query_impl rejects NaN/Inf/overflow BEFORE (int32_t)floorf cast */
+    g_r2_sq_vis_calls = 0; g_r2_sq_cc_calls = 0;
+    sj_srv_ut_call_spatial_query_impl(sh, c_nan_x, 5.0f, NULL, r2_mock_sq_visitor, r2_mock_sq_cell_circle);
+    sj_srv_ut_call_spatial_query_impl(sh, c_nan_z, 5.0f, NULL, r2_mock_sq_visitor, r2_mock_sq_cell_circle);
+    sj_srv_ut_call_spatial_query_impl(sh, c_ok, nan_v, NULL, r2_mock_sq_visitor, r2_mock_sq_cell_circle);
+    sj_srv_ut_call_spatial_query_impl(sh, c_ok, inf_v, NULL, r2_mock_sq_visitor, r2_mock_sq_cell_circle);
+    sj_srv_ut_call_spatial_query_impl(sh, c_inf_x, 5.0f, NULL, r2_mock_sq_visitor, r2_mock_sq_cell_circle);
+    sj_srv_ut_call_spatial_query_impl(sh, c_huge, 5.0f, NULL, r2_mock_sq_visitor, r2_mock_sq_cell_circle);
+    *(float *)(sh + 0x38) = 0.0f;
+    sj_srv_ut_call_spatial_query_impl(sh, c_ok, 5.0f, NULL, r2_mock_sq_visitor, r2_mock_sq_cell_circle);
+    *(float *)(sh + 0x38) = nan_v;
+    sj_srv_ut_call_spatial_query_impl(sh, c_ok, 5.0f, NULL, r2_mock_sq_visitor, r2_mock_sq_cell_circle);
+    CHECK(g_r2_sq_vis_calls == 0 && g_r2_sq_cc_calls == 0,
+          "2A-09: spatial_query_impl rejects NaN coords, +inf radius, huge coords & bad cell_sz");
+
+    /* Normal finite query visits the entity cleanly */
+    *(float *)(sh + 0x38) = 8.0f;
+    sj_srv_ut_call_spatial_query_impl(sh, c_ok, 2.0f, NULL, r2_mock_sq_visitor, r2_mock_sq_cell_circle);
+    CHECK(g_r2_sq_vis_calls == 1,
+          "2A-09: spatial_query_impl visits valid entity on finite query");
+  }
+}
+
 int main(void)
 {
   printf("=== StarveJIT Win64 Dedicated Server Opt Wave 1–8 Unit Tests ===\n");
@@ -4659,6 +5285,8 @@ int main(void)
   test_starvejit_n_fol_stop_and_starvejit_31_guards();
   test_v117_verifier3_abi_and_reentry_fixes();
   test_wave12_setpos_mworldpos_and_retire_uaf();
+  test_wave15_p0_and_soundness_fixes();
+  test_round2_track2a_win64();
 
   printf("\n=== Summary: %d/%d assertions passed (%d failed) ===\n",
          g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);
