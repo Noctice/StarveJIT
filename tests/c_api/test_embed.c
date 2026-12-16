@@ -598,6 +598,449 @@ static void test_mjit_abi_and_unwind(void)
          (unsigned long long)snap.mjit_compiled_funcs,
          (unsigned long long)snap.mjit_arenas);
 }
+
+/* Tier-2 lj_vm_jit_ccall_c trampoline (fast path, slow fallbacks, post_slow,
+** and SEH/DWARF unwind from throwing C functions with full ABI sentinel check). */
+static int g_cc_void_hits = 0;
+static double g_cc_void_sum = 0.0;
+static int g_cc_execs = 0;
+static int g_cc_lud_sentinel = 0x51a7e;
+
+static int cc_void0(lua_State *L)
+{
+  (void)L;
+  g_cc_void_hits++;
+  return 0;
+}
+
+static int cc_void4(lua_State *L)
+{
+  double a = luaL_checknumber(L, 1);
+  int b = lua_toboolean(L, 2);
+  size_t slen = 0;
+  const char *s = luaL_checklstring(L, 3, &slen);
+  double tv;
+  (void)s;
+  luaL_checktype(L, 4, LUA_TTABLE);
+  lua_rawgeti(L, 4, 1);
+  tv = lua_tonumber(L, -1);
+  lua_pop(L, 1);
+  g_cc_void_sum += a + (double)b + (double)slen + tv;
+  return 0;
+}
+
+static int cc_num1(lua_State *L)
+{
+  double x = luaL_checknumber(L, 1);
+  lua_pushnumber(L, x * 3.0 + 1.0);
+  return 1;
+}
+
+static int cc_bool_alt(lua_State *L)
+{
+  int b = lua_toboolean(L, 1);
+  assert(lua_isnil(L, 2));
+  lua_pushboolean(L, !b);
+  return 1;
+}
+
+static int cc_ret_str3(lua_State *L)
+{
+  uint32_t *ud;
+  assert(lua_isstring(L, 1));
+  assert(lua_istable(L, 2));
+  ud = (uint32_t *)lua_touserdata(L, 3);
+  assert(ud != NULL && *ud == 0xCAFEBABEu);
+  lua_pushvalue(L, 1);
+  return 1;
+}
+
+static int cc_ret_tab3(lua_State *L)
+{
+  uint32_t *ud;
+  assert(lua_isstring(L, 1));
+  assert(lua_istable(L, 2));
+  ud = (uint32_t *)lua_touserdata(L, 3);
+  assert(ud != NULL && *ud == 0xCAFEBABEu);
+  lua_pushvalue(L, 2);
+  return 1;
+}
+
+static int cc_ret_ud3(lua_State *L)
+{
+  uint32_t *ud;
+  assert(lua_isstring(L, 1));
+  assert(lua_istable(L, 2));
+  ud = (uint32_t *)lua_touserdata(L, 3);
+  assert(ud != NULL && *ud == 0xCAFEBABEu);
+  lua_pushvalue(L, 3);
+  return 1;
+}
+
+static int cc_four_lud(lua_State *L)
+{
+  void *p = lua_touserdata(L, 1);
+  double x = luaL_checknumber(L, 2);
+  int b = lua_toboolean(L, 3);
+  const char *s = luaL_checkstring(L, 4);
+  assert(p == (void *)&g_cc_lud_sentinel);
+  assert(x >= 1.0);
+  assert(b == 0 || b == 1);
+  assert(strcmp(s, "k4") == 0);
+  lua_pushlightuserdata(L, p);
+  return 1;
+}
+
+static int cc_obj_or_nil(lua_State *L)
+{
+  int i = (int)luaL_checknumber(L, 1);
+  assert(lua_istable(L, 2));
+  if ((i % 5) == 0) {
+    lua_pushnil(L);
+  } else {
+    lua_pushvalue(L, 2);
+  }
+  return 1;
+}
+
+static int cc_ret0_as_nil(lua_State *L)
+{
+  (void)luaL_checknumber(L, 1);
+  return 0;
+}
+
+static int cc_five5(lua_State *L)
+{
+  double s = luaL_checknumber(L, 1) + luaL_checknumber(L, 2) +
+             luaL_checknumber(L, 3) + luaL_checknumber(L, 4) +
+             luaL_checknumber(L, 5);
+  lua_pushnumber(L, s);
+  return 1;
+}
+
+static int cc_two_res(lua_State *L)
+{
+  double x = luaL_checknumber(L, 1);
+  lua_pushnumber(L, x + 1.0);
+  lua_pushnumber(L, x * 2.0);
+  return 2;
+}
+
+static int cc_multres(lua_State *L)
+{
+  double x = luaL_checknumber(L, 1);
+  lua_pushnumber(L, x);
+  lua_pushnumber(L, x + 1.0);
+  lua_pushnumber(L, x + 2.0);
+  return 3;
+}
+
+static int cc_grow_stack(lua_State *L)
+{
+  int i = (int)luaL_checknumber(L, 1);
+  g_cc_execs++;
+  if (i == 220)
+    assert(lua_checkstack(L, 4000));
+  lua_pushnumber(L, (double)(i * 2));
+  return 1;
+}
+
+static int cc_reenter_late(lua_State *L)
+{
+  int i = (int)luaL_checknumber(L, 1);
+  g_cc_execs++;
+  if (i < 220) {
+    lua_pushnumber(L, (double)(i + 5));
+    return 1;
+  }
+  lua_pushvalue(L, 2);
+  lua_pushnumber(L, (double)i);
+  assert(lua_pcall(L, 1, 1, 0) == 0);
+  return 1;
+}
+
+static int cc_poly_late(lua_State *L)
+{
+  int i = (int)luaL_checknumber(L, 1);
+  g_cc_execs++;
+  if (i == 220) {
+    lua_pushliteral(L, "poly220");
+  } else if (i == 221) {
+    lua_newtable(L);
+    lua_pushinteger(L, 221);
+    lua_rawseti(L, -2, 1);
+  } else if (i == 222) {
+    lua_pushboolean(L, 1);
+  } else {
+    lua_pushnumber(L, (double)(i * 10));
+  }
+  return 1;
+}
+
+static int cc_throw_at(lua_State *L)
+{
+  int i = (int)luaL_checknumber(L, 1);
+  int boom_at = (int)luaL_checknumber(L, 2);
+  g_cc_execs++;
+  if (i == boom_at)
+    return luaL_error(L, "t2_ccall_boom_%d", i);
+  lua_pushnumber(L, (double)(i + 3));
+  return 1;
+}
+
+static int cc_grow_and_throw(lua_State *L)
+{
+  int i = (int)luaL_checknumber(L, 1);
+  int boom_at = (int)luaL_checknumber(L, 2);
+  g_cc_execs++;
+  if (i == boom_at) {
+    assert(lua_checkstack(L, 4000));
+    return luaL_error(L, "t2_grow_boom_%d", i);
+  }
+  lua_pushnumber(L, (double)(i + 7));
+  return 1;
+}
+
+static int cc_reenter_throw(lua_State *L)
+{
+  int i = (int)luaL_checknumber(L, 1);
+  int boom_at = (int)luaL_checknumber(L, 2);
+  g_cc_execs++;
+  if (i == boom_at) {
+    lua_pushvalue(L, 3);
+    lua_pushnumber(L, (double)i);
+    lua_call(L, 1, 1);
+    return 1;
+  }
+  lua_pushnumber(L, (double)(i + 11));
+  return 1;
+}
+
+static void test_t2_jit_ccall_trampoline_and_unwind(void)
+{
+  lua_State *L = luaL_newstate();
+  SJRuntimeSnapshot snap;
+  uint32_t *ud;
+  int rc;
+  assert(L != NULL);
+  luaL_openlibs(L);
+
+  lua_pushcfunction(L, cc_void0); lua_setglobal(L, "cc_void0");
+  lua_pushcfunction(L, cc_void4); lua_setglobal(L, "cc_void4");
+  lua_pushcfunction(L, cc_num1); lua_setglobal(L, "cc_num1");
+  lua_pushcfunction(L, cc_bool_alt); lua_setglobal(L, "cc_bool_alt");
+  lua_pushcfunction(L, cc_ret_str3); lua_setglobal(L, "cc_ret_str3");
+  lua_pushcfunction(L, cc_ret_tab3); lua_setglobal(L, "cc_ret_tab3");
+  lua_pushcfunction(L, cc_ret_ud3); lua_setglobal(L, "cc_ret_ud3");
+  lua_pushcfunction(L, cc_four_lud); lua_setglobal(L, "cc_four_lud");
+  lua_pushcfunction(L, cc_obj_or_nil); lua_setglobal(L, "cc_obj_or_nil");
+  lua_pushcfunction(L, cc_ret0_as_nil); lua_setglobal(L, "cc_ret0_as_nil");
+  lua_pushcfunction(L, cc_five5); lua_setglobal(L, "cc_five5");
+  lua_pushcfunction(L, cc_two_res); lua_setglobal(L, "cc_two_res");
+  lua_pushcfunction(L, cc_multres); lua_setglobal(L, "cc_multres");
+  lua_pushcfunction(L, cc_grow_stack); lua_setglobal(L, "cc_grow_stack");
+  lua_pushcfunction(L, cc_reenter_late); lua_setglobal(L, "cc_reenter_late");
+  lua_pushcfunction(L, cc_poly_late); lua_setglobal(L, "cc_poly_late");
+  lua_pushcfunction(L, cc_throw_at); lua_setglobal(L, "cc_throw_at");
+  lua_pushcfunction(L, cc_grow_and_throw); lua_setglobal(L, "cc_grow_and_throw");
+  lua_pushcfunction(L, cc_reenter_throw); lua_setglobal(L, "cc_reenter_throw");
+
+  ud = (uint32_t *)lua_newuserdata(L, sizeof(uint32_t));
+  *ud = 0xCAFEBABEu;
+  lua_setglobal(L, "g_ud");
+  lua_pushlightuserdata(L, &g_cc_lud_sentinel);
+  lua_setglobal(L, "g_lud");
+
+  assert(luaL_dostring(L,
+    "function run_cc_fast()\n"
+    "  local t = { 10 }\n"
+    "  local s_acc = 0\n"
+    "  local b_true = 0\n"
+    "  local nil_hits = 0\n"
+    "  for i = 1, 300 do\n"
+    "    cc_void0()\n"
+    "    cc_void4(i, (i % 2) == 0, 'abc', t)\n"
+    "    s_acc = s_acc + cc_num1(i)\n"
+    "    if cc_bool_alt((i % 2) == 0, nil) then b_true = b_true + 1 end\n"
+    "    assert(cc_ret_str3('hello', t, g_ud) == 'hello')\n"
+    "    assert(cc_ret_tab3('hello', t, g_ud) == t)\n"
+    "    assert(cc_ret_ud3('hello', t, g_ud) == g_ud)\n"
+    "    assert(cc_four_lud(g_lud, i, (i % 2) == 1, 'k4') == g_lud)\n"
+    "    local o = cc_obj_or_nil(i, t)\n"
+    "    if (i % 5) == 0 then assert(o == nil); nil_hits = nil_hits + 1 else assert(o == t) end\n"
+    "    assert(cc_ret0_as_nil(i) == nil)\n"
+    "  end\n"
+    "  assert(b_true == 150 and nil_hits == 60)\n"
+    "  return s_acc\n"
+    "end\n"
+    "function run_cc_slow()\n"
+    "  local s5, s2, sm = 0, 0, 0\n"
+    "  for i = 1, 300 do\n"
+    "    s5 = s5 + cc_five5(i, 1, 2, 3, 4)\n"
+    "    local a, b = cc_two_res(i)\n"
+    "    s2 = s2 + a + b\n"
+    "    local m = { cc_multres(i) }\n"
+    "    assert(#m == 3 and m[1] == i and m[2] == i + 1 and m[3] == i + 2)\n"
+    "    sm = sm + m[1] + m[2] + m[3]\n"
+    "  end\n"
+    "  return s5, s2, sm\n"
+    "end\n"
+    "function run_cc_grow()\n"
+    "  local s = 0\n"
+    "  for i = 1, 250 do s = s + cc_grow_stack(i) end\n"
+    "  return s\n"
+    "end\n"
+    "function run_cc_reenter()\n"
+    "  local s = 0\n"
+    "  local function cb(x) return cc_num1(x) end\n"
+    "  for i = 1, 250 do s = s + cc_reenter_late(i, cb) end\n"
+    "  return s\n"
+    "end\n"
+    "function run_cc_poly()\n"
+    "  local sum = 0\n"
+    "  for i = 1, 250 do\n"
+    "    local v = cc_poly_late(i)\n"
+    "    if i == 220 then assert(v == 'poly220')\n"
+    "    elseif i == 221 then assert(type(v) == 'table' and v[1] == 221)\n"
+    "    elseif i == 222 then assert(v == true)\n"
+    "    else assert(v == i * 10); sum = sum + v end\n"
+    "  end\n"
+    "  return sum\n"
+    "end\n"
+    "function run_cc_throw_loop(n, boom_at)\n"
+    "  local s = 0\n"
+    "  for i = 1, n do s = s + cc_throw_at(i, boom_at) end\n"
+    "  return s\n"
+    "end\n"
+    "function run_cc_pcall_xpcall()\n"
+    "  local ok1, e1 = pcall(run_cc_throw_loop, 250, 210)\n"
+    "  local ok2, e2 = xpcall(function() local r = run_cc_throw_loop(250, 215); return r end,\n"
+    "    function(e) return 'XPCC:' .. tostring(e) .. ':' .. debug.traceback() end)\n"
+    "  return ok1, tostring(e1), ok2, tostring(e2)\n"
+    "end\n"
+    "function run_cc_grow_throw(n, boom_at)\n"
+    "  local s = 0\n"
+    "  for i = 1, n do s = s + cc_grow_and_throw(i, boom_at) end\n"
+    "  return s\n"
+    "end\n"
+    "function run_cc_reenter_throw(n, boom_at)\n"
+    "  local s = 0\n"
+    "  local function cb(x) error('t2_reenter_boom_' .. tostring(x)) end\n"
+    "  for i = 1, n do s = s + cc_reenter_throw(i, boom_at, cb) end\n"
+    "  return s\n"
+    "end\n"
+  ) == 0);
+
+  /* 1. Fast path (0..4 args of all types, 0..1 returns, alt_irt exits). */
+  g_cc_void_hits = 0;
+  g_cc_void_sum = 0.0;
+  lua_getglobal(L, "run_cc_fast");
+  assert(sentinel_pcall_checked(L, 0, 1, 0, "t2_ccall_fast") == 0);
+  /* sum_{i=1..300}(3*i + 1) = 3*45150 + 300 = 135750 */
+  assert(lua_tonumber(L, -1) == 135750.0);
+  assert(g_cc_void_hits == 300);
+  /* sum_{i=1..300}(i + (i%2==0?1:0) + 3 + 10) = 45150 + 150 + 3900 = 49200 */
+  assert(g_cc_void_sum == 49200.0);
+  lua_pop(L, 1);
+
+  /* 2. Slow fallback paths (nargs > 4, nwant > 1, multres). */
+  lua_getglobal(L, "run_cc_slow");
+  assert(sentinel_pcall_checked(L, 0, 3, 0, "t2_ccall_slow_fallback") == 0);
+  assert(lua_tonumber(L, -3) == 45150.0 + 3000.0);
+  assert(lua_tonumber(L, -2) == 3.0 * 45150.0 + 300.0);
+  assert(lua_tonumber(L, -1) == 3.0 * 45150.0 + 900.0);
+  lua_pop(L, 3);
+
+  /* 3. Stack growth -> post_slow (exact execution count, zero double-exec). */
+  g_cc_execs = 0;
+  lua_getglobal(L, "run_cc_grow");
+  assert(sentinel_pcall_checked(L, 0, 1, 0, "t2_ccall_grow") == 0);
+  assert(lua_tonumber(L, -1) == 2.0 * 31375.0);
+  assert(g_cc_execs == 250);
+  lua_pop(L, 1);
+
+  /* 4. Recursive C re-entry -> post_slow (depth 1 -> nested traced C call). */
+  g_cc_execs = 0;
+  lua_getglobal(L, "run_cc_reenter");
+  assert(sentinel_pcall_checked(L, 0, 1, 0, "t2_ccall_reenter") == 0);
+  assert(g_cc_execs == 250);
+  lua_pop(L, 1);
+
+  /* 5. Polymorphic return -> post_slow (exact execution count, zero double-exec). */
+  g_cc_execs = 0;
+  lua_getglobal(L, "run_cc_poly");
+  assert(sentinel_pcall_checked(L, 0, 1, 0, "t2_ccall_poly") == 0);
+  assert(lua_tonumber(L, -1) == (31375.0 - 220.0 - 221.0 - 222.0) * 10.0);
+  assert(g_cc_execs == 250);
+  lua_pop(L, 1);
+
+  /* 6. Warm Tier-2 traces for throwing C functions (no throw during warmup!). */
+  lua_getglobal(L, "run_cc_throw_loop");
+  lua_pushnumber(L, 250); lua_pushnumber(L, 0);
+  assert(sentinel_pcall_checked(L, 2, 1, 0, "t2_ccall_throw_warm") == 0);
+  assert(lua_tonumber(L, -1) == 31375.0 + 750.0);
+  lua_pop(L, 1);
+
+  lua_getglobal(L, "run_cc_grow_throw");
+  lua_pushnumber(L, 250); lua_pushnumber(L, 0);
+  assert(sentinel_pcall_checked(L, 2, 1, 0, "t2_ccall_grow_throw_warm") == 0);
+  lua_pop(L, 1);
+
+  lua_getglobal(L, "run_cc_reenter_throw");
+  lua_pushnumber(L, 250); lua_pushnumber(L, 0);
+  assert(sentinel_pcall_checked(L, 2, 1, 0, "t2_ccall_reenter_throw_warm") == 0);
+  lua_pop(L, 1);
+
+  /* Verify Tier-2 traces genuinely compiled before testing unwind! */
+  memset(&snap, 0, sizeof(snap));
+  assert(starvejit_get_runtime_snapshot(L, &snap));
+  assert(snap.traces_compiled >= 8);
+
+  /* 7a. luaL_error() from inside traced lj_vm_jit_ccall_c caught by outer C lua_pcall! */
+  g_cc_execs = 0;
+  lua_getglobal(L, "run_cc_throw_loop");
+  lua_pushnumber(L, 250); lua_pushnumber(L, 210);
+  rc = sentinel_pcall_checked(L, 2, 1, 0, "t2_ccall_throw_outer_pcall");
+  assert(rc == LUA_ERRRUN && strstr(lua_tostring(L, -1), "t2_ccall_boom_210") != NULL);
+  assert(g_cc_execs == 210);
+  lua_pop(L, 1);
+
+  /* 7b. luaL_error() from inside traced lj_vm_jit_ccall_c caught by Lua pcall + xpcall! */
+  lua_getglobal(L, "run_cc_pcall_xpcall");
+  assert(sentinel_pcall_checked(L, 0, 4, 0, "t2_ccall_throw_lua_pcall_xpcall") == 0);
+  assert(lua_toboolean(L, -4) == 0 && strstr(lua_tostring(L, -3), "t2_ccall_boom_210") != NULL);
+  assert(lua_toboolean(L, -2) == 0 && strstr(lua_tostring(L, -1), "XPCC:") != NULL &&
+         strstr(lua_tostring(L, -1), "t2_ccall_boom_215") != NULL &&
+         strstr(lua_tostring(L, -1), "run_cc_throw_loop") != NULL);
+  lua_pop(L, 4);
+
+  /* 7c. Stack growth + luaL_error() inside same traced lj_vm_jit_ccall_c call! */
+  g_cc_execs = 0;
+  lua_getglobal(L, "run_cc_grow_throw");
+  lua_pushnumber(L, 250); lua_pushnumber(L, 210);
+  rc = sentinel_pcall_checked(L, 2, 1, 0, "t2_ccall_grow_and_throw");
+  assert(rc == LUA_ERRRUN && strstr(lua_tostring(L, -1), "t2_grow_boom_210") != NULL);
+  assert(g_cc_execs == 210);
+  lua_pop(L, 1);
+
+  /* 7d. Late lua_call re-entry throwing inside traced lj_vm_jit_ccall_c! */
+  g_cc_execs = 0;
+  lua_getglobal(L, "run_cc_reenter_throw");
+  lua_pushnumber(L, 250); lua_pushnumber(L, 210);
+  rc = sentinel_pcall_checked(L, 2, 1, 0, "t2_ccall_reenter_throw");
+  assert(rc == LUA_ERRRUN && strstr(lua_tostring(L, -1), "t2_reenter_boom_210") != NULL);
+  assert(g_cc_execs == 210);
+  lua_pop(L, 1);
+
+  /* 8. Verify VM & GC health after all Tier-2 C-call unwinds. */
+  assert(luaL_dostring(L, "collectgarbage('collect'); return run_cc_fast()") == 0);
+  assert(lua_tonumber(L, -1) == 135750.0);
+  lua_pop(L, 1);
+
+  lua_close(L);
+  printf("  [OK] test_t2_jit_ccall_trampoline_and_unwind (traces=%llu, sentinels=ALL_INTACT)\n",
+         (unsigned long long)snap.traces_compiled);
+}
 #endif
 
 int main(int argc, char **argv)
@@ -863,6 +1306,7 @@ int main(int argc, char **argv)
   lua_close(L);
 #if defined(__x86_64__) && (defined(_WIN32) || defined(__linux__))
   test_mjit_abi_and_unwind();
+  test_t2_jit_ccall_trampoline_and_unwind();
 #endif
   printf("C_API_EMBED_OK\n");
   return 0;
