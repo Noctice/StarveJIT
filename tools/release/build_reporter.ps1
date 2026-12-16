@@ -5,11 +5,11 @@ param(
     [string] $Generator = "Visual Studio 17 2022"
 )
 $ErrorActionPreference = 'Stop'
-if (-not $Dsn) { $Dsn = (Get-Content -Raw (Join-Path $PSScriptRoot '../dst/reporter/dsn.txt')).Trim() }
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+if (-not $Dsn) { $Dsn = (Get-Content -Raw (Join-Path $root 'dst/reporter/dsn.txt')).Trim() }
 if ($Dsn -cnotmatch '^https://[a-zA-Z0-9]+@[a-zA-Z0-9.-]+(:[0-9]{1,5})?/[0-9]+$') {
     throw 'Set SENTRY_DSN to an HTTPS public project DSN.'
 }
-$root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root 'build/reporter'
 $prefix = Join-Path $root 'lib/win64'
 $options = @('-DSJ_REPORTER_TESTS=OFF')

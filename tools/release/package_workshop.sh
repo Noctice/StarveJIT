@@ -4,11 +4,11 @@
 # one-click install/uninstall scripts.
 #
 # Usage:
-#   tools/package_workshop.sh [--pgo-dir DIR] [--out DIR]
+#   tools/release/package_workshop.sh [--pgo-dir DIR] [--out DIR]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 PGO_DIR=""
 OUT_DIR="$ROOT_DIR/dist/workshop/StarveJIT"
@@ -50,7 +50,7 @@ check_windows_imports "$WIN64_DLL"
 for req in "$WIN64_DLL" "$LINUX_VM_SO" "$LINUX_DST_SO"; do
     if [[ ! -f "$req" ]]; then
         echo "Error: required binary missing: $req" >&2
-        echo "Run 'make dst && make dst-win64' (or tools/build_pgo.sh) first." >&2
+        echo "Run 'make dst && make dst-win64' (or tools/release/build_pgo.sh) first." >&2
         exit 1
     fi
 done

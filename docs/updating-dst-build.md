@@ -78,7 +78,7 @@ Update the supported DST build number (and release version if bumping) across:
 - `workshop/modinfo.lua` (single source of truth for StarveJIT version; also lists DST build in 4 languages)
 - `workshop/description_zh.txt`, `workshop/description_en.txt`, `workshop/README.txt`
 - `README.md`, `README.en.md`, `REQUIREMENTS.md`, `CHANGELOG.md`
-- `tools/package_release.sh` (generated `README.txt` build strings)
+- `tools/release/package_release.sh` (generated `README.txt` build strings)
 - `.github/ISSUE_TEMPLATE/bug_report.yml`
 
 Run `python3 tools/check_repo_invariants.py` to confirm zero version or encoding mismatches.
@@ -97,13 +97,13 @@ Run builds **sequentially** (never run `make dst` and `make dst-win64` concurren
    make test-reporter
    ```
 2. **Native Win11 Pro VM checks:**
-   - Run `tests/c_api/test_win64_seh_av.c`, `tests/c_api/test_dst_opt_win64_client.c`, `tests/c_api/test_dst_opt_win64_server.c`, `tests/dst/test_win64_setup.ps1`, and `tests/reporter/test_reporter.py` (loopback `127.0.0.1` only).
+   - Run `tests/c_api/dst_win64/test_win64_seh_av.c`, `tests/c_api/dst_win64/test_dst_opt_win64_client.c`, `tests/c_api/dst_win64/test_dst_opt_win64_server.c`, `tests/dst/test_win64_setup.ps1`, and `tests/reporter/test_reporter.py` (loopback `127.0.0.1` only).
 3. **Live DST E2E (`STARVEJIT_REPORTS=0`):**
    - Confirm **0 skipped hooks** in both `starvejit_dst.log` (Client & Win64 Server) and Linux `server_log.txt`.
    - Run `tests/dst_gameplay/run_gameplay_suite.py` and `tests/dst_gameplay/check_character_swap.py`.
    - On live Win64 Client + Server, spawn a `>16`-entity `treasurechest`/`backpack` burst after join completion to verify `NetPace` atomic `CONSTRUCT..SERIALIZE` produces zero `container_classified.lua:10: assertion failed!` or `LUA ERROR`.
 4. **Release builds & packaging:**
-   - Run `tools/build_pgo.sh` (Linux PGO+LTO) and `make dst-win64`, then `make package-release` and `tools/package_workshop.sh --out dist/workshop/v<ver>/StarveJIT` (validates Win64 imports and generates `SHA256SUMS.txt`).
+   - Run `tools/release/build_pgo.sh` (Linux PGO+LTO) and `make dst-win64`, then `make package-release` and `tools/release/package_workshop.sh --out dist/workshop/v<ver>/StarveJIT` (validates Win64 imports and generates `SHA256SUMS.txt`).
 
 ---
 
@@ -115,11 +115,11 @@ With the Steam desktop client running and logged into the Workshop owner account
 
 1. **Dry-run preflight** (verifies staged bundle, `libsteam_api.so` symbols, and current live tags with zero mutations):
    ```bash
-   python3 tools/publish_workshop.py --dry-run
+   python3 tools/release/publish_workshop.py --dry-run
    ```
 2. **Publish update** (atomically updates content, title, `workshop/description_zh.txt`, `workshop/icon.png`, and exact tags `["client_only_mod", "tweak", "utility", "version:<ver>"]` via `ISteamUGC_v016`, then automatically queries `https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/` and asserts `version:<ver>` is live):
    ```bash
-   python3 tools/publish_workshop.py --changenote "StarveJIT v<ver>"
+   python3 tools/release/publish_workshop.py --changenote "StarveJIT v<ver>"
    ```
    *(If only repairing stale Workshop tags without re-uploading content, pass `--tags-only`.)*
 3. **Local sanity:** Ensure no duplicate `<DST>/mods/StarveJIT` dev copy exists alongside `workshop-3853257361`.

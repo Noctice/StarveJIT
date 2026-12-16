@@ -8,8 +8,8 @@ Single-stop lookup from any **Opt #**, **VM subsystem**, **Verifier (#1–#8)**,
 |---|---|
 | `vm/src/` | LuaJIT 2.1 VM (`-DSTARVEJIT=1`) + StarveJIT unity slices in `mjit/`, `profiler/`, `luac51/` and verifiers `sj_*_verify.h`. |
 | `dst/` | DST integration: `inject/`, `opt/` (`linux/`, `win64_engine/`, `win64_client/`), `plugins/`, `telemetry/`, `reporter/`, `oracle/`, `scripts/`. Build artifacts go to `build/dst/`. |
-| `tests/` | Conformance, C-API, DST unit/setup/CFG/RVA tests (`tests/dst/`), differential fuzzer (`tests/fuzz/`), crash reporter tests (`tests/reporter/`), upstream LuaJIT (`tests/upstream/`), live DST gameplay & stress (`tests/dst_gameplay/`). |
-| `tools/` | CLIs at root + modular packages `bin_cfg/` (`verify_bin_cfg.py`) and `sjprof_lib/` (`sjprof.py`); RVA, invariant, PGO, release, Workshop & oracle tools. |
+| `tests/` | Domain-grouped tests (`tests/README.md`): `conformance/{core,gc,jit,mjit,rounds}/`, `c_api/{vm,dst_linux,dst_win64,plugins}/`, `dst/`, `fuzz/`, `reporter/`, `upstream/luajit/`, `dst_gameplay/` (incl. `stress/{scripts,analysis}/`). |
+| `tools/` | 13 root entries: CLIs (`sjprof.py`, `sjcode.py`, `verify_bin_cfg.py`, `verify_win64_rvas.py`, `check_repo_invariants.py`, `oracle_{diff,run}.py`, `install.{sh,ps1}`, `starvejit-prof`) + packages `bin_cfg/`, `sjprof_lib/`, `release/`. |
 | `docs/` | Architecture & ops guides (`env-vars.md`, `updating-dst-build.md`, `windows-crash-reporting.md`, `machine-code-765779.md`, `oracle-tracing.md`, `stress-765779.md`). |
 | `workshop/` | Client-only Steam Workshop companion mod (`modinfo.lua` is the version SSOT). |
 
@@ -92,5 +92,20 @@ Client-Exclusive Hooks: `dst/opt/sj_dst_opt_win64.c` (`dst/opt/sj_dst_opt_win64.
 | **Out-of-Process Crash Reporter** | `dst/reporter/` (`CMakeLists.txt`, `dsn.txt`, `monitor*.{hpp,cpp}`, `report.{hpp,cpp}`, `log.cpp`, `transport.{hpp,cpp}`) |
 | **Real-DST Differential Oracle Tracer** | `dst/oracle/sj_dst_oracle_{linux,win64}.c`, `sj_dst_oracle_{sj,trace}.h` + `tools/oracle_{diff,run}.py` |
 | **User Scripts & Installers** | `dst/scripts/starvejit-dst-{launch,win64-install,win64-uninstall}` & `starvejit-dst-win64-{install,uninstall,diagnose}.bat`; `tools/install.{sh,ps1}` |
-| **Static CFG & RVA Verifiers** | `tools/verify_bin_cfg.py` → `tools/bin_cfg/{c_parser,rva_specs,binary_disasm,check_a_abi,check_b_nofpr,check_c_reentry,runner}.py`; `tools/verify_win64_rvas.py`; `tools/check_repo_invariants.py` |
-| **Profiler, Codegen & Release Tooling** | `tools/sjprof.py` → `tools/sjprof_lib/{models,parser,analytics,report,cli}.py` + `exporters/`; `tools/sjcode.py`, `tools/build_pgo.sh`, `tools/stage_reporter.sh`, `tools/package_{release,workshop}.sh`, `tools/publish_workshop.py`, `tools/reporter_symbols.py` |
+| **Static CFG, RVA & Repo Invariants** | `tools/verify_bin_cfg.py` → `tools/bin_cfg/{c_parser,rva_specs,binary_disasm,check_a_abi,check_b_nofpr,check_c_reentry,runner}.py`; `tools/verify_win64_rvas.py`; `tools/check_repo_invariants.py` (versions, `.bat`/`.ps1` encodings, Workshop BBCode, modularity budgets) |
+| **Profiler & Codegen Tooling** | `tools/sjprof.py` (`tools/starvejit-prof`) → `tools/sjprof_lib/{models,parser,analytics,report,cli}.py` + `exporters/`; `tools/sjcode.py` |
+| **Release, PGO & Workshop Tooling** | `tools/release/` (`build_pgo.sh`, `build_reporter.ps1`, `stage_reporter.sh`, `package_release.sh`, `package_workshop.sh`, `publish_workshop.py`, `reporter_symbols.py`) |
+
+## 6. Test Suite Hierarchy (`tests/`)
+
+| Path (`tests/...`) | Scope & Runners |
+|---|---|
+| `conformance/{core,gc,jit,mjit,rounds}/` | Lua 5.1/mod quirks (`core/`), generational/Track A GC (`gc/`), Trace JIT & profiler (`jit/`), split Tier-1 MJIT suites (`mjit/`), per-round regressions `r1`–`r34` (`rounds/`); discovered recursively by `tests/run_tests.py` & `tests/run_tests_win64.py` |
+| `c_api/vm/` | Embedded VM/JIT/GC/verifier/Direct-Bridge C-API tests (`make test` · `make verify-vm` · `make verify-san`) |
+| `c_api/dst_linux/` | Linux DST Build 765779 engine optimization unit suites `r4`–`r36` (`make test-dst-opt`) |
+| `c_api/dst_win64/` | Win64 engine/client/SEH/gather C suites (`server/01..05_*.inc` slices included by `test_dst_opt_win64_server.c`) |
+| `c_api/plugins/` | DST Lua plugin host (`test_dst_plugins.c`) & shared GUID lookup (`test_guid_lookup.c`) |
+| `dst/` | Linux/Win64 installer tests (`test_linux_setup.py`, `test_win64_setup.ps1`), Win64 RVA tests (`test_win64_rvas.py`), DST bindings C test |
+| `dst_gameplay/` | Live DST E2E suite (`run_gameplay_suite.py`, `scenes/`) + `stress/` (`run.py`, `scripts/*.lua`, `analysis/*.py`, `test_analysis.py`) |
+| `fuzz/` · `reporter/` · `upstream/luajit/` | Lua 5.1/FFI diff fuzzer (`diff_fuzz.py`), crash reporter loopback tests (`test_reporter.py`), vendored LuaJIT suite (`run_upstream.py`) |
+| Top-level runners & tool tests | `run_tests.py`, `run_tests_win64.py`, `run_diff.py`, `run_upstream.py`, `test_sjprof_cli.py`, `test_sjcode.py` |

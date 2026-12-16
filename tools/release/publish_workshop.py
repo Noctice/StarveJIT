@@ -27,7 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_APP_ID = 322330
 DEFAULT_PUBLISHED_FILE_ID = 3853257361
 DEFAULT_TITLE = "StarveJIT"
@@ -146,7 +146,7 @@ def validate_content_dir(content_dir: Path, expected_version: str) -> None:
     if not content_dir.is_dir():
         raise FileNotFoundError(
             f"Workshop content directory not found: {content_dir}. "
-            f"Run tools/package_workshop.sh --out dist/workshop/v{expected_version}/StarveJIT first."
+            f"Run tools/release/package_workshop.sh --out dist/workshop/v{expected_version}/StarveJIT first."
         )
     staged_ver = parse_modinfo_version(content_dir / "modinfo.lua")
     if staged_ver != expected_version:

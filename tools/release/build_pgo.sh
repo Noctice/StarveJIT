@@ -15,8 +15,8 @@
 #   Stage 3: Final PGO + LTO + -freorder-blocks-and-partition + -fno-semantic-interposition
 #
 # Usage:
-#   tools/build_pgo.sh [options]
-#     --repo DIR       Source StarveJIT checkout (default: script parent dir)
+#   tools/release/build_pgo.sh [options]
+#     --repo DIR       Source StarveJIT checkout (default: repo root)
 #     --out DIR        Output directory for built artifacts (default: <repo>/pgo_out)
 #     --work DIR       Scratch/profile directory (default: /tmp/starvejit_pgo_build)
 #     --mode pgo|lto   Build mode: full 3-stage PGO+LTO (default) or 1-stage LTO only
@@ -31,7 +31,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUT_DIR=""
 WORK_DIR="/tmp/starvejit_pgo_build_$$"
 MODE="pgo"
@@ -59,7 +59,7 @@ while [[ $# -gt 0 ]]; do
     --skip-tests) SKIP_TESTS=1; shift ;;
     --keep-work)  KEEP_WORK=1; shift ;;
     -h|--help)
-      sed -n '2,28p' "$0"
+      sed -n '2,30p' "$0"
       exit 0
       ;;
     *)

@@ -6,7 +6,7 @@
 ** Overlay Channel (JIT trace lifecycle via registry _VMEVENTS + Direct-Bridge
 ** / JIT-ccall re-entrancy detection via luaSJ_in_jit).
 **
-** Production builds (make dst, make dst-win64, tools/build_pgo.sh) NEVER
+** Production builds (make dst, make dst-win64, tools/release/build_pgo.sh) NEVER
 ** define STARVEJIT_ORACLE_TRACE and therefore compile ZERO bytes of this file.
 */
 

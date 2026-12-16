@@ -83,7 +83,7 @@ vm-win64:
 	@mkdir -p $(BIN_DIR) $(LIB_DIR)
 	$(call atomic_install,$(VM_DIR)/luajit.exe,$(STARVEJIT_WIN64_EXE))
 	$(call atomic_install,$(VM_DIR)/libluajit.a,$(STARVEJIT_WIN64_A))
-	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(STARVEJIT_WIN64_EXE)"'
+	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/release/stage_reporter.sh" && check_windows_imports "$(STARVEJIT_WIN64_EXE)"'
 	@echo "Built $(STARVEJIT_WIN64_EXE), $(STARVEJIT_WIN64_A)"
 
 dst-win64: vm-win64
@@ -93,7 +93,7 @@ dst-win64: vm-win64
 	$(call atomic_install_exec,$(ROOT)/tools/install.sh,$(BIN_DIR)/install_linux.sh)
 	$(call atomic_install_exec,$(DST_DIR)/scripts/starvejit-dst-win64-install,$(BIN_DIR)/starvejit-dst-win64-install)
 	$(call atomic_install_exec,$(DST_DIR)/scripts/starvejit-dst-win64-uninstall,$(BIN_DIR)/starvejit-dst-win64-uninstall)
-	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(STARVEJIT_WIN64_DLL)" && check_windows_imports "$(LIB_DIR)/win64/StarveJIT/StarveJITReporter.exe"'
+	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/release/stage_reporter.sh" && check_windows_imports "$(STARVEJIT_WIN64_DLL)" && check_windows_imports "$(LIB_DIR)/win64/StarveJIT/StarveJITReporter.exe"'
 	@echo "Built $(STARVEJIT_WIN64_DLL), $(BIN_DIR)/starvejit-dst-win64-install, $(BIN_DIR)/starvejit-dst-win64-uninstall"
 
 dst-oracle:
@@ -102,7 +102,7 @@ dst-oracle:
 
 dst-oracle-win64:
 	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) WIN64_CC=$(WIN64_CROSS)gcc dst-oracle-win64
-	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(ROOT)/build/win64/dbghelp_oracle.dll"'
+	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/release/stage_reporter.sh" && check_windows_imports "$(ROOT)/build/win64/dbghelp_oracle.dll"'
 	@echo "Built $(ROOT)/build/win64/dbghelp_oracle.dll"
 
 dst-trace: vm
@@ -111,7 +111,7 @@ dst-trace: vm
 
 dst-trace-win64: vm-win64
 	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) WIN64_CC=$(WIN64_CROSS)gcc dst-trace-win64
-	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(ROOT)/build/win64/dbghelp_trace.dll"'
+	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/release/stage_reporter.sh" && check_windows_imports "$(ROOT)/build/win64/dbghelp_trace.dll"'
 	@echo "Built $(ROOT)/build/win64/dbghelp_trace.dll"
 
 test-invariants:
@@ -305,10 +305,10 @@ bench: vm
 	@python3 $(ROOT)/benchmarks/run_bench.py
 
 package-release:
-	@$(ROOT)/tools/package_release.sh $(VERSION)
+	@$(ROOT)/tools/release/package_release.sh $(VERSION)
 
 package-workshop:
-	@$(ROOT)/tools/package_workshop.sh
+	@$(ROOT)/tools/release/package_workshop.sh
 
 clean:
 	$(MAKE) -C $(VM_DIR) clean

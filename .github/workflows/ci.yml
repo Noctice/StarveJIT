@@ -51,7 +51,7 @@ jobs:
         run: |
           make vm-win64
           make dst-win64
-          source tools/stage_reporter.sh
+          source tools/release/stage_reporter.sh
           check_windows_imports bin/starvejit.exe
           check_windows_imports lib/win64/dbghelp.dll
           check_windows_imports lib/win64/StarveJIT/StarveJITReporter.exe

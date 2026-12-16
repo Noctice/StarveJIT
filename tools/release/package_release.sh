@@ -2,11 +2,11 @@
 # Package StarveJIT GitHub Release archives + SHA256SUMS.txt.
 #
 # Usage:
-#   tools/package_release.sh [VERSION] [--pgo-dir DIR] [--out DIR]
+#   tools/release/package_release.sh [VERSION] [--pgo-dir DIR] [--out DIR]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 VERSION="v$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/workshop/modinfo.lua")"
 if [[ -z "${VERSION#v}" ]]; then
@@ -67,7 +67,7 @@ check_windows_imports "$WIN64_EXE"
 for req in "$LINUX_VM_SO" "$LINUX_DST_SO" "$LINUX_BIN" "$WIN64_DLL" "$WIN64_EXE"; do
     if [[ ! -f "$req" ]]; then
         echo "Error: required binary missing: $req" >&2
-        echo "Run 'make dst && make dst-win64' (or tools/build_pgo.sh) first." >&2
+        echo "Run 'make dst && make dst-win64' (or tools/release/build_pgo.sh) first." >&2
         exit 1
     fi
 done

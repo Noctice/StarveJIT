@@ -60,7 +60,7 @@ A visible client window must stop responding for 60 seconds after a 90-second st
 
 ## Build and verify
 
-Use C++17. Linux uses dynamically loaded libcurl 4 for HTTPS. The x86-64 signal recorder loads libunwind.so.8 at runtime, including when built without development headers. If the runtime is missing, only the fault PC and a best-effort frame-pointer walk are available. MinGW builds use static C++ runtime libraries and system WinHTTP. Windows builds can also use Visual Studio 2022 x64, CMake 3.24+ and `./tools/build_reporter.ps1`. No Sentry SDK download is needed.
+Use C++17. Linux uses dynamically loaded libcurl 4 for HTTPS. The x86-64 signal recorder loads libunwind.so.8 at runtime, including when built without development headers. If the runtime is missing, only the fault PC and a best-effort frame-pointer walk are available. MinGW builds use static C++ runtime libraries and system WinHTTP. Windows builds can also use Visual Studio 2022 x64, CMake 3.24+ and `./tools/release/build_reporter.ps1`. No Sentry SDK download is needed.
 
 ```sh
 make dst
@@ -76,9 +76,9 @@ The standalone targets are `make reporter-linux` and `make reporter-win64`. Pack
 Generate one Breakpad symbol file per matching DLL or ELF build with LLVM tools. Preserve the original unstripped binaries. Stripped shared objects may expose only dynamic symbols.
 
 ```sh
-python3 tools/reporter_symbols.py lib/win64/dbghelp.dll build/dbghelp.sym
-python3 tools/reporter_symbols.py lib/libstarvejit.so build/starvejit.sym
-python3 tools/reporter_symbols.py lib/libstarvejit_dst.so build/starvejit_dst.sym
+python3 tools/release/reporter_symbols.py lib/win64/dbghelp.dll build/dbghelp.sym
+python3 tools/release/reporter_symbols.py lib/libstarvejit.so build/starvejit.sym
+python3 tools/release/reporter_symbols.py lib/libstarvejit_dst.so build/starvejit_dst.sym
 ```
 
 The integration suite uses disposable child processes and an isolated `127.0.0.1` loopback HTTP receiver. Never distribute fixture builds, and **never run `diagnose_windows.bat` during development without `--no-upload` or a `127.0.0.1` `SENTRY_DSN`**.
