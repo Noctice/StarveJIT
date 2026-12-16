@@ -1,7 +1,7 @@
 [h1]StarveJIT[/h1]
 
 A high-performance engine replacement for [i]Don't Starve Together[/i] — dramatically higher frame rates, lower frame spikes, broad encrypted/giant mod compatibility, and drop-in LuaJIT plugin support.
-Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.4[/b]
+Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.5[/b]
 
 [h2]Performance Comparison[/h2]
 Sustained stress test: 1,504 persistent active entities on screen (781 invincible multi-faction fighting mobs, 50 continuously firing Houndius Shootius turrets, 38 powered Winona's Catapults, 375 active critters, and 50 Scaled Furnaces plus bushes/flowers — zero extinguishing, zero freezing, zero deaths). 10s warmup followed by 20s pure steady-state recording using the same probe script (median of 3 runs):
@@ -92,6 +92,12 @@ Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, m
 Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md]docs/windows-crash-reporting.md[/url]
 
 [h2]Recent Updates[/h2]
+[b]v1.2.5[/b] — 2026-12-16
+[list]
+[*]Full Windows & Linux VM feature parity: enabled the Tier-1 Baseline Method JIT and the lean Tier-2 fast C-call trampoline on Windows 64-bit (Client, Self-Hosted, and Dedicated Server), cutting Trace JIT pressure by ~16% and lowering P95/peak frame spikes in heavy polymorphic/modded worlds with native Win64 SEH exception unwinding.
+[*]Replaced runtime external MSVCR90.dll delegation with a zero-dependency built-in pure-C VS2008 float parser, and aligned Lua 5.1.4 error chunk-name truncation and precompiled bytecode rejection with Vanilla DST.
+[*]Fixed crash reporter log parsing so LogUpLoad mod trace blocks no longer trigger false reports.
+[/list]
 [b]v1.2.4[/b] — 2026-12-16
 [list]
 [*]Fixed intermittent Windows crashes during entity position/teleport updates, and added a zero-overhead guard against a vanilla engine double-remove crash (preserving full performance).
@@ -102,16 +108,6 @@ Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/d
 [list]
 [*]Fixed Steam Workshop virtual-filesystem (VFS) script loading so mods like [i]Island Adventures[/i] that load Workshop scripts or save data via virtual paths run seamlessly on both Dedicated Servers and Windows Clients with zero performance overhead.
 [*]Restored native module-loader sandboxing and strengthened automated IR type-safety checks for long-running modded worlds.
-[/list]
-[b]v1.2.2[/b] — 2026-12-15
-[list]
-[*]Fixed intermittent crashes during world loading and multiplayer play when tracing native entity formatting, and added defensive stability guards with zero performance impact.
-[*]Added co-load protection to warn and prevent duplicate plugin execution when another LuaJIT injector is installed alongside StarveJIT, plus cleaner crash-report grouping and deduplication.
-[/list]
-[b]v1.2.1[/b] — 2026-12-15
-[list]
-[*]Further optimized VM hot-path compilation, garbage collection, and entity-query fast paths: cuts worst-case GC pause spikes by up to 42% and improves frame pacing and burst-spawn speed in late-game combat and megabase worlds.
-[*]Expanded automated correctness and memory-safety verification across both Linux and Windows with zero runtime overhead.
 [/list]
 For earlier releases and full technical details, see [url=https://github.com/f1sherb0y/StarveJIT/blob/main/CHANGELOG.md]CHANGELOG.md[/url].
 
