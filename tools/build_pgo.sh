@@ -161,8 +161,8 @@ build_all() {
     CFLAGS="$dst_cflags" \
     LDFLAGS="$dst_ldflags"
 
-  cp -f "$DST_DIR/libstarvejit_dst.so" "$SRC_WORK/lib/libstarvejit_dst.so"
-  cp -f "$DST_DIR/libstarvejit_dst_bindings.a" "$SRC_WORK/lib/libstarvejit_dst_bindings.a"
+  cp -f "$SRC_WORK/build/dst/linux/libstarvejit_dst.so" "$SRC_WORK/lib/libstarvejit_dst.so"
+  cp -f "$SRC_WORK/build/dst/linux/libstarvejit_dst_bindings.a" "$SRC_WORK/lib/libstarvejit_dst_bindings.a"
 }
 
 COMMON_OPT="-O3 -fno-strict-aliasing -flto=auto -fno-semantic-interposition"

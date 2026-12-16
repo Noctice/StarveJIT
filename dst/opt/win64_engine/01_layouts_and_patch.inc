@@ -28,10 +28,10 @@
 #include "luajit.h"
 #include "lj_obj.h"
 #include "lj_tab.h"
-#include "../../sj_dst_guid.h"
+#include "../../inject/sj_dst_guid.h"
 #include "lj_gc.h"
-#include "../../sj_dst_opt_win64_server.h"
-#include "../../sj_dst_win64_rvas.h"
+#include "../sj_dst_opt_win64_server.h"
+#include "../sj_dst_win64_rvas.h"
 
 #ifdef STARVEJIT_WIN64_SRV_UNIT_TEST
 #define SJ_SRV_API

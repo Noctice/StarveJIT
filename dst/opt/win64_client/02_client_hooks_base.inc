@@ -10,8 +10,8 @@
 #include <stdio.h>
 #include "lua.h"
 #include "luajit.h"
-#include "../../sj_dst_opt_win64.h"
-#include "../../sj_dst_opt_win64_server.h"
+#include "../sj_dst_opt_win64.h"
+#include "../sj_dst_opt_win64_server.h"
 
 /* --- Shared state & env helpers ----------------------------------------- */
 

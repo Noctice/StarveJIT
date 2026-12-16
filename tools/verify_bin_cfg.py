@@ -8,15 +8,15 @@ Win64 Client, Win64 Server, Linux Server, and compiled StarveJIT libraries
 
   Check A — ABI Arg-Count & Live-In Register Analysis:
     Parses every Direct-Bridge C function-pointer cast & signature in
-    dst/sj_dst_opt_win64_server.c (+ dst/sj_dst_win64_rvas.h) and
-    dst/sj_dst_opt_linux.c, reconstructs exact function CFGs (including
+    dst/opt/sj_dst_opt_win64_server.c (+ dst/opt/sj_dst_win64_rvas.h) and
+    dst/opt/sj_dst_opt_linux.c, reconstructs exact function CFGs (including
     MSVC UNW_FLAG_CHAININFO split chunks and ELF .eh_frame FDEs), computes
     interprocedural backward dataflow live-in ABI registers & stack arg slots,
     and flags under-supplied / mismatched / over-supplied signatures.
 
   Check B — SJ_DCALL_NOFPRCLOBBER XMM/YMM/ZMM Purity:
     Disassembles every SJ_DCALL_NOFPRCLOBBER Direct-Bridge wrapper in
-    dst/win64_out/dbghelp.dll and dst/libstarvejit_dst.so AND all transitive
+    build/dst/win64/dbghelp.dll and build/dst/linux/libstarvejit_dst.so AND all transitive
     callees (including cross-binary game EXE/ELF callees), verifying zero
     unsaved XMM/YMM/ZMM writes and zero opaque external FPR-clobbering calls.
 
@@ -49,7 +49,7 @@ import struct
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 # ---------------------------------------------------------------------------
 # Default paths (repo-relative + SteamLibrary auto-discovery for Build 765779)
@@ -101,10 +101,10 @@ DEFAULT_BIN_LINUX_SRV = _discover_steam_binary(
     "Don't Starve Together Dedicated Server/bin64/dontstarve_dedicated_server_nullrenderer_x64",
 )
 DEFAULT_DBGHELP_DLL = _discover_repo_lib(
-    DEFAULT_REPO, "dst/win64_out/dbghelp.dll", "lib/win64/dbghelp.dll"
+    DEFAULT_REPO, "build/dst/win64/dbghelp.dll", "lib/win64/dbghelp.dll"
 )
 DEFAULT_LIBSTARVEJIT_SO = _discover_repo_lib(
-    DEFAULT_REPO, "dst/libstarvejit_dst.so", "lib/libstarvejit_dst.so"
+    DEFAULT_REPO, "build/dst/linux/libstarvejit_dst.so", "lib/libstarvejit_dst.so"
 )
 
 # Explicit documented Check C allowlist for proven-unreachable devirtualized vtable paths:
@@ -178,6 +178,22 @@ def read_repo_file(
         else:
             out.append(line)
     return "".join(out)
+
+
+def read_repo_file_any(
+    repo: pathlib.Path,
+    candidates: Sequence[str],
+    git_rev: Optional[str],
+) -> str:
+    """Read the first existing candidate path (supports pre/post-refactor git revisions)."""
+    last_err: Optional[Exception] = None
+    for rel_path in candidates:
+        try:
+            return read_repo_file(repo, rel_path, git_rev)
+        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+            last_err = exc
+    assert last_err is not None
+    raise last_err
 
 
 # ---------------------------------------------------------------------------
@@ -3821,11 +3837,21 @@ def run_verification_for_rev(
     checks: Set[str],
 ) -> Dict:
     t0 = time.perf_counter()
-    rvas_h = read_repo_file(repo, "dst/sj_dst_win64_rvas.h", git_rev)
-    win_c = read_repo_file(repo, "dst/sj_dst_opt_win64_server.c", git_rev)
-    lin_c = read_repo_file(repo, "dst/sj_dst_opt_linux.c", git_rev)
-    inj_win = read_repo_file(repo, "dst/sj_dst_inject_win64.c", git_rev)
-    inj_lin = read_repo_file(repo, "dst/sj_dst_inject.c", git_rev)
+    rvas_h = read_repo_file_any(
+        repo, ("dst/opt/sj_dst_win64_rvas.h", "dst/sj_dst_win64_rvas.h"), git_rev
+    )
+    win_c = read_repo_file_any(
+        repo, ("dst/opt/sj_dst_opt_win64_server.c", "dst/sj_dst_opt_win64_server.c"), git_rev
+    )
+    lin_c = read_repo_file_any(
+        repo, ("dst/opt/sj_dst_opt_linux.c", "dst/sj_dst_opt_linux.c"), git_rev
+    )
+    inj_win = read_repo_file_any(
+        repo, ("dst/inject/sj_dst_inject_win64.c", "dst/sj_dst_inject_win64.c"), git_rev
+    )
+    inj_lin = read_repo_file_any(
+        repo, ("dst/inject/sj_dst_inject.c", "dst/sj_dst_inject.c"), git_rev
+    )
 
     rvas_map = parse_win64_rvas(rvas_h)
     lin_defs = parse_linux_defines(lin_c)
@@ -4165,7 +4191,7 @@ def main() -> int:
             desc = ", ".join(f"{lbl}={p}" for lbl, p in missing_libs)
             print(
                 f"[ERROR] Missing StarveJIT compiled library(ies) for Check B: {desc}\n"
-                f"        Build with: make -C dst libstarvejit_dst.so win64_out/dbghelp.dll",
+                f"        Build with: make dst dst-win64",
                 file=sys.stderr,
             )
             return 2

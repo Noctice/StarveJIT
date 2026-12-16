@@ -1,5 +1,5 @@
 // This disposable process exercises the observer without a game or a network DSN.
-#include "../../dst/sj_telemetry.h"
+#include "../../dst/telemetry/sj_telemetry.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -8,7 +8,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
-#include "../../dst/sj_win_crash.h"
+#include "../../dst/telemetry/sj_win_crash.h"
 static bool no_dump;
 static const wchar_t *dump_path=L"donotstarvetogether_client.dmp";
 #define NOINLINE __declspec(noinline)
@@ -63,7 +63,7 @@ static LONG WINAPI write_dump(EXCEPTION_POINTERS *error)
 }
 static void delay(unsigned ms) { Sleep(ms); }
 #else
-#include "../../dst/sj_linux_crash.h"
+#include "../../dst/telemetry/sj_linux_crash.h"
 #include <sys/mman.h>
 #include <poll.h>
 #include <sys/resource.h>

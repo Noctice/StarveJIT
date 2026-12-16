@@ -1,8 +1,8 @@
 # StarveJIT DST C++ Engine Optimizer Slices (`dst/opt/`)
 
-Each `dst/sj_dst_opt_*.c` is a thin **single-TU unity driver** that `#include`s ordered `.inc` slices below. Keeping all slices in one translation unit guarantees bit-identical `.text` machine code (preserving `static` globals, `static inline`/`always_inline`, `-fPIC` RIP-relative addressing, and `target("no-sse")` XMM purity).
+Each `dst/opt/sj_dst_opt_*.c` is a thin **single-TU unity driver** that `#include`s ordered `.inc` slices below. Keeping all slices in one translation unit guarantees bit-identical `.text` machine code (preserving `static` globals, `static inline`/`always_inline`, `-fPIC` RIP-relative addressing, and `target("no-sse")` XMM purity).
 
-## Linux Dedicated Server (`dst/sj_dst_opt_linux.c` -> `dst/opt/linux/`)
+## Linux Dedicated Server (`dst/opt/sj_dst_opt_linux.c` -> `dst/opt/linux/`)
 
 | Slice | Lines | Opts / Subsystems |
 |---|---:|---|
@@ -31,7 +31,7 @@ Each `dst/sj_dst_opt_*.c` is a thin **single-TU unity driver** that `#include`s 
 | `20b_entity_add_spawn_io.inc` | 2,569 | Opt 34B (`Entity:Add*`), Opt 36 (`SpawnPrefab`/`CreateEntity`), `mmap` ZIP/DiskFS |
 | `21_profiler_aba_init.inc` | 1,554 | Track 16B C++ sub-zone profiler, Round 34B installers, `lua_close` ABA hook, `sj_dst_opt_linux_init()` |
 
-## Win64 Unified Engine (`dst/sj_dst_opt_win64_server.c` -> `dst/opt/win64_engine/`)
+## Win64 Unified Engine (`dst/opt/sj_dst_opt_win64_server.c` -> `dst/opt/win64_engine/`)
 
 | Slice | Lines | Opts / Subsystems |
 |---|---:|---|
@@ -47,7 +47,7 @@ Each `dst/sj_dst_opt_*.c` is a thin **single-TU unity driver** that `#include`s 
 | `10_bullet_pipeline_and_vismask.inc` | 1,932 | Opt 17–22 (Bullet pipeline), Opt 23 (`RM3::SetVisibilityMask`) |
 | `11_epochs_and_init.inc` | 667 | Opt 26 mutation-safe epoch hooks, client coordination, unified `sj_dst_opt_win64_engine_init()` |
 
-## Win64 Client-Only (`dst/sj_dst_opt_win64.c` -> `dst/opt/win64_client/`)
+## Win64 Client-Only (`dst/opt/sj_dst_opt_win64.c` -> `dst/opt/win64_client/`)
 
 | Slice | Lines | Opts / Subsystems |
 |---|---:|---|

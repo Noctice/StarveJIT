@@ -5,7 +5,7 @@
 */
 
 #define SJ_BULLET_ADJ_UNIT_TEST
-#include "../../dst/sj_dst_opt_win64.c"
+#include "../../dst/opt/sj_dst_opt_win64.c"
 
 #include <assert.h>
 #include <math.h>

@@ -337,6 +337,9 @@ def payload(proton, game, apps, package, dry_run):
         if package.name in ("dst", "bin"):
             build = (package.parent / "lib" / ("win64" if proton else "")).resolve()
             paths.append(build)
+        elif package.name == "scripts" and package.parent.name == "dst":
+            build = (package.parent.parent / "lib" / ("win64" if proton else "")).resolve()
+            paths.append(build)
     else:
         ordered = [steamapps_hint(game), *apps]
         paths = [app / WORKSHOP / sub for app in ordered if app]
@@ -348,9 +351,16 @@ def payload(proton, game, apps, package, dry_run):
             # Direct local builds can omit the optional helper. Workshop
             # auto-discovery must skip outdated or partial downloads.
             if directory == build and not proton:
+                repo_root = (
+                    package.parent.parent
+                    if package.name == "scripts" and package.parent.name == "dst"
+                    else package.parent
+                )
                 launcher = package / "starvejit-dst-launch"
                 if not launcher.is_file():
-                    launcher = package.parent / "dst/starvejit-dst-launch"
+                    launcher = repo_root / "dst/scripts/starvejit-dst-launch"
+                if not launcher.is_file():
+                    launcher = repo_root / "dst/starvejit-dst-launch"
                 if launcher.is_file():
                     files["starvejit-dst-launch"] = launcher.read_bytes()
             validate(files, proton, directory != build or (directory / "StarveJIT").exists())
@@ -729,6 +739,9 @@ def main(script, argv):
             if args.package.name in ("bin", "dst"):
                 win |= (args.package.parent / "lib/win64" / PROXY).is_file()
                 linux |= (args.package.parent / "lib" / SERVER_FILES[1]).is_file()
+            elif args.package.name == "scripts" and args.package.parent.name == "dst":
+                win |= (args.package.parent.parent / "lib/win64" / PROXY).is_file()
+                linux |= (args.package.parent.parent / "lib" / SERVER_FILES[1]).is_file()
             args.proton = win and not linux
             args.server = linux and not win
 

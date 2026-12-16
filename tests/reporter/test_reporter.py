@@ -100,7 +100,7 @@ def native(path):
 @unittest.skipUnless(os.name == "nt", "Windows batch diagnostics")
 class TestDiagnose(unittest.TestCase):
     def test_ascii_launcher(self):
-        script = (ROOT / "dst/starvejit-dst-win64-diagnose.bat").read_bytes()
+        script = (ROOT / "dst/scripts/starvejit-dst-win64-diagnose.bat").read_bytes()
         launcher, marker, _ = script.partition(b"\n#__STARVEJIT_PS__")
         self.assertTrue(marker and launcher.isascii())
 
@@ -132,7 +132,7 @@ class TestDiagnose(unittest.TestCase):
                    SJ_DIAG_KLEI_DIR=str(root), STARVEJIT_DST_LOG=str(injector),
                    SENTRY_ENVIRONMENT="development", SJ_DIAG_FB_URL="")
         report = root / "report.txt"
-        args = ["cmd.exe", "/d", "/c", r"dst\starvejit-dst-win64-diagnose.bat", root,
+        args = ["cmd.exe", "/d", "/c", r"dst\scripts\starvejit-dst-win64-diagnose.bat", root,
                 "--no-pause", "--note", "诊断 test", "--out", report]
         offline = subprocess.run([*args, "--no-upload"], cwd=ROOT, env=dict(env, SJ_DIAG_LANG="en"),
                                  capture_output=True, timeout=60, check=True)
@@ -219,7 +219,7 @@ P7: c0000374</Message></RenderingInfo>
         base_env = dict(os.environ, SENTRY_DSN=f"http://abc@127.0.0.1:{httpd.server_port}/1",
                         SJ_DIAG_KLEI_DIR=str(root), STARVEJIT_DST_LOG=str(root / "missing.log"),
                         SENTRY_ENVIRONMENT="development", SJ_DIAG_FB_URL="", SJ_DIAG_LANG="en")
-        args = ["cmd.exe", "/d", "/c", r"dst\starvejit-dst-win64-diagnose.bat", str(root), "--no-pause"]
+        args = ["cmd.exe", "/d", "/c", r"dst\scripts\starvejit-dst-win64-diagnose.bat", str(root), "--no-pause"]
         subprocess.run(args, cwd=ROOT, env=dict(base_env, SJ_DIAG_WER_XML=str(wer_stale)),
                        capture_output=True, timeout=60, check=True)
         ev, files = unpack(httpd.received[-1][2])
@@ -272,7 +272,7 @@ P7: c0000374</Message></RenderingInfo>
                    SJ_DIAG_STEAM_ROOT=str(steam), SJ_DIAG_KLEI_DIR=str(klei),
                    STARVEJIT_DST_LOG=str(root / "missing.log"),
                    SENTRY_ENVIRONMENT="development", SJ_DIAG_FB_URL="", SJ_DIAG_LANG="en")
-        args = ["cmd.exe", "/d", "/c", r"dst\starvejit-dst-win64-diagnose.bat", "--no-pause"]
+        args = ["cmd.exe", "/d", "/c", r"dst\scripts\starvejit-dst-win64-diagnose.bat", "--no-pause"]
         subprocess.run(args, cwd=ROOT, env=env, capture_output=True, timeout=60, check=True)
         ev, files = unpack(httpd.received[-1][2])
         self.assertEqual(ev["tags"]["dst.build"], "765779")

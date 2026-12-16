@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../../dst/sj_dst_opt_linux.h"
+#include "../../dst/opt/sj_dst_opt_linux.h"
 
 static void test_70a1_predict_unconstrained(void)
 {

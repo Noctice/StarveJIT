@@ -79,17 +79,17 @@ stage_reporter "$OUT_DIR/bin64" "$version" win64
 stage_reporter "$OUT_DIR/linux64" "$version" linux
 cp -f "$ROOT_DIR/tools/install.ps1" "$OUT_DIR/install.ps1"
 install -m 755 "$ROOT_DIR/tools/install.sh" "$OUT_DIR/install_linux.sh"
-cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install.bat" "$OUT_DIR/install_windows.bat"
-cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall.bat" "$OUT_DIR/uninstall_windows.bat"
-cp -f "$ROOT_DIR/dst/starvejit-dst-win64-diagnose.bat" "$OUT_DIR/diagnose_windows.bat"
-cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install" "$OUT_DIR/install_proton.sh"
-cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall" "$OUT_DIR/uninstall_proton.sh"
+cp -f "$ROOT_DIR/dst/scripts/starvejit-dst-win64-install.bat" "$OUT_DIR/install_windows.bat"
+cp -f "$ROOT_DIR/dst/scripts/starvejit-dst-win64-uninstall.bat" "$OUT_DIR/uninstall_windows.bat"
+cp -f "$ROOT_DIR/dst/scripts/starvejit-dst-win64-diagnose.bat" "$OUT_DIR/diagnose_windows.bat"
+cp -f "$ROOT_DIR/dst/scripts/starvejit-dst-win64-install" "$OUT_DIR/install_proton.sh"
+cp -f "$ROOT_DIR/dst/scripts/starvejit-dst-win64-uninstall" "$OUT_DIR/uninstall_proton.sh"
 chmod +x "$OUT_DIR/install_proton.sh" "$OUT_DIR/uninstall_proton.sh"
 
 # Bundled Linux x64 Dedicated Server libraries + launcher
 cp -f "$LINUX_VM_SO" "$OUT_DIR/linux64/libstarvejit.so"
 cp -f "$LINUX_DST_SO" "$OUT_DIR/linux64/libstarvejit_dst.so"
-cp -f "$ROOT_DIR/dst/starvejit-dst-launch" "$OUT_DIR/linux64/starvejit-dst-launch"
+cp -f "$ROOT_DIR/dst/scripts/starvejit-dst-launch" "$OUT_DIR/linux64/starvejit-dst-launch"
 chmod +x "$OUT_DIR/linux64/starvejit-dst-launch"
 
 # Record binary checksums so subscribers can verify against GitHub Releases

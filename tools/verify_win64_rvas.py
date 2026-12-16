@@ -5,10 +5,10 @@ StarveJIT Win64 Dual-Profile RVA Verifier (Build 765779)
 Reads BOTH build 765779 Win64 DST executables:
   - dontstarve_dedicated_server_nullrenderer_x64.exe
   - dontstarve_steam_x64.exe
-and checks the RVAs in dst/sj_dst_win64_rvas.h:
+and checks the RVAs in dst/opt/sj_dst_win64_rvas.h:
   1. PE64 header identity (TimeDateStamp, SizeOfImage, EntryPoint)
   2. Exact PE section placement (.text / .rdata / .data) & zero RVA collisions
-  3. Profile field references in dst/sj_dst_opt_win64_server.c
+  3. Profile field references in dst/opt/sj_dst_opt_win64_server.c
   4. Prologue byte verification for all hooked/verified functions & mid-function
      patch sites (including explicit client KLEI_ASSERT prologue checks)
   5. Cross-EXE .pdata function boundary & normalized instruction fingerprint
@@ -40,9 +40,9 @@ DEFAULT_CLI = (
 )
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_HDR = os.path.join(REPO_ROOT, "dst", "sj_dst_win64_rvas.h")
-DEFAULT_SRV_C = os.path.join(REPO_ROOT, "dst", "sj_dst_opt_win64_server.c")
-DEFAULT_INJ_C = os.path.join(REPO_ROOT, "dst", "sj_dst_inject_win64.c")
+DEFAULT_HDR = os.path.join(REPO_ROOT, "dst", "opt", "sj_dst_win64_rvas.h")
+DEFAULT_SRV_C = os.path.join(REPO_ROOT, "dst", "opt", "sj_dst_opt_win64_server.c")
+DEFAULT_INJ_C = os.path.join(REPO_ROOT, "dst", "inject", "sj_dst_inject_win64.c")
 
 LUNA_THUNK_SIG = bytes([
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83,

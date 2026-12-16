@@ -32,7 +32,7 @@
 #define SJ_ENGINE_VERSION "1.2.5"
 #endif
 
-#include "sj_dst_opt_linux.h"
+#include "../opt/sj_dst_opt_linux.h"
 #include "sj_linux_crash.h"
 static char g_sj_telem_path[PATH_MAX] = {0};
 static int g_sj_session_log_fd = -1;

@@ -29,7 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "dbghelp_proxy.h"
+#include "../inject/dbghelp_proxy.h"
 #include "sj_dst_oracle_trace.h"
 
 /* --- Lazy-forwarding proxy for real system32\dbghelp.dll ----------------- */

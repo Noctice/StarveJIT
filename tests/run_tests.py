@@ -229,7 +229,7 @@ def test_vm_table_paths():
             src = os.path.join(ROOT, "tests", "c_api", name + ".c")
             exe = os.path.join(td, name)
             run(["gcc", "-O2", "-DSTARVEJIT=1",
-                 "-I" + os.path.join(ROOT, "vm", "src"), "-I" + os.path.join(ROOT, "dst"),
+                 "-I" + os.path.join(ROOT, "vm", "src"), "-I" + os.path.join(ROOT, "dst", "inject"),
                  src, lib, "-lm", "-ldl", "-o", exe])
             assert marker in run([exe], env=dict(os.environ, STARVEJIT_NO_SHAPE="1"))
     print("  [PASS] shared GUID lookup, in-place JIT table growth and debug PCs")
@@ -612,7 +612,9 @@ print("REQUIRE_LUAC_OK")
 def test_reporter_launcher():
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "starvejit-reporter")
-        run(["gcc", "-O2", "-I" + os.path.join(ROOT, "vm", "src"), "-I" + os.path.join(ROOT, "dst"),
+        run(["gcc", "-O2", "-I" + os.path.join(ROOT, "vm", "src"),
+             "-I" + os.path.join(ROOT, "dst", "telemetry"),
+             "-I" + os.path.join(ROOT, "dst", "opt"),
              os.path.join(ROOT, "tests", "reporter", "test_launcher.c"),
              os.path.join(ROOT, "lib", "libstarvejit.a"), "-lm", "-ldl", "-o", exe])
         env = dict(os.environ, TMPDIR=td, HOME=td, STARVEJIT_REPORTS="1", STARVEJIT_DST_LOG="")
@@ -626,9 +628,9 @@ def test_reporter_launcher():
 
 def test_dst_plugins_c():
     src = os.path.join(ROOT, "tests", "c_api", "test_dst_plugins.c")
-    plugin_src = os.path.join(ROOT, "dst", "sj_dst_plugins.c")
+    plugin_src = os.path.join(ROOT, "dst", "plugins", "sj_dst_plugins.c")
     vm_inc = os.path.join(ROOT, "vm", "src")
-    dst_inc = os.path.join(ROOT, "dst")
+    dst_inc = os.path.join(ROOT, "dst", "plugins")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     lib_dir = os.path.join(ROOT, "lib")
     with tempfile.TemporaryDirectory() as td:
@@ -661,7 +663,7 @@ def test_dst_plugins_c():
 def test_dst_bindings():
     src = os.path.join(ROOT, "tests", "dst", "test_dst_bindings.c")
     vm_inc = os.path.join(ROOT, "vm", "src")
-    dst_inc = os.path.join(ROOT, "dst")
+    dst_inc = os.path.join(ROOT, "dst", "inject")
     dst_lib = os.path.join(ROOT, "lib", "libstarvejit_dst_bindings.a")
     sj_lib = os.path.join(ROOT, "lib", "libstarvejit.a")
     with tempfile.TemporaryDirectory() as td:

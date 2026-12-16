@@ -19,8 +19,8 @@ os.environ.setdefault("STARVEJIT_REPORTS", "0")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SJ_EXE = os.path.join(ROOT, "bin", "starvejit.exe")
 PROXY_DLL = os.path.join(ROOT, "lib", "win64", "dbghelp.dll")
-INSTALL_SH = os.path.join(ROOT, "dst", "starvejit-dst-win64-install")
-UNINSTALL_SH = os.path.join(ROOT, "dst", "starvejit-dst-win64-uninstall")
+INSTALL_SH = os.path.join(ROOT, "dst", "scripts", "starvejit-dst-win64-install")
+UNINSTALL_SH = os.path.join(ROOT, "dst", "scripts", "starvejit-dst-win64-uninstall")
 WIN64_CC = shutil.which("x86_64-w64-mingw32-gcc")
 LUAC51 = "luac5.1"
 LUA51 = "lua5.1"
@@ -207,7 +207,8 @@ def test_win64_gather():
             exe = os.path.join(td, name + ".exe")
             run([WIN64_CC, "-O2", "-fno-strict-aliasing", "-DSTARVEJIT=1",
                  "-I" + os.path.join(ROOT, "vm", "src"),
-                 "-I" + os.path.join(ROOT, "dst"),
+                 "-I" + os.path.join(ROOT, "dst", "opt"),
+                 "-I" + os.path.join(ROOT, "dst", "inject"),
                  os.path.join(ROOT, "tests", "c_api", name + ".c"),
                  os.path.join(ROOT, "lib", "libstarvejit_win64.a"),
                  "-static-libgcc", "-lm", "-o", exe])
@@ -343,7 +344,7 @@ def test_install_uninstall_scripts():
         assert '"dbghelp"' not in open(reg_path).read(), "uninstall leaked dbghelp override!"
         # Verify Windows installer/uninstaller .bat strict CRLF + ASCII-only & install.ps1 UTF-8 BOM
         for bat_name in ("starvejit-dst-win64-install.bat", "starvejit-dst-win64-uninstall.bat"):
-            bat_bytes = open(os.path.join(ROOT, "dst", bat_name), "rb").read()
+            bat_bytes = open(os.path.join(ROOT, "dst", "scripts", bat_name), "rb").read()
             assert bat_bytes.replace(b"\r\n", b"").count(b"\n") == 0, f"{bat_name} has bare LF!"
             assert bat_bytes.replace(b"\r\n", b"").count(b"\r") == 0, f"{bat_name} has bare CR!"
             assert not bat_bytes.startswith(b"\xef\xbb\xbf"), f"{bat_name} must not have UTF-8 BOM!"

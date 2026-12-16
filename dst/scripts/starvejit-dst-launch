@@ -8,7 +8,8 @@ INJECT_SO=""
 for cand in \
     "$SCRIPT_DIR/libstarvejit_dst.so" \
     "$SCRIPT_DIR/linux64/libstarvejit_dst.so" \
-    "$ROOT_DIR/lib/libstarvejit_dst.so"; do
+    "$ROOT_DIR/lib/libstarvejit_dst.so" \
+    "$ROOT_DIR/../lib/libstarvejit_dst.so"; do
     if [ -f "$cand" ]; then
         INJECT_SO="$cand"
         break

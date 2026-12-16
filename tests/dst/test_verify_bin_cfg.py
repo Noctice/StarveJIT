@@ -82,7 +82,7 @@ class VerifyBinCfgUnitTests(unittest.TestCase):
         self.assertEqual(go3, set())
 
     def test_linux_fnptr_arg_and_float_dist_guard_parsing(self) -> None:
-        lin_c = vbc.read_repo_file(ROOT, "dst/sj_dst_opt_linux.c", "WORKTREE")
+        lin_c = vbc.read_repo_file(ROOT, "dst/opt/sj_dst_opt_linux.c", "WORKTREE")
         lin_defs = vbc.parse_linux_defines(lin_c)
         lin_funcs = vbc.parse_c_functions(lin_c)
         _, lin_calls, _ = vbc.parse_linux_specs_and_calls(lin_c, lin_defs, lin_funcs)
@@ -117,9 +117,9 @@ class VerifyBinCfgBuild765779Tests(unittest.TestCase):
         if missing:
             raise unittest.SkipTest(f"DST Build 765779 binaries not installed: {missing}")
 
-        rvas_h = vbc.read_repo_file(ROOT, "dst/sj_dst_win64_rvas.h", "WORKTREE")
-        inj_win = vbc.read_repo_file(ROOT, "dst/sj_dst_inject_win64.c", "WORKTREE")
-        inj_lin = vbc.read_repo_file(ROOT, "dst/sj_dst_inject.c", "WORKTREE")
+        rvas_h = vbc.read_repo_file(ROOT, "dst/opt/sj_dst_win64_rvas.h", "WORKTREE")
+        inj_win = vbc.read_repo_file(ROOT, "dst/inject/sj_dst_inject_win64.c", "WORKTREE")
+        inj_lin = vbc.read_repo_file(ROOT, "dst/inject/sj_dst_inject.c", "WORKTREE")
         rvas_map = vbc.parse_win64_rvas(rvas_h)
         cls.cli_sinks, cls.srv_sinks, cls.lin_sinks = vbc.parse_lua_sinks(inj_win, inj_lin)
 

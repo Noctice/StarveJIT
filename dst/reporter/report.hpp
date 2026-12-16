@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-#include "../sj_telemetry.h"
+#include "../telemetry/sj_telemetry.h"
 
 namespace fs = std::filesystem;
 

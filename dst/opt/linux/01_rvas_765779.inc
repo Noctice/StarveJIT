@@ -91,8 +91,8 @@
 #include <unistd.h>
 #include <xmmintrin.h>
 
-#include "../../sj_dst_opt_linux.h"
-#include "../../sj_dst_guid.h"
+#include "../sj_dst_opt_linux.h"
+#include "../../inject/sj_dst_guid.h"
 #ifndef STARVEJIT_OPT_UNIT_TEST
 #include "luajit.h"
 #include "lauxlib.h"

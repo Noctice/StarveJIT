@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+pkg="$dir"
 setup="$dir/install_linux.sh"
 if [[ ! -f "$setup" && -f "$dir/../tools/install.sh" ]]; then
     setup="$dir/../tools/install.sh"
+elif [[ ! -f "$setup" && -f "$dir/../../tools/install.sh" ]]; then
+    setup="$dir/../../tools/install.sh"
+    pkg="$(cd "$dir/.." && pwd)"
 fi
 if [[ ! -f "$setup" ]]; then
     echo "Missing install_linux.sh. Extract the complete StarveJIT package." >&2
     exit 1
 fi
-exec bash "$setup" --proton --uninstall --package "$dir" "$@"
+exec bash "$setup" --proton --uninstall --package "$pkg" "$@"

@@ -86,13 +86,13 @@ cp -f "$WIN64_DLL" "$W_DIR/dbghelp.dll"
 stage_reporter "$W_DIR" "${VERSION#v}" win64
 cp -f "$ROOT_DIR/tools/install.ps1" "$W_DIR/install.ps1"
 install -m 755 "$ROOT_DIR/tools/install.sh" "$W_DIR/install_linux.sh"
-cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install.bat" "$W_DIR/install_windows.bat"
-cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall.bat" "$W_DIR/uninstall_windows.bat"
+cp -f "$ROOT_DIR/dst/scripts/starvejit-dst-win64-install.bat" "$W_DIR/install_windows.bat"
+cp -f "$ROOT_DIR/dst/scripts/starvejit-dst-win64-uninstall.bat" "$W_DIR/uninstall_windows.bat"
 # Keep the direct download and bundled copy identical.
-cp -f "$ROOT_DIR/dst/starvejit-dst-win64-diagnose.bat" "$OUT_DIR/diagnose_windows.bat"
+cp -f "$ROOT_DIR/dst/scripts/starvejit-dst-win64-diagnose.bat" "$OUT_DIR/diagnose_windows.bat"
 cp -f "$OUT_DIR/diagnose_windows.bat" "$W_DIR/diagnose_windows.bat"
-cp -f "$ROOT_DIR/dst/starvejit-dst-win64-install" "$W_DIR/install_proton.sh"
-cp -f "$ROOT_DIR/dst/starvejit-dst-win64-uninstall" "$W_DIR/uninstall_proton.sh"
+cp -f "$ROOT_DIR/dst/scripts/starvejit-dst-win64-install" "$W_DIR/install_proton.sh"
+cp -f "$ROOT_DIR/dst/scripts/starvejit-dst-win64-uninstall" "$W_DIR/uninstall_proton.sh"
 chmod +x "$W_DIR/install_proton.sh" "$W_DIR/uninstall_proton.sh"
 cat > "$W_DIR/README.txt" <<EOF
 StarveJIT ${VERSION} — Windows & Proton Installation Guide / 安装说明
@@ -161,7 +161,7 @@ stage_reporter "$L_DIR" "${VERSION#v}" linux
 install -m 755 "$ROOT_DIR/tools/install.sh" "$L_DIR/install_linux.sh"
 cp -f "$LINUX_VM_SO" "$L_DIR/libstarvejit.so"
 cp -f "$LINUX_DST_SO" "$L_DIR/libstarvejit_dst.so"
-cp -f "$ROOT_DIR/dst/starvejit-dst-launch" "$L_DIR/starvejit-dst-launch"
+cp -f "$ROOT_DIR/dst/scripts/starvejit-dst-launch" "$L_DIR/starvejit-dst-launch"
 chmod +x "$L_DIR/starvejit-dst-launch"
 cat > "$L_DIR/README.txt" <<EOF
 StarveJIT ${VERSION} — Linux x64 Dedicated Server Guide / 专用服安装说明
