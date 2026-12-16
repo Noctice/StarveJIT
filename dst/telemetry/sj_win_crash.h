@@ -143,28 +143,6 @@ static LONG CALLBACK sj_observe_exception(EXCEPTION_POINTERS *ep)
       t->crash_mcode_len = 0;
       t->crash_mcode_off = 0;
     }
-    rkind = sj_telemetry_range_kind(t, t->crash_rip);
-    if ((rkind == 0 || rkind == SJ_RANGE_TRACE_MCODE || rkind == SJ_RANGE_ESTUB) &&
-        g_sj_trace_lookup && code != EXCEPTION_STACK_OVERFLOW) {
-      t->crash_trace_no = g_sj_trace_lookup(t->crash_rip, t->crash_trace_loc,
-                                            sizeof(t->crash_trace_loc));
-      if (rkind == 0 && t->crash_trace_no != 0) {
-        /* Sessions >8 MiB (>64 slabs) can overflow SJ_TELEMETRY_MAX_RANGES.
-         * Promote matched trace PCs so out-of-proc minidump + region work. */
-        MEMORY_BASIC_INFORMATION mbi;
-        rkind = SJ_RANGE_TRACE_MCODE;
-        if (VirtualQuery((LPCVOID)(uintptr_t)t->crash_rip, &mbi, sizeof(mbi)) == sizeof(mbi) &&
-            mbi.State == MEM_COMMIT && mbi.RegionSize) {
-          uint32_t slot = t->num_ranges;
-          if (slot >= SJ_TELEMETRY_MAX_RANGES) slot = SJ_TELEMETRY_MAX_RANGES - 1u;
-          else t->num_ranges = slot + 1u;
-          t->ranges[slot].base = (uint64_t)(uintptr_t)mbi.BaseAddress;
-          t->ranges[slot].size = (uint64_t)mbi.RegionSize;
-          t->ranges[slot].kind = SJ_RANGE_TRACE_MCODE;
-          t->ranges[slot].pad = 0;
-        }
-      }
-    }
     t->crash_bt[0] = t->crash_rip;
     t->crash_bt_len = 1;
     /* Some runtimes unwind across KiUserExceptionDispatcher. Never
@@ -177,8 +155,47 @@ static LONG CALLBACK sj_observe_exception(EXCEPTION_POINTERS *ep)
       while (++i < n && t->crash_bt_len < SJ_TELEMETRY_MAX_BT)
         t->crash_bt[t->crash_bt_len++] = (uintptr_t)frames[i];
     }
+    /* Publish core crash telemetry before optional JIT trace enrichment so
+     * crash_rip/regs/bt are never lost if a corrupted heap faults during lookup. */
     MemoryBarrier();
-    t->crash_recorded = 1;
+    sj_telem_store_release_u32(&t->crash_recorded, 1u);
+
+    rkind = sj_telemetry_range_kind(t, t->crash_rip);
+    if ((rkind == 0 || rkind == SJ_RANGE_TRACE_MCODE || rkind == SJ_RANGE_ESTUB) &&
+        g_sj_trace_lookup && code != EXCEPTION_STACK_OVERFLOW) {
+      MEMORY_BASIC_INFORMATION mbi;
+      int allow_lookup = (rkind != 0);
+      int has_mbi = 0;
+      /* Gate unknown-range lookup on MEM_PRIVATE committed pages (JIT mcode slabs)
+       * so ordinary DLL/EXE faults never inspect LuaJIT trace tables. */
+      if (rkind == 0 && (uintptr_t)t->crash_rip >= 0x10000u &&
+          VirtualQuery((LPCVOID)(uintptr_t)t->crash_rip, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+          mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE) {
+        allow_lookup = 1;
+        has_mbi = 1;
+      }
+      if (allow_lookup) {
+        uint32_t tno = g_sj_trace_lookup(t->crash_rip, t->crash_trace_loc,
+                                         sizeof(t->crash_trace_loc));
+        t->crash_trace_no = tno;
+        if (rkind == 0 && tno != 0) {
+          /* Sessions >8 MiB (>64 slabs) can overflow SJ_TELEMETRY_MAX_RANGES.
+           * Promote matched trace PCs so out-of-proc minidump + region work. */
+          rkind = SJ_RANGE_TRACE_MCODE;
+          if (has_mbi && mbi.RegionSize) {
+            uint32_t slot = t->num_ranges;
+            int append = (slot < SJ_TELEMETRY_MAX_RANGES);
+            if (!append) slot = SJ_TELEMETRY_MAX_RANGES - 1u;
+            t->ranges[slot].base = (uint64_t)(uintptr_t)mbi.BaseAddress;
+            t->ranges[slot].size = (uint64_t)mbi.RegionSize;
+            t->ranges[slot].kind = SJ_RANGE_TRACE_MCODE;
+            t->ranges[slot].pad = 0;
+            if (append) sj_telem_store_release_u32(&t->num_ranges, slot + 1u);
+          }
+        }
+        MemoryBarrier();
+      }
+    }
     /* JIT/trampoline mcode lacks .pdata unwind info, so Windows x64 SEH often
      * terminates without invoking Klei's SEH handler to write a .dmp. Ask the
      * out-of-process reporter to capture a live minidump before returning

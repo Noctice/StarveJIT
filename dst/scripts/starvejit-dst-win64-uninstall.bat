@@ -8,6 +8,8 @@ set "SJ_GAME=%~1"
 set "SJ_MODE=bat-launcher-uninstall"
 set "SJ_SETUP=%~dp0install.ps1"
 if not exist "%SJ_SETUP%" set "SJ_SETUP=%~dp0..\tools\install.ps1"
+if not exist "%SJ_SETUP%" if exist "%~dp0..\..\tools\install.ps1" set "SJ_ROOT=%~dp0..\.."
+if not exist "%SJ_SETUP%" set "SJ_SETUP=%~dp0..\..\tools\install.ps1"
 if not exist "%SJ_SETUP%" goto :basic
 set "SJ_PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
 if not exist "%SJ_PS%" set "SJ_PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"

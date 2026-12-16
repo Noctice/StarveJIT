@@ -124,20 +124,25 @@ $(WIN64_BUILD_DIR)/dbghelp_oracle.dll: oracle/sj_dst_oracle_win64.c oracle/sj_ds
 
 dst-trace: $(ROOT)/build/libstarvejit_dst_trace.so
 
-$(ROOT)/build/libstarvejit_dst_trace.so: inject/sj_dst_inject.c oracle/sj_dst_oracle_sj.h oracle/sj_dst_oracle_trace.h $(LINUX_DIR)/sj_dst_bindings.o $(LINUX_DIR)/sj_dst_plugins.o $(LINUX_DIR)/sj_dst_opt_linux.o $(ROOT)/workshop/modinfo.lua
+$(TRACE_DIR)/sj_dst_inject_trace.o: inject/sj_dst_inject.c oracle/sj_dst_oracle_sj.h oracle/sj_dst_oracle_trace.h $(ROOT)/workshop/modinfo.lua
 	@mkdir -p $(TRACE_DIR)
-	$(CC) $(CFLAGS) $(DST_INC) -Werror -DSTARVEJIT_ORACLE_TRACE=1 $(VERSION_FLAGS) -c -o $(TRACE_DIR)/sj_dst_inject_trace.o inject/sj_dst_inject.c
-	$(CC) -shared -o $@ $(TRACE_DIR)/sj_dst_inject_trace.o $(LINUX_DIR)/sj_dst_bindings.o $(LINUX_DIR)/sj_dst_plugins.o $(LINUX_DIR)/sj_dst_opt_linux.o \
+	$(CC) $(CFLAGS) $(DST_INC) $(DEPFLAGS) -Werror -DSTARVEJIT_ORACLE_TRACE=1 $(VERSION_FLAGS) -c -o $@ $<
+
+$(ROOT)/build/libstarvejit_dst_trace.so: $(TRACE_DIR)/sj_dst_inject_trace.o $(LINUX_DIR)/sj_dst_bindings.o $(LINUX_DIR)/sj_dst_plugins.o $(LINUX_DIR)/sj_dst_opt_linux.o
+	$(CC) -shared -o $@ $^ \
 		-L$(LIB_DIR) -lstarvejit -ldl -lpthread -lm -Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$(LIB_DIR)'
 
 dst-trace-win64: $(WIN64_BUILD_DIR)/dbghelp_trace.dll
 
-$(WIN64_BUILD_DIR)/dbghelp_trace.dll: inject/sj_dst_inject_win64.c oracle/sj_dst_oracle_sj.h oracle/sj_dst_oracle_trace.h \
+$(TRACE_WIN64_DIR)/sj_dst_inject_win64_trace.o: inject/sj_dst_inject_win64.c oracle/sj_dst_oracle_sj.h oracle/sj_dst_oracle_trace.h $(ROOT)/workshop/modinfo.lua
+	@mkdir -p $(TRACE_WIN64_DIR)
+	$(WIN64_CC) $(WIN64_CFLAGS) $(DST_INC) $(DEPFLAGS) -Werror -DSTARVEJIT_ORACLE_TRACE=1 $(VERSION_FLAGS) -c -o $@ $<
+
+$(WIN64_BUILD_DIR)/dbghelp_trace.dll: $(TRACE_WIN64_DIR)/sj_dst_inject_win64_trace.o \
 		$(WIN64_DIR)/sj_dst_opt_win64.o $(WIN64_DIR)/sj_dst_opt_win64_server.o \
 		$(WIN64_DIR)/sj_dst_bindings_win64.o $(WIN64_DIR)/sj_dst_plugins_win64.o \
-		$(WIN64_DIR)/dbghelp_proxy_win64.o inject/dbghelp.def $(WIN64_LIB_A) $(ROOT)/workshop/modinfo.lua
-	@mkdir -p $(TRACE_WIN64_DIR) $(WIN64_BUILD_DIR)
-	$(WIN64_CC) $(WIN64_CFLAGS) $(DST_INC) -Werror -DSTARVEJIT_ORACLE_TRACE=1 $(VERSION_FLAGS) -c -o $(TRACE_WIN64_DIR)/sj_dst_inject_win64_trace.o inject/sj_dst_inject_win64.c
+		$(WIN64_DIR)/dbghelp_proxy_win64.o inject/dbghelp.def $(WIN64_LIB_A)
+	@mkdir -p $(WIN64_BUILD_DIR)
 	$(WIN64_CC) -shared -o $@ \
 		$(TRACE_WIN64_DIR)/sj_dst_inject_win64_trace.o \
 		$(WIN64_DIR)/sj_dst_opt_win64.o \
@@ -181,4 +186,5 @@ reporter-linux: $(REPORT_DIR)/starvejit-reporter
 reporter-win64: $(REPORT_DIR)/StarveJITReporter.exe
 	$(call stage_helper,$(LIB_DIR)/win64/StarveJIT)
 
+DEPS += $(TRACE_DIR)/sj_dst_inject_trace.d $(TRACE_WIN64_DIR)/sj_dst_inject_win64_trace.d
 -include $(DEPS)

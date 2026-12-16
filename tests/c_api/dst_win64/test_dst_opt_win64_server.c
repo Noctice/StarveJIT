@@ -74,6 +74,7 @@ int main(void)
   test_wave12_setpos_mworldpos_and_retire_uaf();
   test_wave15_p0_and_soundness_fixes();
   test_round2_track2a_win64();
+  test_round3_dst_engine_win64();
 
   printf("\n=== Summary: %d/%d assertions passed (%d failed) ===\n",
          g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);

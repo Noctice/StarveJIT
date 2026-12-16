@@ -645,6 +645,9 @@ SJ_SRV_API void sj_srv_ut_pw_ro_setup_direct(lua_State *L, const GCtab *ents,
   lua_pushliteral(L, "_");
   g_srv_pw_ro_str_under = strV(L->top - 1);
   (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pushliteral(L, "__metatable");
+  g_srv_pw_ro_str_metatable = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
   g_srv_pw_ro_L = L;
   g_srv_pw_ro_ents = ents;
   g_srv_pw_ro_stock_fn = stock_fn;
@@ -655,6 +658,11 @@ SJ_SRV_API void sj_srv_ut_pw_ro_setup_direct(lua_State *L, const GCtab *ents,
 SJ_SRV_API int sj_srv_ut_pw_ro_chain_lacks_onpw(const GCtab *t)
 {
   return sj_srv_pw_ro_chain_lacks_key(t, g_srv_pw_ro_str_onpw, 6);
+}
+
+SJ_SRV_API int sj_srv_ut_call_find_entities_fast(void *sim_proxy, lua_State *L)
+{
+  return sj_srv_sim_find_entities_impl(sim_proxy, L, 0);
 }
 #endif /* STARVEJIT_WIN64_SRV_UNIT_TEST */
 

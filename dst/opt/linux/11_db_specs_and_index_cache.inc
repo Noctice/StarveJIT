@@ -845,6 +845,7 @@ static const GCstr *g_ps_ro_str_onps = NULL;
 static const GCstr *g_pw_ro_str_comps = NULL;
 static const GCstr *g_pw_ro_str_index = NULL;
 static const GCstr *g_pw_ro_str_under = NULL;
+static const GCstr *g_pw_ro_str_metatable = NULL;
 static const void  *g_pw_ro_stock_fn = NULL;
 static const void  *g_ps_ro_stock_fn = NULL;
 static const void  *g_pw_ro_class_idx = NULL;
@@ -855,6 +856,7 @@ static int          g_ps_ro_s_onps_ref = LUA_NOREF;
 static int          g_pw_ro_s_comps_ref = LUA_NOREF;
 static int          g_pw_ro_s_index_ref = LUA_NOREF;
 static int          g_pw_ro_s_under_ref = LUA_NOREF;
+static int          g_pw_ro_s_metatable_ref = LUA_NOREF;
 /* Opt 64A-Fix + A-01: Per-FlushPendingEntities batch O(1) epoch-tagged MT cache
    for OnPhysicsSleep (256 slots, O(1) epoch-invalidated on every Lua call & L switch). */
 static const void  *g_ps_ro_mt_ptrs[SJ_PS_RO_MT_CACHE_SIZE];
@@ -907,7 +909,8 @@ static int sj_pw_ro_chain_lacks_key(const GCtab *t, const GCstr *key, int max_de
     if (step == 2) {
       cur = tabV(idx_tv);
     } else { /* step == 3: Class(props) __index closure: check "_" then getmetatable(cur) */
-      if (!g_pw_ro_str_under)
+      if (!g_pw_ro_str_under || !g_pw_ro_str_metatable ||
+          sj_pw_ro_tab_has_onpw(mt, g_pw_ro_str_metatable))
         return 0;
       {
         cTValue *utv = sj_lj_tab_getstr_fast(cur, g_pw_ro_str_under);
@@ -950,6 +953,8 @@ static int sj_pw_ro_comp_safe_key(const GCtab *ct, const GCstr *key)
       if (tvisfunc(idx_tv) && g_pw_ro_class_idx != NULL &&
           (const void *)funcV(idx_tv) == g_pw_ro_class_idx) {
         const GCtab *mtmt;
+        if (!g_pw_ro_str_metatable || sj_pw_ro_tab_has_onpw(mt, g_pw_ro_str_metatable))
+          return 0;
         if (sj_pw_ro_tab_has_onpw(mt, key))
           return 0;
         mtmt = tabref(mt->metatable);
@@ -1042,7 +1047,8 @@ static int sj_pw_ro_comp_safe_cached(const GCtab *ct, const GCstr *key,
     }
     if (tvisfunc(idx_tv) && g_pw_ro_class_idx != NULL &&
         (const void *)funcV(idx_tv) == g_pw_ro_class_idx) {
-      if (!sj_pw_ro_chain_lacks_key(mt, key, 5)) {
+      if (!g_pw_ro_str_metatable || sj_pw_ro_tab_has_onpw(mt, g_pw_ro_str_metatable) ||
+          !sj_pw_ro_chain_lacks_key(mt, key, 5)) {
         mt_ptrs[slot] = (const void *)mt;
         mt_states[slot] = SJ_COMP_MT_UNSAFE;
         mt_gen[slot] = epoch;
@@ -1105,7 +1111,8 @@ static int sj_phys_can_skip_cb_readonly(const uint8_t *comp,
   env = tabref(L->env);
   if (!env) return 0;
   tv = sj_lj_tab_getstr_fast(env, cb_key);
-  if (!tv || !tvisfunc(tv) || (const void *)funcV(tv) != stock_fn)
+  if (!tv || !tvisfunc(tv) || (const void *)funcV(tv) != stock_fn ||
+      tabref(funcV(tv)->c.env) != env)
     return 0;
   /* Opt 62A: Also dynamically re-verify _G.Ents == g_pw_ro_ents (100% mod-safe). */
   if (g_pw_ro_str_ents) {
@@ -1227,11 +1234,13 @@ static int sj_phys_can_skip_cb_readonly(const uint8_t *comp,
   return 1;
 }
 
+#if defined(STARVEJIT_HAS_DIRECT_CFUNC) && !defined(STARVEJIT_OPT_UNIT_TEST)
 static int sj_phys_can_skip_wake_readonly(const uint8_t *comp)
 {
   return sj_phys_can_skip_cb_readonly(comp, g_pw_ro_str_onpw, g_pw_ro_stock_fn,
                                       0, NULL, NULL, NULL, 0u);
 }
+#endif
 
 static int sj_phys_can_skip_sleep_readonly(const uint8_t *comp)
 {

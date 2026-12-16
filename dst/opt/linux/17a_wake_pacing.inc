@@ -36,7 +36,6 @@ typedef struct SjWakeFifo {
 typedef void (*em_wall_update_fn)(void *mgr, float dt);
 static em_wall_update_fn g_orig_em_wall_update = NULL;
 static SjWakeFifo g_wake_fifo = { NULL, NULL, 0, 0, 0, NULL, 0, 0, 0, 0, 0, 24, 0 };
-static int g_wake_branch_hooked = 0;
 static uint32_t g_wake_exempt_hashes[6];
 
 static uint32_t sj_wake_hash_u32(uint32_t x)
@@ -424,6 +423,7 @@ enum {
   SJ_WKK_UNDER,
   SJ_WKK_ENTITYSCRIPT,
   SJ_WKK_NEWINDEX,
+  SJ_WKK_METATABLE,
   SJ_WKK_COUNT
 };
 
@@ -440,7 +440,7 @@ static void sj_wk_keys_ensure(lua_State *L)
     "PushEvent", "PushEvent_Internal",
     "_EnableBrain_Internal", "_DisableBrain_Internal", "IsInLimbo",
     "event_listeners", "entitywake", "entitysleep",
-    "components", "__index", "_", "EntityScript", "__newindex"
+    "components", "__index", "_", "EntityScript", "__newindex", "__metatable"
   };
   int i;
   if (L != g_wk_keys_L) {
@@ -564,7 +564,26 @@ static int sj_wk_check_comp_no_method_gctab(const GCtab *comp,
       }
       if (tvisfunc(idx_tv) && class_idx_ptr != NULL &&
           (const void *)funcV(idx_tv) == class_idx_ptr) {
-        cTValue *mv = sj_lj_tab_getstr_fast(cur_mt, s_method);
+        const GCstr *s_mtbl = g_wk_key_gstrs[SJ_WKK_METATABLE];
+        cTValue *mv;
+        if (!s_mtbl) {
+          if (use_cache) {
+            mt_ptrs[slot] = (const void *)mt;
+            mt_states[slot] = SJ_COMP_MT_UNSAFE;
+            mt_gen[slot] = epoch;
+          }
+          return 0;
+        }
+        mv = sj_lj_tab_getstr_fast(cur_mt, s_mtbl);
+        if (mv && !tvisnil(mv)) {
+          if (use_cache) {
+            mt_ptrs[slot] = (const void *)mt;
+            mt_states[slot] = SJ_COMP_MT_UNSAFE;
+            mt_gen[slot] = epoch;
+          }
+          return 0;
+        }
+        mv = sj_lj_tab_getstr_fast(cur_mt, s_method);
         if (mv && !tvisnil(mv)) {
           if (use_cache) {
             mt_ptrs[slot] = (const void *)mt;
@@ -710,6 +729,7 @@ static int           g_es_on_sleep_ref = LUA_NOREF;
 static int sj_verify_stock_entity_sleep(lua_State *L)
 {
   int top = lua_gettop(L);
+  int es_idx;
   int ok = 0;
 
   if (G(L) != g_es_stock_g || L != g_es_stock_L) {
@@ -726,38 +746,63 @@ static int sj_verify_stock_entity_sleep(lua_State *L)
     g_es_on_sleep_ref = LUA_NOREF;
   }
 
-  lua_getfield(L, LUA_GLOBALSINDEX, "OnEntitySleep");
+  /* R3 P1-6 / P2-13: Use rawget on all global & class verification probes. */
+  lua_pushliteral(L, "OnEntitySleep");
+  lua_rawget(L, LUA_GLOBALSINDEX);
   if (!sj_verify_fn_source(L, -1, "scripts/mainfunctions.lua", &g_es_stock_sleep_fn))
     goto done;
 
-  lua_getfield(L, LUA_GLOBALSINDEX, "EntityScript");
+  lua_pushliteral(L, "EntityScript");
+  lua_rawget(L, LUA_GLOBALSINDEX);
   if (!lua_istable(L, -1))
     goto done;
+  es_idx = lua_gettop(L);
+
+  /* R3 P1-7: Verify rawget(EntityScript, "__index") == EntityScript and no
+     parent metatable __index so raw inst-field probes cannot miss overrides. */
+  lua_pushliteral(L, "__index");
+  lua_rawget(L, es_idx);
+  if (!lua_rawequal(L, -1, es_idx))
+    goto done;
+  lua_pop(L, 1);
+
+  if (lua_getmetatable(L, es_idx)) {
+    lua_pushliteral(L, "__index");
+    lua_rawget(L, -2);
+    if (!lua_isnil(L, -1))
+      goto done;
+    lua_pop(L, 2);
+  }
 
   /* Verify EntityScript has no __newindex so clearing sleepstatepending in C is exact. */
-  lua_getfield(L, -1, "__newindex");
+  lua_pushliteral(L, "__newindex");
+  lua_rawget(L, es_idx);
   if (lua_isnil(L, -1))
-    g_es_stock_es_mt = lua_topointer(L, -2);
+    g_es_stock_es_mt = lua_topointer(L, es_idx);
   else
     g_es_stock_es_mt = NULL;
   lua_pop(L, 1);
 
-  lua_getfield(L, -1, "OnEntitySleep");
+  lua_pushliteral(L, "OnEntitySleep");
+  lua_rawget(L, es_idx);
   if (!lua_isnil(L, -1))
     goto done;
   lua_pop(L, 1);
 
-  lua_getfield(L, -1, "PushEvent");
+  lua_pushliteral(L, "PushEvent");
+  lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_es_stock_push_ev_fn))
     goto done;
   lua_pop(L, 1);
 
-  lua_getfield(L, -1, "PushEvent_Internal");
+  lua_pushliteral(L, "PushEvent_Internal");
+  lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_es_stock_push_ev_int_fn))
     goto done;
   lua_pop(L, 1);
 
-  lua_getfield(L, -1, "_DisableBrain_Internal");
+  lua_pushliteral(L, "_DisableBrain_Internal");
+  lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_es_stock_disable_brain_fn))
     goto done;
 
@@ -822,12 +867,14 @@ static int sj_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid)
           const GCtab *es_mt = tabref(es->metatable);
           cTValue *es_midx = es_mt ? sj_lj_tab_getstr_fast(es_mt, g_wk_key_gstrs[SJ_WKK_INDEX]) : NULL;
           if (!es_midx || tvisnil(es_midx)) {
+            cTValue *v_idx = sj_lj_tab_getstr_fast(es, g_wk_key_gstrs[SJ_WKK_INDEX]);
             cTValue *v_ni = sj_lj_tab_getstr_fast(es, g_wk_key_gstrs[SJ_WKK_NEWINDEX]);
             cTValue *v_os = sj_lj_tab_getstr_fast(es, g_wk_key_gstrs[SJ_WKK_ON_SLEEP]);
             cTValue *v_pe = sj_lj_tab_getstr_fast(es, g_wk_key_gstrs[SJ_WKK_PUSH_EV]);
             cTValue *v_pi = sj_lj_tab_getstr_fast(es, g_wk_key_gstrs[SJ_WKK_PUSH_EV_INT]);
             cTValue *v_db = sj_lj_tab_getstr_fast(es, g_wk_key_gstrs[SJ_WKK_DIS_BRAIN]);
-            if ((!v_ni || tvisnil(v_ni)) &&
+            if (v_idx && tvistab(v_idx) && tabV(v_idx) == es &&
+                (!v_ni || tvisnil(v_ni)) &&
                 (!v_os || tvisnil(v_os)) &&
                 v_pe && tvisfunc(v_pe) && (const void *)funcV(v_pe) == g_es_stock_push_ev_fn &&
                 v_pi && tvisfunc(v_pi) && (const void *)funcV(v_pi) == g_es_stock_push_ev_int_fn &&
@@ -907,6 +954,7 @@ static int sj_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid)
                   g_pw_str_comps_ref = LUA_NOREF;
                   g_pw_str_index_ref = LUA_NOREF;
                   g_pw_str_under_ref = LUA_NOREF;
+                  g_pw_str_metatable_ref = LUA_NOREF;
                   sj_pw_mt_cache_invalidate_global();
                 }
                 if (!g_pw_class_idx_found && sj_flush_push_ents(L)) {
@@ -956,6 +1004,7 @@ static int sj_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid)
           g_pw_str_comps_ref = LUA_NOREF;
           g_pw_str_index_ref = LUA_NOREF;
           g_pw_str_under_ref = LUA_NOREF;
+          g_pw_str_metatable_ref = LUA_NOREF;
           sj_pw_mt_cache_invalidate_global();
         }
         if (!g_pw_class_idx_found)
@@ -989,15 +1038,17 @@ static int sj_on_entity_sleep_intercept(void *ent)
   if (g_wake_fifo.active && g_wake_fifo.map_size > 0)
     sj_wake_fifo_cancel(&g_wake_fifo, guid);
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
   if (g_opt_spawn_entity_v2 && g_opt_event_wake_skip) {
     const uint8_t *sim = *(const uint8_t *const *)(e + 0xc8);
     if (sim && sj_try_skip_on_entity_sleep(sim, guid))
       return 1;
   }
 #endif
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_TABLE_HELPERS)
+#if defined(STARVEJIT_HAS_TABLE_HELPERS)
+  g_ew_es_lua_ran_seq++;
   sj_flush_batch_invalidate_lua();
+  g_flush_wake_batch = NULL;
 #endif
   return 0;
 }
@@ -1023,6 +1074,7 @@ static const void *g_ew_stock_es_mt = NULL;
 static int sj_verify_stock_entity_wake(lua_State *L)
 {
   int top = lua_gettop(L);
+  int es_idx;
   int ok = 0;
 
   if (L != g_ew_stock_L) {
@@ -1035,44 +1087,70 @@ static int sj_verify_stock_entity_wake(lua_State *L)
     g_ew_stock_es_mt = NULL;
   }
 
-  lua_getfield(L, LUA_GLOBALSINDEX, "OnEntityWake");
+  /* R3 P1-6 / P2-13: Use rawget on all global & class verification probes. */
+  lua_pushliteral(L, "OnEntityWake");
+  lua_rawget(L, LUA_GLOBALSINDEX);
   if (!sj_verify_fn_source(L, -1, "scripts/mainfunctions.lua", &g_ew_stock_wake_fn))
     goto done;
 
-  lua_getfield(L, LUA_GLOBALSINDEX, "EntityScript");
+  lua_pushliteral(L, "EntityScript");
+  lua_rawget(L, LUA_GLOBALSINDEX);
   if (!lua_istable(L, -1))
     goto done;
+  es_idx = lua_gettop(L);
+
+  /* R3 P1-7: Verify rawget(EntityScript, "__index") == EntityScript and no
+     parent metatable __index so raw inst-field probes cannot miss overrides. */
+  lua_pushliteral(L, "__index");
+  lua_rawget(L, es_idx);
+  if (!lua_rawequal(L, -1, es_idx))
+    goto done;
+  lua_pop(L, 1);
+
+  if (lua_getmetatable(L, es_idx)) {
+    lua_pushliteral(L, "__index");
+    lua_rawget(L, -2);
+    if (!lua_isnil(L, -1))
+      goto done;
+    lua_pop(L, 2);
+  }
 
   /* Verify EntityScript has no __newindex so clearing sleepstatepending in C is exact. */
-  lua_getfield(L, -1, "__newindex");
+  lua_pushliteral(L, "__newindex");
+  lua_rawget(L, es_idx);
   if (lua_isnil(L, -1))
-    g_ew_stock_es_mt = lua_topointer(L, -2);
+    g_ew_stock_es_mt = lua_topointer(L, es_idx);
   else
     g_ew_stock_es_mt = NULL;
   lua_pop(L, 1);
 
   /* Verify EntityScript itself does not define a class-level OnEntityWake. */
-  lua_getfield(L, -1, "OnEntityWake");
+  lua_pushliteral(L, "OnEntityWake");
+  lua_rawget(L, es_idx);
   if (!lua_isnil(L, -1))
     goto done;
   lua_pop(L, 1);
 
-  lua_getfield(L, -1, "PushEvent");
+  lua_pushliteral(L, "PushEvent");
+  lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ew_stock_push_ev_fn))
     goto done;
   lua_pop(L, 1);
 
-  lua_getfield(L, -1, "PushEvent_Internal");
+  lua_pushliteral(L, "PushEvent_Internal");
+  lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ew_stock_push_ev_int_fn))
     goto done;
   lua_pop(L, 1);
 
-  lua_getfield(L, -1, "_EnableBrain_Internal");
+  lua_pushliteral(L, "_EnableBrain_Internal");
+  lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ew_stock_enable_brain_fn))
     goto done;
   lua_pop(L, 1);
 
-  lua_getfield(L, -1, "IsInLimbo");
+  lua_pushliteral(L, "IsInLimbo");
+  lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ew_stock_is_in_limbo_fn))
     goto done;
 
@@ -1184,6 +1262,7 @@ static int sj_try_skip_on_entity_wake(const uint8_t *sim, uint32_t guid)
                   g_pw_str_comps_ref = LUA_NOREF;
                   g_pw_str_index_ref = LUA_NOREF;
                   g_pw_str_under_ref = LUA_NOREF;
+                  g_pw_str_metatable_ref = LUA_NOREF;
                   sj_pw_mt_cache_invalidate_global();
                 }
                 if (!g_pw_class_idx_found && sj_flush_push_ents(L)) {
@@ -1236,6 +1315,7 @@ static int sj_try_skip_on_entity_wake(const uint8_t *sim, uint32_t guid)
             g_pw_str_comps_ref = LUA_NOREF;
             g_pw_str_index_ref = LUA_NOREF;
             g_pw_str_under_ref = LUA_NOREF;
+            g_pw_str_metatable_ref = LUA_NOREF;
             sj_pw_mt_cache_invalidate_global();
           }
           if (!g_pw_class_idx_found)
@@ -1312,8 +1392,11 @@ static int sj_on_entity_wake_intercept(void *ent)
         int drc = sj_wake_fifo_on_wake_ex(&g_wake_fifo, sim, guid, sim_playing,
                                           is_exempt, frame_elapsed_ns,
                                           g_wake_heavy_defer_ns);
-        if (!drc)
+        if (!drc) {
+          g_ew_es_lua_ran_seq++;
           sj_flush_batch_invalidate_lua();
+          g_flush_wake_batch = NULL;
+        }
         if (__builtin_expect(ew_t0 != 0, 0)) {
           g_prof_empu.ns_ew_skip += sj_prof_now_ns() - ew_t0;
           if (drc) g_prof_empu.ew_predefer++; else g_prof_empu.ew_lua++;
@@ -1324,7 +1407,7 @@ static int sj_on_entity_wake_intercept(void *ent)
   }
 #endif
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
   /* Opt 26C: Skip mathematically proven no-op OnEntityWake BEFORE exempt-tag
      check or wake budget consumption (skips 580+ inventoryitem_classified). */
   if (g_opt_event_wake_skip && sj_try_skip_on_entity_wake(sim, guid)) {
@@ -1339,8 +1422,10 @@ static int sj_on_entity_wake_intercept(void *ent)
 #endif
 
   if (!g_wake_fifo.active) {
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_TABLE_HELPERS)
+#if defined(STARVEJIT_HAS_TABLE_HELPERS)
+    g_ew_es_lua_ran_seq++;
     sj_flush_batch_invalidate_lua();
+    g_flush_wake_batch = NULL;
 #endif
     if (__builtin_expect(ew_t0 != 0, 0)) {
       g_prof_empu.ns_ew_skip += sj_prof_now_ns() - ew_t0;
@@ -1367,9 +1452,12 @@ static int sj_on_entity_wake_intercept(void *ent)
     int defer = sj_wake_fifo_on_wake_ex(&g_wake_fifo, sim, guid, sim_playing,
                                         is_exempt, frame_elapsed_ns,
                                         g_wake_heavy_defer_ns);
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_TABLE_HELPERS)
-    if (!defer)
+#if defined(STARVEJIT_HAS_TABLE_HELPERS)
+    if (!defer) {
+      g_ew_es_lua_ran_seq++;
       sj_flush_batch_invalidate_lua();
+      g_flush_wake_batch = NULL;
+    }
 #endif
     if (__builtin_expect(ew_t0 != 0, 0)) {
       g_prof_empu.ns_ew_skip += sj_prof_now_ns() - ew_t0;
@@ -1439,9 +1527,20 @@ static void sj_wake_fifo_drain_live(void *mgr, uint8_t *sim)
     g_wake_fifo.wakes_this_frame++;
     drained++;
 
-    lua_getfield(L, LUA_GLOBALSINDEX, "OnEntityWake");
-    lua_pushnumber(L, (lua_Number)guid);
-    ((sim_call_lua_fn)(g_opt_pie + DST_OFF_SIM_CALL_LUA))(sim, 1, 0);
+    {
+      SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+      if (__builtin_expect(saved_b != NULL, 0)) {
+        sj_flush_batch_invalidate_lua();
+        g_flush_wake_batch = NULL;
+      }
+      lua_getfield(L, LUA_GLOBALSINDEX, "OnEntityWake");
+      lua_pushnumber(L, (lua_Number)guid);
+      ((sim_call_lua_fn)(g_opt_pie + DST_OFF_SIM_CALL_LUA))(sim, 1, 0);
+      if (__builtin_expect(saved_b != NULL, 0)) {
+        g_flush_wake_batch = saved_b;
+        sj_flush_batch_invalidate_lua();
+      }
+    }
   }
 }
 #endif

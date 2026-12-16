@@ -47,7 +47,7 @@ Boolean toggles generally treat `"0"` (or case-insensitive `0`/`false`/`off`/`no
 
 ## 3. DST Engine Optimization Toggles (`dst/`)
 
-### Win64 Client-Exclusive (`dst/sj_dst_opt_win64.c`)
+### Win64 Client-Exclusive (`dst/opt/sj_dst_opt_win64.c`)
 
 | Variable | Default | Description |
 |---|---|---|
@@ -55,7 +55,7 @@ Boolean toggles generally treat `"0"` (or case-insensitive `0`/`false`/`off`/`no
 | `STARVEJIT_DST_OPT_BLOOM_CULL` | `1` (ON) | Set to `0` to disable Opt 7 bit-identical bloom occluder culling. |
 | `STARVEJIT_DST_OPT_UNIFORM_CACHE` | `1` (ON) | Set to `0` to disable Opt 8 GLES2 uniform value/hash cache and `fastanim_bones` trim. |
 
-### Win64 Unified Dual-Profile Engine (`dst/sj_dst_opt_win64_server.c`)
+### Win64 Unified Dual-Profile Engine (`dst/opt/sj_dst_opt_win64_server.c`)
 
 Master switch is `STARVEJIT_DST_ENGINE_OPT=0`. Individual subsystem switches (all default `1`, set `0` to disable):
 
@@ -64,13 +64,13 @@ Master switch is `STARVEJIT_DST_ENGINE_OPT=0`. Individual subsystem switches (al
 - **Assets / Anim:** `STARVEJIT_DST_LOADLUA_OPT`, `STARVEJIT_DST_ANIM_CACHE_OPT`.
 - **Networking / RM3 / NetVars:** `STARVEJIT_DST_RM3_CLEAN_OPT` (master), `STARVEJIT_DST_RM3_SER_V3_OPT`, `STARVEJIT_DST_RM3_FULL_OPT`, `STARVEJIT_DST_RM3_VISMASK_OPT`, `STARVEJIT_DST_RM3_PRESER_OPT`, `STARVEJIT_DST_CLIENT_VIS_OPT`, `STARVEJIT_DST_NV_SET_FAST_OPT`.
 
-### Linux Dedicated Server (`dst/sj_dst_opt_linux.c`)
+### Linux Dedicated Server (`dst/opt/sj_dst_opt_linux.c`)
 
 Master switch is `STARVEJIT_DST_ENGINE_OPT=0`. Individual optimizations follow two legacy naming conventions (checked via `env_opt_enabled(opt_var, no_var)`):
 - Descriptive toggle: `STARVEJIT_DST_OPT_<FEATURE>=0` (e.g. `STARVEJIT_DST_OPT_PHYS_SLEEP_SKIP=0`, `STARVEJIT_DST_OPT_MULTITAG_FAST=0`, `STARVEJIT_DST_OPT_PREFAULT_IDLE_R33=0`).
 - Historical per-round kill switch: `STARVEJIT_NO_OPT<NN><LETTER>=1` (covering Rounds 19–34 / Opts `60A`–`75D`, plus `STARVEJIT_NO_PREFAULT_IDLE=1`).
 
-To list every active toggle for a specific optimization, grep `env_opt_enabled` in `dst/sj_dst_opt_linux.c`.
+To list every active toggle for a specific optimization, grep `env_opt_enabled` in `dst/opt/linux/`.
 
 ---
 

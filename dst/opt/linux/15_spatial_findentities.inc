@@ -2534,17 +2534,24 @@ static void sj_phys_update_active_hook(void *comp, uint8_t notify_lua)
   if (want) {
     uint8_t wake_notify;
     uint32_t pw_lua_seq0;
+    SjFlushWakeBatch *saved_b;
     if (in_bullet || in_defer)
       return; /* already active (in Bullet or queued) -> avoid duplicate OnPhysicsWake */
     wake_notify = g_phys_suppress_wake_lua ? 0u : notify_lua;
     pw_lua_seq0 = g_pw_lua_ran_seq;
-    if (__builtin_expect(wake_notify && !g_phys_wake_skip_installed, 0))
+    saved_b = g_flush_wake_batch;
+    if (__builtin_expect(wake_notify && !g_phys_wake_skip_installed, 0)) {
       sj_flush_batch_invalidate_lua();
+      g_flush_wake_batch = NULL;
+    }
     g_orig_phys_update_active(comp, wake_notify);
-    /* 2A-02: Invalidate AFTER g_orig_phys_update_active returns whenever OnPhysicsWake
-       actually executed Lua (zero instructions/invalidations on skipped wakes!). */
-    if (__builtin_expect(wake_notify && (!g_phys_wake_skip_installed || g_pw_lua_ran_seq != pw_lua_seq0), 0))
+    /* 2A-02 + R3 P1-5: Restore suspended batch pointer and invalidate AFTER
+       g_orig_phys_update_active returns whenever OnPhysicsWake actually ran Lua
+       (zero invalidations or batch writes on skipped wakes!). */
+    if (__builtin_expect(wake_notify && (!g_phys_wake_skip_installed || g_pw_lua_ran_seq != pw_lua_seq0), 0)) {
+      g_flush_wake_batch = saved_b;
       sj_flush_batch_invalidate_lua();
+    }
   } else {
     uint8_t sleep_notify = notify_lua;
     if (sj_phys_sleep_skip_mode_decide(in_bullet, in_defer, 0, 0) == 0)
@@ -2555,11 +2562,16 @@ static void sj_phys_update_active_hook(void *comp, uint8_t notify_lua)
       sleep_notify = 0u;
 #endif
     if (in_bullet) {
-      if (__builtin_expect(sleep_notify != 0u, 0))
+      if (__builtin_expect(sleep_notify != 0u, 0)) {
+        SjFlushWakeBatch *saved_b = g_flush_wake_batch;
         sj_flush_batch_invalidate_lua();
-      g_orig_phys_update_active(comp, sleep_notify);
-      if (__builtin_expect(sleep_notify != 0u, 0))
+        g_flush_wake_batch = NULL;
+        g_orig_phys_update_active(comp, sleep_notify);
+        g_flush_wake_batch = saved_b;
         sj_flush_batch_invalidate_lua();
+      } else {
+        g_orig_phys_update_active(comp, 0u);
+      }
     } else if (in_defer) {
       sj_phys_defer_remove(&g_phys_defer, comp);
 #ifndef STARVEJIT_OPT_UNIT_TEST
@@ -2571,18 +2583,26 @@ static void sj_phys_update_active_hook(void *comp, uint8_t notify_lua)
           if (sim) {
             lua_State *L = *(lua_State **)(sim + 0xd8);
             if (L) {
+              SjFlushWakeBatch *saved_b = g_flush_wake_batch;
               sj_flush_batch_invalidate_lua();
+              g_flush_wake_batch = NULL;
               lua_getfield(L, LUA_GLOBALSINDEX, "OnPhysicsSleep");
               lua_pushnumber(L, (lua_Number)(*(const uint32_t *)(ent + 0x08)));
               ((sim_call_lua_fn)(g_opt_pie + DST_OFF_SIM_CALL_LUA))(sim, 1, 0);
+              g_flush_wake_batch = saved_b;
               sj_flush_batch_invalidate_lua();
             }
           }
         }
       }
 #else
-      if (sleep_notify)
+      if (sleep_notify) {
+        SjFlushWakeBatch *saved_b = g_flush_wake_batch;
         sj_flush_batch_invalidate_lua();
+        g_flush_wake_batch = NULL;
+        g_flush_wake_batch = saved_b;
+        sj_flush_batch_invalidate_lua();
+      }
 #endif
     }
   }

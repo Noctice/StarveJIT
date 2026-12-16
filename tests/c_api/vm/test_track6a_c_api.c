@@ -276,6 +276,8 @@ static void test_gc_heavy_frame_deferral(void)
       "collectgarbage('collect')\n"
     ) == 0);
     starvejit_gc_set_auto(L, 0);
+    /* Seed g->gcgen.last_budget_total on an initial idle frame (28aba469 guard). */
+    (void)starvejit_gc_step_budget(L, 0.005f);
 
     /* Allocate ~3 MB of dead young garbage so GC has real work to do. */
     alloc_garbage_mb(L, 18000);
@@ -334,6 +336,8 @@ static void test_gc_heavy_frame_deferral(void)
       "collectgarbage('collect')\n"
     ) == 0);
     starvejit_gc_set_auto(L, 0);
+    /* Seed g->gcgen.last_budget_total on an initial idle frame (28aba469 guard). */
+    (void)starvejit_gc_step_budget(L, 0.005f);
     alloc_garbage_mb(L, 16000);
     int kb_before = lua_gc(L, LUA_GCCOUNT, 0);
     starvejit_jit_frame_reset(L);

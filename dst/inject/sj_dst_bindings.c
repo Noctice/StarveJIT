@@ -35,18 +35,23 @@ static SJDSTState *get_dst_state(lua_State *L)
   return st;
 }
 
-static void normalize_slashes(const char *src, char *dst, size_t dstsz)
+static int normalize_slashes(const char *src, char *dst, size_t dstsz)
 {
   size_t i = 0;
   if (!src || dstsz == 0) {
     if (dstsz > 0) dst[0] = '\0';
-    return;
+    return 0;
   }
-  while (src[i] && i + 1 < dstsz) {
+  while (src[i]) {
+    if (i + 1 >= dstsz) {
+      dst[0] = '\0';
+      return 0;
+    }
     dst[i] = (src[i] == '\\') ? '/' : src[i];
     i++;
   }
   dst[i] = '\0';
+  return 1;
 }
 
 /* Returns 1 if path is safe (relative, no "..", no leading "/"). */
@@ -81,15 +86,16 @@ static int resolve_dst_path(const SJDSTState *st, const char *raw_filename,
                             char *out, size_t outsz)
 {
   char norm[PATH_MAX];
-  normalize_slashes(raw_filename, norm, sizeof(norm));
-  if (norm[0] == '\0') return 0;
+  int wr;
+  if (!normalize_slashes(raw_filename, norm, sizeof(norm)) || norm[0] == '\0')
+    return 0;
 
   /* Allow DST's standard "../mods/..." prefix mapped into mods_root. */
   if (strncmp(norm, "../mods/", 8) == 0 && st->mods_root[0] != '\0') {
     const char *rest = norm + 8;
     if (!is_safe_relative_path(rest)) return 0;
-    if (snprintf(out, outsz, "%s/%s", st->mods_root, rest) >= (int)outsz)
-      return 0;
+    wr = snprintf(out, outsz, "%s/%s", st->mods_root, rest);
+    if (wr < 0 || (size_t)wr >= outsz) return 0;
     return 1;
   }
 
@@ -97,7 +103,8 @@ static int resolve_dst_path(const SJDSTState *st, const char *raw_filename,
      inside data_root or when sandboxing is disabled. */
   if (norm[0] == '/') {
     if (!st->sandbox_io_os) {
-      if (snprintf(out, outsz, "%s", norm) >= (int)outsz) return 0;
+      wr = snprintf(out, outsz, "%s", norm);
+      if (wr < 0 || (size_t)wr >= outsz) return 0;
       return 1;
     }
     return 0;
@@ -106,10 +113,11 @@ static int resolve_dst_path(const SJDSTState *st, const char *raw_filename,
   if (!is_safe_relative_path(norm)) return 0;
 
   if (st->data_root[0] != '\0' && strcmp(st->data_root, ".") != 0) {
-    if (snprintf(out, outsz, "%s/%s", st->data_root, norm) >= (int)outsz)
-      return 0;
+    wr = snprintf(out, outsz, "%s/%s", st->data_root, norm);
+    if (wr < 0 || (size_t)wr >= outsz) return 0;
   } else {
-    if (snprintf(out, outsz, "%s", norm) >= (int)outsz) return 0;
+    wr = snprintf(out, outsz, "%s", norm);
+    if (wr < 0 || (size_t)wr >= outsz) return 0;
   }
   return 1;
 }
@@ -252,8 +260,8 @@ static int l_sandboxed_io_open(lua_State *L)
   int base_top;
   int is_write;
 
-  normalize_slashes(filename, norm, sizeof(norm));
-  if (!is_safe_relative_path(norm)) {
+  if (!normalize_slashes(filename, norm, sizeof(norm)) ||
+      !is_safe_relative_path(norm)) {
     return luaL_error(L, "invalid filepath");
   }
 
@@ -328,10 +336,14 @@ static int l_dst_errhandler(lua_State *L)
   const char *raw_err = lua_tostring(L, 1);
   const char *tb_str = NULL;
 
-  /* Format full traceback via debug.traceback (with StarveJIT Lua 5.1 parity). */
-  lua_getglobal(L, "debug");
+  /* Format full traceback via debug.traceback (with StarveJIT Lua 5.1 parity).
+  ** Use lua_rawget so throwing __index metamethods cannot trigger LUA_ERRERR
+  ** and bypass crash_handler. */
+  lua_pushliteral(L, "debug");
+  lua_rawget(L, LUA_GLOBALSINDEX);
   if (lua_istable(L, -1)) {
-    lua_getfield(L, -1, "traceback");
+    lua_pushliteral(L, "traceback");
+    lua_rawget(L, -2);
     if (lua_isfunction(L, -1)) {
       lua_pushvalue(L, 1);
       lua_pushinteger(L, 2);

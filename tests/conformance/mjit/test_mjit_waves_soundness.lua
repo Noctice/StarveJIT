@@ -1001,4 +1001,289 @@ do
   end
 end
 
+-- ============================================================================
+-- 47. Round-3 VM Soundness Regression Tests (P1-2, P1-3, P1-4, HD-3, HD-6)
+-- ============================================================================
+do
+  -- 47a (VM P1-2): IRCONV_ANY must NEVER back-propagate narrowing across ADD/SUB!
+  -- trunc(-0.5 + 2) = trunc(1.5) = 1 (NOT trunc(-0.5) + 2 = 2).
+  do
+    local xs = {}
+    for i = 1, 120 do xs[i] = 1.0 end
+    xs[121] = -0.5
+    local ys = {}
+    for i = 1, 120 do ys[i] = 1.0 end
+    ys[121] = 0.5
+    local function f_add(x)
+      local u = x + 2
+      return math.random(u, u)
+    end
+    local function f_sub(y)
+      local u = 3 - y
+      return math.random(u, u)
+    end
+    local out_add, out_sub
+    for i = 1, 121 do
+      out_add = f_add(xs[i])
+      out_sub = f_sub(ys[i])
+    end
+    assert(out_add == 1, "R3 P1-2 ADD narrowing bug: expected 1, got " .. tostring(out_add))
+    assert(out_sub == 2, "R3 P1-2 SUB narrowing bug: expected 2, got " .. tostring(out_sub))
+  end
+
+  -- 47b (VM P1-3 + P2-1): recff_math_random 64-bit truncation parity for NaN / >= 2^31
+  -- and UBSan-clean recording on out-of-range / NaN bounds.
+  do
+    local ls, us = {}, {}
+    for i = 1, 120 do ls[i] = 5; us[i] = 5 end
+    ls[121], us[121] = 0 / 0, 0 / 0
+    ls[122], us[122] = 3e9, 3e9
+    ls[123], us[123] = 3e9, 4e9
+
+    local function rnd2(a, b)
+      return math.random(a, b)
+    end
+    local r_nan, r_3e9, r_span
+    for i = 1, 123 do
+      local v = rnd2(ls[i], us[i])
+      if i == 121 then r_nan = v
+      elseif i == 122 then r_3e9 = v
+      elseif i == 123 then r_span = v end
+    end
+    assert(r_nan == 0, "R3 P1-3 math.random(NaN, NaN) expected 0, got " .. tostring(r_nan))
+    assert(r_3e9 == -1294967296, "R3 P1-3 math.random(3e9, 3e9) expected -1294967296, got " .. tostring(r_3e9))
+    assert(r_span >= -1294967296 and r_span <= -294967296,
+           "R3 P1-3 math.random(3e9, 4e9) out of range: " .. tostring(r_span))
+
+    -- math.random(0/0, -1e9) must error "interval is empty" (l=0 > u=-1e9), never succeed!
+    local ok_empty, err_empty = pcall(rnd2, 0 / 0, -1000000000)
+    assert(not ok_empty and tostring(err_empty):find("interval is empty", 1, true),
+           "R3 P1-3 math.random(NaN, -1e9) did not fail: " .. tostring(err_empty))
+
+    -- Record-time NaN / 1e30 bounds must abort trace recording cleanly without float-cast UB.
+    for i = 1, 80 do
+      local ok1 = pcall(math.random, 1, 0 / 0)
+      local ok2 = pcall(math.random, 1e30)
+      assert(not ok1 and not ok2)
+    end
+  end
+
+  -- 47c (VM P1-4): Depth-1 Tier-2 -> Tier-1 bridge caller line & callee name parity
+  -- across error("boom", 2), xpcall runtime nil-index traceback, and debug.getinfo(2, "nl").
+  do
+    local sink_47c
+    -- (1) Depth-1 error("d1_boom", 2)
+    do
+      local call_line
+      local function d1_err_callee(i)
+        local u = 0
+        local function keep_t1() u = u + 1; return u end
+        sink_47c = keep_t1
+        if i == 150 then
+          error("d1_boom", 2)
+        end
+        return i
+      end
+      local function d1_err_caller()
+        local s = 0
+        for i = 1, 200 do
+          call_line = debug.getinfo(1, "l").currentline + 2
+          s = s + 1
+          s = s + d1_err_callee(i)
+        end
+        return s
+      end
+      local ok, msg = pcall(d1_err_caller)
+      assert(not ok and type(msg) == "string" and msg:find("d1_boom", 1, true))
+      assert(msg:find(":" .. tostring(call_line) .. ":", 1, true),
+             "R3 P1-4 depth-1 error(msg, 2) wrong line (exp " .. tostring(call_line) .. "): " .. msg)
+    end
+
+    -- (2) Depth-1 xpcall(caller, debug.traceback) on runtime nil-index inside callee:
+    --     must preserve BOTH caller call-site line AND callee function name!
+    do
+      local box_ok = { v = 7 }
+      local expected_call_line
+      local function d1_named_callee(i)
+        local u = 0
+        local function keep_t1() u = u + 1; return u end
+        sink_47c = keep_t1
+        local b = box_ok
+        if i == 150 then b = nil end
+        return b.v + i
+      end
+      local function d1_xp_caller()
+        expected_call_line = debug.getinfo(1, "l").currentline + 4
+        local s = 0
+        for i = 1, 200 do
+          s = s + 1
+          s = s + d1_named_callee(i)
+        end
+        return s
+      end
+      local tb_str = ""
+      local ok = xpcall(d1_xp_caller, function(e)
+        tb_str = debug.traceback(tostring(e), 1)
+        return tb_str
+      end)
+      assert(not ok)
+      assert(tb_str:find("d1_named_callee", 1, true),
+             "R3 P1-4 depth-1 xpcall traceback lost callee name: " .. tb_str)
+      assert(tb_str:find(":" .. tostring(expected_call_line) .. ":", 1, true),
+             "R3 P1-4 depth-1 xpcall traceback wrong caller line (exp " ..
+             tostring(expected_call_line) .. "): " .. tb_str)
+    end
+
+    -- (3) Depth-1 debug.getinfo(2, "nl") inside bridged callee
+    do
+      local expected_line
+      local got_line, got_name
+      local function d1_info_callee(i)
+        local u = 0
+        local function keep_t1() u = u + 1; return u end
+        sink_47c = keep_t1
+        if i == 150 then
+          local inf = debug.getinfo(2, "nl")
+          got_line = inf and inf.currentline
+          got_name = inf and inf.name
+        end
+        return i
+      end
+      local function d1_info_caller()
+        expected_line = debug.getinfo(1, "l").currentline + 4
+        local s = 0
+        for i = 1, 200 do
+          s = s + 1
+          s = s + d1_info_callee(i)
+        end
+        return s
+      end
+      local function run_named()
+        local r = d1_info_caller()
+        return r
+      end
+      run_named()
+      assert(got_line == expected_line,
+             string.format("R3 P1-4 debug.getinfo(2,'nl') line mismatch: got %s, exp %s",
+                           tostring(got_line), tostring(expected_line)))
+      assert(got_name == "d1_info_caller",
+             "R3 P1-4 debug.getinfo(2,'nl') name mismatch: got " .. tostring(got_name))
+    end
+    local _ = sink_47c
+  end
+
+  -- 47d (Carbon HD-3): SJ_MJIT_F_NO_BRIDGE must flush/deopt already-compiled caller
+  -- traces before re-entering callee on 2nd/3rd calls (so debug.getlocal / setlocal
+  -- see real materialized caller slots!).
+  do
+    local sink_47d
+    local function hd3_callee(flag, step)
+      local u = 0
+      local function keep_t1() u = u + 1; return u end
+      sink_47d = keep_t1
+      if flag then
+        local name, val = debug.getlocal(2, 3) -- local `acc` in hd3_caller
+        assert(name == "acc")
+        debug.setlocal(2, 3, val + 1000)
+        return val
+      end
+      return step
+    end
+    local function hd3_caller(flag, n)
+      local acc = 5
+      for i = 1, n do
+        acc = acc + 1
+        local r = hd3_callee(flag, 2)
+        acc = acc + r
+      end
+      return acc
+    end
+    -- Compile hd3_caller in Tier-2 with bridged hd3_callee while flag == false.
+    assert(hd3_caller(false, 200) == 5 + 200 * 3)
+    -- 1st call with flag == true marks SJ_MJIT_F_NO_BRIDGE & flushes;
+    -- 2nd and 3rd calls MUST deopt pre-call and apply debug.setlocal(2, 3, ...) cleanly!
+    local _ = hd3_caller(true, 1)
+    local r2 = hd3_caller(true, 1)
+    local r3 = hd3_caller(true, 2)
+    -- For n=1: acc starts 5 -> +1 = 6 -> callee reads 6, sets acc=1006, returns 6 -> acc = 1006 + 6 = 1012
+    assert(r2 == 1012, "R3 HD-3 2nd call failed to deopt NO_BRIDGE trace: got " .. tostring(r2))
+    -- For n=2: iter1 -> 1012; iter2: 1012+1=1013 -> sets 2013, ret 1013 -> 3026
+    assert(r3 == 3026, "R3 HD-3 3rd call failed to deopt NO_BRIDGE trace: got " .. tostring(r3))
+    local _s = sink_47d
+  end
+
+  -- 47e (Carbon HD-6): Outer local captured by a single syntactic closure inside a loop
+  -- MUST share one GCupval across loop iterations (while loop-body locals stay distinct!).
+  do
+    local function make_shared_imm()
+      local x = 10
+      local t = {}
+      for i = 1, 3 do
+        local per_iter = i * 100
+        t[i] = function() return x, per_iter end
+      end
+      return t[1], t[2], t[3]
+    end
+    local function make_shared_rw_before_loop()
+      local x = 1
+      x = x + 19 -- mutated before loop, read-only inside closure
+      local t = {}
+      for i = 1, 2 do
+        t[i] = function() return x end
+      end
+      return t[1], t[2]
+    end
+    local function make_nested_outer_loop()
+      local out = {}
+      for outer = 1, 2 do
+        local ox = outer * 10
+        out[outer] = {}
+        for inner = 1, 2 do
+          local iy = inner
+          out[outer][inner] = function() return ox, iy end
+        end
+      end
+      return out
+    end
+
+    -- Warm all three into Tier-2 compiled traces.
+    for k = 1, 150 do
+      make_shared_imm()
+      make_shared_rw_before_loop()
+      make_nested_outer_loop()
+    end
+
+    local f1, f2, f3 = make_shared_imm()
+    local a1, b1 = f1()
+    local a2, b2 = f2()
+    assert(a1 == 10 and b1 == 100 and a2 == 10 and b2 == 200)
+    -- Mutate outer `x` upvalue (index 1) on f1 -> f2 and f3 MUST observe 999!
+    debug.setupvalue(f1, 1, 999)
+    local na2, nb2 = f2()
+    local na3, nb3 = f3()
+    assert(na2 == 999 and nb2 == 200 and na3 == 999 and nb3 == 300,
+           string.format("R3 HD-6 immutable outer local split upvalue: na2=%s na3=%s",
+                         tostring(na2), tostring(na3)))
+    -- Mutate per-iteration `per_iter` upvalue (index 2) on f1 -> f2 MUST stay 200!
+    debug.setupvalue(f1, 2, 777)
+    local _, b1_after = f1()
+    local _, b2_after = f2()
+    assert(b1_after == 777 and b2_after == 200,
+           "R3 HD-6 per-iteration loop local wrongly shared upvalue!")
+
+    local g1, g2 = make_shared_rw_before_loop()
+    assert(g1() == 20 and g2() == 20)
+    debug.setupvalue(g1, 1, 888)
+    assert(g2() == 888, "R3 HD-6 pre-loop RW outer local split upvalue: got " .. tostring(g2()))
+
+    local grid = make_nested_outer_loop()
+    debug.setupvalue(grid[1][1], 1, 555)
+    local ox12, iy12 = grid[1][2]()
+    local ox21, iy21 = grid[2][1]()
+    assert(ox12 == 555 and iy12 == 2 and ox21 == 20 and iy21 == 1,
+           string.format("R3 HD-6 nested outer loop local mismatch: ox12=%s ox21=%s",
+                         tostring(ox12), tostring(ox21)))
+  end
+end
+
 print("CONFORMANCE_MJIT_WAVES_SOUNDNESS_OK")

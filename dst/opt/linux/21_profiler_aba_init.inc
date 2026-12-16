@@ -414,6 +414,7 @@ SJ_OPT_API void sj_opt_ut_pw_ro_setup(lua_State *L, const GCtab *ents,
     g_pw_ro_str_comps = NULL;
     g_pw_ro_str_index = NULL;
     g_pw_ro_str_under = NULL;
+    g_pw_ro_str_metatable = NULL;
     g_pw_ro_stock_fn = NULL;
     g_ps_ro_stock_fn = NULL;
     g_pw_ro_class_idx = NULL;
@@ -437,6 +438,9 @@ SJ_OPT_API void sj_opt_ut_pw_ro_setup(lua_State *L, const GCtab *ents,
   (void)luaL_ref(L, LUA_REGISTRYINDEX);
   lua_pushliteral(L, "_");
   g_pw_ro_str_under = strV(L->top - 1);
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pushliteral(L, "__metatable");
+  g_pw_ro_str_metatable = strV(L->top - 1);
   (void)luaL_ref(L, LUA_REGISTRYINDEX);
   g_pw_ro_L = L;
   g_pw_ro_ents = ents;
@@ -732,6 +736,97 @@ SJ_OPT_API int sj_opt_ut_source_is_stock_script(const char *src, const char *rel
 {
   return sj_source_is_stock_script(src, rel);
 }
+
+SJ_OPT_API int sj_opt_ut_batch_is_active(void)
+{
+  return g_flush_wake_batch != NULL ? 1 : 0;
+}
+
+SJ_OPT_API int sj_opt_ut_try_skip_pw_current_batch(void *phys_comp)
+{
+  return sj_try_skip_on_physics_wake(phys_comp);
+}
+
+SJ_OPT_API int sj_opt_ut_phys_can_skip_sleep_ro_current_batch(const uint8_t *comp,
+                                                              const void *ps_stock_fn)
+{
+  const void *saved_fn = g_ps_ro_stock_fn;
+  int rc;
+  if (ps_stock_fn)
+    g_ps_ro_stock_fn = ps_stock_fn;
+  rc = sj_phys_can_skip_sleep_readonly(comp);
+  g_ps_ro_stock_fn = saved_fn;
+  return rc;
+}
+
+SJ_OPT_API int sj_opt_ut_call_ent_intercept_in_batch(void *ent, int is_sleep,
+                                                     void (*mock_lua_cb)(void *),
+                                                     int *ents_v_inout,
+                                                     int *ew_v_inout,
+                                                     int *es_v_inout,
+                                                     int *saw_batch_in_lua)
+{
+  SjFlushWakeBatch batch;
+  SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+  int saved_ev_skip = g_opt_event_wake_skip;
+  int saved_sp2 = g_opt_spawn_entity_v2;
+  int saved_wb = g_wake_branch_hooked;
+  int saved_sb = g_sleep_branch_hooked;
+  uint32_t seq0;
+  int skipped;
+
+  memset(&batch, 0, sizeof(batch));
+  batch.ents_verified = ents_v_inout ? *ents_v_inout : 1;
+  batch.ew_verified = ew_v_inout ? *ew_v_inout : 1;
+  batch.es_verified = es_v_inout ? *es_v_inout : 1;
+  g_flush_wake_batch = &batch;
+  g_opt_event_wake_skip = 1;
+  g_opt_spawn_entity_v2 = 1;
+  g_wake_branch_hooked = 1;
+  g_sleep_branch_hooked = 1;
+
+  {
+    SjFlushWakeBatch *bracket_b = g_flush_wake_batch;
+    seq0 = g_ew_es_lua_ran_seq;
+    skipped = is_sleep ? sj_on_entity_sleep_intercept(ent)
+                       : sj_on_entity_wake_intercept(ent);
+    if (!skipped) {
+      if (saw_batch_in_lua)
+        *saw_batch_in_lua = (g_flush_wake_batch != NULL) ? 1 : 0;
+      if (mock_lua_cb)
+        mock_lua_cb(ent);
+    }
+    if (g_ew_es_lua_ran_seq != seq0) {
+      g_flush_wake_batch = bracket_b;
+      sj_flush_batch_invalidate_lua();
+    }
+  }
+
+  g_flush_wake_batch = saved_b;
+  g_opt_event_wake_skip = saved_ev_skip;
+  g_opt_spawn_entity_v2 = saved_sp2;
+  g_wake_branch_hooked = saved_wb;
+  g_sleep_branch_hooked = saved_sb;
+  if (ents_v_inout) *ents_v_inout = batch.ents_verified;
+  if (ew_v_inout) *ew_v_inout = batch.ew_verified;
+  if (es_v_inout) *es_v_inout = batch.es_verified;
+  return skipped;
+}
+
+SJ_OPT_API int sj_opt_ut_flush_push_ents(lua_State *L)
+{
+  int ok = sj_flush_push_ents(L);
+  if (ok)
+    lua_pop(L, 1);
+  return ok;
+}
+
+SJ_OPT_API int sj_opt_ut_pw_discover_class_index(lua_State *L, int ents_idx, uint32_t guid)
+{
+  g_pw_class_idx_found = 0;
+  sj_pw_discover_class_index(L, ents_idx, guid);
+  return g_pw_class_idx_found;
+}
 #endif
 
 void sj_dst_opt_on_lua_close(struct lua_State *L)
@@ -775,6 +870,7 @@ void sj_dst_opt_on_lua_close(struct lua_State *L)
   g_pw_ro_str_comps = NULL;
   g_pw_ro_str_index = NULL;
   g_pw_ro_str_under = NULL;
+  g_pw_ro_str_metatable = NULL;
   g_pw_ro_stock_fn = NULL;
   g_ps_ro_stock_fn = NULL;
   g_pw_ro_class_idx = NULL;
@@ -785,6 +881,7 @@ void sj_dst_opt_on_lua_close(struct lua_State *L)
   g_pw_ro_s_comps_ref = LUA_NOREF;
   g_pw_ro_s_index_ref = LUA_NOREF;
   g_pw_ro_s_under_ref = LUA_NOREF;
+  g_pw_ro_s_metatable_ref = LUA_NOREF;
   sj_pw_mt_cache_invalidate_global();
 
   /* 3. 33-class Luna thunk pinned className GCstr/ref + cached registry Node + tag hash cache */
@@ -836,6 +933,7 @@ void sj_dst_opt_on_lua_close(struct lua_State *L)
   g_pw_str_comps_ref = LUA_NOREF;
   g_pw_str_index_ref = LUA_NOREF;
   g_pw_str_under_ref = LUA_NOREF;
+  g_pw_str_metatable_ref = LUA_NOREF;
   g_flush_ents_L = NULL;
   g_flush_ents_ptr = NULL;
   g_flush_ents_ref = LUA_NOREF;
@@ -900,6 +998,7 @@ void sj_dst_opt_on_lua_close(struct lua_State *L)
   g_pw_str_comps_ref = LUA_NOREF;
   g_pw_str_index_ref = LUA_NOREF;
   g_pw_str_under_ref = LUA_NOREF;
+  g_pw_str_metatable_ref = LUA_NOREF;
   g_flush_ents_L = NULL;
   g_flush_ents_ptr = NULL;
   g_flush_ents_ref = LUA_NOREF;

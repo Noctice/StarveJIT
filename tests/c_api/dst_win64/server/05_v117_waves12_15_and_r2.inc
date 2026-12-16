@@ -1071,3 +1071,283 @@ static void test_round2_track2a_win64(void)
   }
 }
 
+/* =========================================================================
+** [42] Round-3 Codex DST Engine Win64 Regression Tests:
+**      - P1-8 + P2-15/17: Non-table _G.Ents never crashes FindEntities or
+**        FindEntities_Registered (stack & heap >256/>512 paths) and frees
+**        heap buffers cleanly on Lua error.
+**      - P1-9: sj_srv_spatial_query_impl huge finite radius (1e6f) scans
+**        occupied cells directly (instantaneous, exact cell filtering & early
+**        visitor stop, zero 250B-iteration freeze).
+**      - P2-18: setfenv(OnPhysicsWake, custom_env) rejected in RO wake skip.
+** ========================================================================= */
+extern int sj_srv_ut_call_find_entities_fast(void *sim_proxy, lua_State *L);
+
+static int r3_fe_fast_trampoline(lua_State *L)
+{
+  void *sim_proxy = lua_touserdata(L, lua_upvalueindex(1));
+  return sj_srv_ut_call_find_entities_fast(sim_proxy, L);
+}
+
+static void r3_mock_em_fereg_empty(void *em, const float pos[3], float radius,
+                                   uint16_t reg_id, SjMsvcPtrVec *out_vec)
+{
+  (void)em; (void)pos; (void)radius; (void)reg_id;
+  out_vec->begin = g_w15_fereg_buf;
+  out_vec->end   = g_w15_fereg_buf;
+  out_vec->cap   = g_w15_fereg_buf + 8;
+}
+
+static int r3_fereg_empty_trampoline(lua_State *L)
+{
+  void *proxy = lua_touserdata(L, lua_upvalueindex(1));
+  return sj_srv_ut_call_find_ents_reg_hook(proxy, L,
+                                           (void *)r3_mock_em_fereg_empty,
+                                           (void *)w15_mock_fereg_orig,
+                                           (void *)w15_mock_vec_reserve,
+                                           0);
+}
+
+static int g_r3_sq_vis_count = 0;
+static void *g_r3_sq_last_ent = NULL;
+static int g_r3_sq_stop_after = 0;
+
+static uint8_t r3_mock_sq_visitor_record(void *ctx, void *ent)
+{
+  (void)ctx;
+  g_r3_sq_vis_count++;
+  g_r3_sq_last_ent = ent;
+  if (g_r3_sq_stop_after > 0 && g_r3_sq_vis_count >= g_r3_sq_stop_after)
+    return 0u;
+  return 1u;
+}
+
+static void test_round3_dst_engine_win64(void)
+{
+  printf("[42] Testing Round-3 Win64 fixes (P1-8 non-table Ents, P1-9 huge finite radius, P2-18 setfenv)...\n");
+
+  /* 42A: P1-8 + P2-15/P2-17 — Non-table _G.Ents in FindEntities & FindEntities_Registered */
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(L != NULL, "luaL_newstate for P1-8 Win64 test");
+    if (L) {
+      uint8_t fake_em[0x240], fake_sim[0x100], fake_proxy[0x20], fake_sh[0x80];
+      uint8_t single_ent[0x220];
+      static void *big_fe_ptrs[2100];
+      SjMsvcSpatialCell cell;
+      uint64_t a0 = 0, f0 = 0, a1 = 0, f1 = 0;
+      int i, rc;
+
+      memset(fake_em, 0, sizeof(fake_em));
+      memset(fake_sim, 0, sizeof(fake_sim));
+      memset(fake_proxy, 0, sizeof(fake_proxy));
+      memset(fake_sh, 0, sizeof(fake_sh));
+      memset(single_ent, 0, sizeof(single_ent));
+      *(uint32_t *)(single_ent + 0x08) = 8000u;
+      *(float *)(single_ent + 0x200) = 1.0f;
+      *(float *)(single_ent + 0x204) = 0.0f;
+      *(float *)(single_ent + 0x208) = 1.0f;
+      for (i = 0; i < 2100; i++)
+        big_fe_ptrs[i] = single_ent;
+      memset(&cell, 0, sizeof(cell));
+      cell.cx = 0; cell.cz = 0;
+      cell.ents.begin = big_fe_ptrs;
+      cell.ents.end   = big_fe_ptrs + 1; /* start with 1 entity (stack path) */
+
+      *(const SjMsvcSpatialCell **)(fake_sh + 0x08) = &cell;
+      *(const SjMsvcSpatialCell **)(fake_sh + 0x10) = &cell + 1;
+      *(float *)(fake_sh + 0x38) = 8.0f;
+      *(void **)(fake_em + 0x208) = fake_sh;
+      *(void **)(fake_sim + 0x78) = fake_em;
+      *(void **)(fake_proxy + 0x00) = fake_sim;
+
+      /* (1) FindEntities_Registered stack path (count=2) with Ents=nil, false, 42 -> Lua error, zero crash! */
+      lua_pushnil(L);
+      lua_setglobal(L, "Ents");
+      lua_pushlightuserdata(L, fake_proxy);
+      lua_pushinteger(L, 0);
+      lua_pushcclosure(L, w15_fereg_trampoline, 2);
+      lua_pushnumber(L, 0.0); lua_pushnumber(L, 0.0); lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 10.0); lua_pushnumber(L, 1.0);
+      rc = lua_pcall(L, 5, 1, 0);
+      CHECK(rc != 0 && lua_isstring(L, -1) &&
+            strstr(lua_tostring(L, -1), "Ents") != NULL &&
+            sj_srv_ut_fereg_is_in_use() == 0,
+            "P1-8: FindEntities_Registered (stack, Ents=nil) raises Lua error without crashing");
+      lua_pop(L, 1);
+
+      lua_pushboolean(L, 0);
+      lua_setglobal(L, "Ents");
+      lua_pushlightuserdata(L, fake_proxy);
+      lua_pushinteger(L, 0);
+      lua_pushcclosure(L, w15_fereg_trampoline, 2);
+      lua_pushnumber(L, 0.0); lua_pushnumber(L, 0.0); lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 10.0); lua_pushnumber(L, 1.0);
+      rc = lua_pcall(L, 5, 1, 0);
+      CHECK(rc != 0 && lua_isstring(L, -1) && strstr(lua_tostring(L, -1), "Ents") != NULL,
+            "P1-8: FindEntities_Registered (stack, Ents=false) raises Lua error without crashing");
+      lua_pop(L, 1);
+
+      /* (2) FindEntities_Registered count=0 with Ents=nil -> returns empty table cleanly */
+      lua_pushnil(L);
+      lua_setglobal(L, "Ents");
+      lua_pushlightuserdata(L, fake_proxy);
+      lua_pushcclosure(L, r3_fereg_empty_trampoline, 1);
+      lua_pushnumber(L, 0.0); lua_pushnumber(L, 0.0); lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 10.0); lua_pushnumber(L, 1.0);
+      rc = lua_pcall(L, 5, 1, 0);
+      CHECK(rc == 0 && lua_istable(L, -1) && lua_objlen(L, -1) == 0u,
+            "P1-8: FindEntities_Registered (count=0, Ents=nil) returns empty table cleanly");
+      lua_pop(L, 1);
+
+      /* (3) FindEntities_Registered heap path (count=300 > 256, Ents=42) -> Lua error + zero leak! */
+      lua_pushinteger(L, 42);
+      lua_setglobal(L, "Ents");
+      sj_srv_ut_fereg_get_alloc_counts(&a0, &f0);
+      lua_pushlightuserdata(L, fake_proxy);
+      lua_pushcclosure(L, r2_fereg_big_trampoline, 1);
+      lua_pushnumber(L, 0.0); lua_pushnumber(L, 0.0); lua_pushnumber(L, 0.0);
+      lua_pushnumber(L, 10.0); lua_pushnumber(L, 1.0);
+      rc = lua_pcall(L, 5, 1, 0);
+      sj_srv_ut_fereg_get_alloc_counts(&a1, &f1);
+      CHECK(rc != 0 && lua_isstring(L, -1) && strstr(lua_tostring(L, -1), "Ents") != NULL &&
+            a1 == a0 + 1u && f1 == f0 + 1u,
+            "P1-8/P2-17: FindEntities_Registered (heap >256, Ents=42) raises cleanly & frees guids");
+      lua_pop(L, 1);
+
+      /* (4) Sim:FindEntities fast cell-scan stack path (n=1, Ents=nil) -> Lua error, zero crash! */
+      sj_srv_fe_cell_snap_invalidate();
+      lua_pushnil(L);
+      lua_setglobal(L, "Ents");
+      lua_pushlightuserdata(L, fake_proxy);
+      lua_pushcclosure(L, r3_fe_fast_trampoline, 1);
+      lua_pushnumber(L, 1.0); lua_pushnumber(L, 0.0); lua_pushnumber(L, 1.0);
+      lua_pushnumber(L, 5.0);
+      rc = lua_pcall(L, 4, 1, 0);
+      CHECK(rc != 0 && lua_isstring(L, -1) && strstr(lua_tostring(L, -1), "Ents") != NULL,
+            "P1-8: Sim:FindEntities (stack, Ents=nil) raises Lua error without crashing");
+      lua_pop(L, 1);
+
+      /* (5) Sim:FindEntities fast cell-scan heap path (n=2100 > 2048, Ents=false) -> Lua error, zero crash/leak! */
+      cell.ents.end = big_fe_ptrs + 2100;
+      sj_srv_fe_cell_snap_invalidate();
+      lua_pushboolean(L, 0);
+      lua_setglobal(L, "Ents");
+      lua_pushlightuserdata(L, fake_proxy);
+      lua_pushcclosure(L, r3_fe_fast_trampoline, 1);
+      lua_pushnumber(L, 1.0); lua_pushnumber(L, 0.0); lua_pushnumber(L, 1.0);
+      lua_pushnumber(L, 5.0);
+      rc = lua_pcall(L, 4, 1, 0);
+      CHECK(rc != 0 && lua_isstring(L, -1) && strstr(lua_tostring(L, -1), "Ents") != NULL,
+            "P1-8/P2-15: Sim:FindEntities (heap >2048, Ents=false) raises Lua error without crashing/leaking");
+      lua_pop(L, 1);
+
+      sj_dst_opt_win64_server_on_lua_close(L);
+      lua_close(L);
+    }
+  }
+
+  /* 42B: P1-9 — sj_srv_spatial_query_impl huge finite radius (1e6f) completes instantaneously */
+  {
+    uint8_t sh[0x80];
+    uint8_t ents[4][0x220];
+    void *ptrs[4][1];
+    SjMsvcSpatialCell cells[4];
+    float center[2] = { 2.0f, 2.0f };
+    int i;
+
+    memset(ents, 0, sizeof(ents));
+    for (i = 0; i < 4; i++) {
+      *(uint32_t *)(ents[i] + 0x08) = (uint32_t)(9000 + i);
+      ptrs[i][0] = ents[i];
+    }
+    /* Sorted (cx, cz) occupied cells with cell_sz=4.0f; radius=1e6f -> [-250000..+250000]:
+       cells[0]: (-500000, 0)  -> outside min_cx
+       cells[1]: (0, 0)        -> INSIDE!
+       cells[2]: (0, 500000)   -> outside max_cz
+       cells[3]: (500000, 0)   -> outside max_cx */
+    memset(cells, 0, sizeof(cells));
+    cells[0].cx = -500000; cells[0].cz = 0;      cells[0].ents.begin = ptrs[0]; cells[0].ents.end = ptrs[0] + 1;
+    cells[1].cx = 0;       cells[1].cz = 0;      cells[1].ents.begin = ptrs[1]; cells[1].ents.end = ptrs[1] + 1;
+    cells[2].cx = 0;       cells[2].cz = 500000; cells[2].ents.begin = ptrs[2]; cells[2].ents.end = ptrs[2] + 1;
+    cells[3].cx = 500000;  cells[3].cz = 0;      cells[3].ents.begin = ptrs[3]; cells[3].ents.end = ptrs[3] + 1;
+
+    memset(sh, 0, sizeof(sh));
+    *(const SjMsvcSpatialCell **)(sh + 0x08) = &cells[0];
+    *(const SjMsvcSpatialCell **)(sh + 0x10) = &cells[4];
+    *(float *)(sh + 0x38) = 4.0f;
+
+    g_r3_sq_vis_count = 0;
+    g_r3_sq_last_ent = NULL;
+    g_r3_sq_stop_after = 0;
+    g_r2_sq_cc_calls = 0;
+    sj_srv_ut_call_spatial_query_impl(sh, center, 1e6f, NULL,
+                                      r3_mock_sq_visitor_record, r2_mock_sq_cell_circle);
+    CHECK(g_r3_sq_vis_count == 1 && g_r3_sq_last_ent == (void *)ents[1] && g_r2_sq_cc_calls == 1,
+          "P1-9: spatial_query_impl with radius=1e6f scans occupied cells instantaneously with exact match");
+
+    /* Early visitor stop (return 0) stops immediately on sparse scan */
+    cells[2].cz = 1; /* move cells[2] inside box too */
+    g_r3_sq_vis_count = 0;
+    g_r3_sq_stop_after = 1;
+    sj_srv_ut_call_spatial_query_impl(sh, center, 1e6f, NULL,
+                                      r3_mock_sq_visitor_record, r2_mock_sq_cell_circle);
+    CHECK(g_r3_sq_vis_count == 1 && g_r3_sq_last_ent == (void *)ents[1],
+          "P1-9: sparse scan respects early visitor return 0");
+
+    /* Empty spatial grid (cbegin == cend) with radius=1e6f returns immediately */
+    *(const SjMsvcSpatialCell **)(sh + 0x10) = &cells[0];
+    g_r3_sq_vis_count = 0;
+    g_r2_sq_cc_calls = 0;
+    sj_srv_ut_call_spatial_query_impl(sh, center, 1e6f, NULL,
+                                      r3_mock_sq_visitor_record, r2_mock_sq_cell_circle);
+    CHECK(g_r3_sq_vis_count == 0 && g_r2_sq_cc_calls == 0,
+          "P1-9: empty grid with radius=1e6f returns immediately with 0 work");
+  }
+
+  /* 42C: P2-18 — setfenv(OnPhysicsWake, custom_env) rejected by Win64 RO wake skip */
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(L != NULL, "luaL_newstate for P2-18 Win64 setfenv test");
+    if (L) {
+      const GCtab *ents_t;
+      const void *stock_fn, *class_idx;
+      uint8_t fake_sim[0x100], fake_ent[0x120], fake_comp[0x40];
+      luaL_openlibs(L);
+      CHECK(luaL_dostring(L,
+          "Ents = { [42] = { components = {} } }\n"
+          "function OnPhysicsWake(guid) end\n"
+          "function ClassIndex(t, k) local p = rawget(t, '_')[k]; if p ~= nil then return p[1] end return getmetatable(t)[k] end\n"
+          "CUSTOM_ENV = { Ents = {} }\n") == 0,
+          "P2-18 Win64: setup OnPhysicsWake & custom env");
+      lua_getglobal(L, "Ents");          ents_t    = tabV(L->top - 1); lua_pop(L, 1);
+      lua_getglobal(L, "OnPhysicsWake"); stock_fn  = (const void *)funcV(L->top - 1); lua_pop(L, 1);
+      lua_getglobal(L, "ClassIndex");    class_idx = (const void *)funcV(L->top - 1); lua_pop(L, 1);
+
+      memset(fake_sim, 0, sizeof(fake_sim));
+      memset(fake_ent, 0, sizeof(fake_ent));
+      memset(fake_comp, 0, sizeof(fake_comp));
+      *(lua_State **)(fake_sim + 0xb0) = L;
+      *(uint32_t *)(fake_ent + 0x08) = 42u;
+      *(void **)(fake_ent + 0xf0) = fake_sim;
+      *(void **)(fake_comp + 0x18) = fake_ent;
+
+      sj_srv_ut_pw_ro_setup_direct(L, ents_t, stock_fn, class_idx);
+      CHECK(sj_srv_ut_phys_can_skip_wake_readonly(fake_comp) == 1,
+            "P2-18 Win64: baseline stock OnPhysicsWake skips cleanly");
+      CHECK(luaL_dostring(L, "setfenv(OnPhysicsWake, CUSTOM_ENV)") == 0,
+            "P2-18 Win64: setfenv(OnPhysicsWake, CUSTOM_ENV)");
+      CHECK(sj_srv_ut_phys_can_skip_wake_readonly(fake_comp) == 0,
+            "P2-18 Win64: setfenv(OnPhysicsWake, custom_env) rejected by RO wake skip");
+      CHECK(luaL_dostring(L, "setfenv(OnPhysicsWake, _G)") == 0,
+            "P2-18 Win64: restore setfenv(OnPhysicsWake, _G)");
+      CHECK(sj_srv_ut_phys_can_skip_wake_readonly(fake_comp) == 1,
+            "P2-18 Win64: RO wake skip recovers after env restored to _G");
+      sj_srv_ut_pw_ro_setup_direct(NULL, NULL, NULL, NULL);
+
+      sj_dst_opt_win64_server_on_lua_close(L);
+      lua_close(L);
+    }
+  }
+}
+

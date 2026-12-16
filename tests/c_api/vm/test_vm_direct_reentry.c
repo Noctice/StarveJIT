@@ -1382,6 +1382,457 @@ static void test_r2_p24_negative_index_and_cclosure(void)
   printf("  [PASS] test_r2_p24_negative_index_and_cclosure (6 modes)\n");
 }
 
+/* --- Round-3 VM Regression Tests (Carbon HD-1/HD-2/HD-4 + VM P0-1/P1-1/P1-5) --- */
+
+static int g_r3_gc_hits = 0;
+static int g_r3_gc_mode = 0;
+
+static int32_t nat_r3_direct_gc(int32_t iter)
+{
+  lua_State *L = g_L;
+  if (iter != 160)
+    return 0;
+  g_r3_gc_hits++;
+  assert(luaSJ_in_jit(L) == 1);
+  if (g_r3_gc_mode == 0) {
+    assert(lua_gc(L, LUA_GCCOLLECT, 0) == 0);
+    assert(lua_gc(L, LUA_GCSTEP, 64) == 0);
+  } else {
+    assert(lua_gc(L, LUA_GCSTOP, 0) == 0);
+    assert(lua_gc(L, LUA_GCSTEP, 4096) == 0);
+    assert(lua_gc(L, LUA_GCCOLLECT, 0) == 0);
+    assert(lua_gc(L, LUA_GCRESTART, -1) == 0);
+  }
+  assert(luaSJ_in_jit(L) == 1);
+  return 0;
+}
+
+static int l_r3_direct_gc(lua_State *L)
+{
+  nat_r3_direct_gc((int32_t)luaL_checknumber(L, 1));
+  return 0;
+}
+
+/* Carbon HD-2: Direct-Bridge leaf calling lua_gc(LUA_GCCOLLECT / LUA_GCSTEP)
+** directly from C (including under starvejit_gc_set_auto(L, 0)) must NOT spin
+** forever in lj_gc_fullgc / lj_gc_step, must not blacklist a stale
+** sj_active_ccall_fn, and must arm deferred flush cleanly. */
+static void test_r3_hd2_direct_leaf_lua_gc_no_hang(void)
+{
+  for (int m = 0; m < 2; m++) {
+    lua_State *L = make_vm();
+    SJRuntimeSnapshot s0, s1;
+    SJDirectCFuncDesc d;
+    g_L = L;
+    g_r3_gc_hits = 0;
+    g_r3_gc_mode = m;
+
+    lua_pushcfunction(L, l_r3_direct_gc);
+    lua_setglobal(L, "r3_direct_gc");
+    memset(&d, 0, sizeof(d));
+    d.lua_cfunc = l_r3_direct_gc;
+    d.native_fn = (void *)nat_r3_direct_gc;
+    d.nlua_args = 1;
+    d.nnative_args = 1;
+    d.arg_kinds[0] = SJ_DARG_INT32;
+    d.ret_kind = SJ_DRET_VOID;
+    assert(starvejit_register_direct_cfunc(L, &d) == 0);
+
+    if (m == 1)
+      starvejit_gc_set_auto(L, 0);
+
+    const char *script =
+      "-- Populate sj_active_ccall_fn first to ensure direct lua_gc doesn't touch it.\n"
+      "local csum = 0\n"
+      "for i = 1, 120 do csum = csum + normal_ccall(i) end\n"
+      "assert(csum == 7380)\n"
+      "-- Allocate garbage so GC is active/mid-cycle when leaf fires.\n"
+      "local bag = {}\n"
+      "for i = 1, 300 do bag[i] = 'str_' .. tostring(i) end\n"
+      "bag = nil\n"
+      "local acc = 0\n"
+      "for i = 1, 300 do\n"
+      "  r3_direct_gc(i)\n"
+      "  acc = acc + i\n"
+      "end\n"
+      "return acc\n";
+
+    memset(&s0, 0, sizeof(s0));
+    assert(starvejit_get_runtime_snapshot(L, &s0) == 1);
+    assert(luaL_dostring(L, script) == 0);
+    assert(lua_tonumber(L, -1) == 45150.0);
+    lua_pop(L, 1);
+
+    assert(g_r3_gc_hits == 1);
+    memset(&s1, 0, sizeof(s1));
+    assert(starvejit_get_runtime_snapshot(L, &s1) == 1);
+    assert(s1.traces_flushed > s0.traces_flushed);
+
+    if (m == 1) {
+      assert(starvejit_gc_get_auto(L) == 0);
+      starvejit_gc_set_auto(L, 1);
+    }
+    assert_can_still_compile_and_flush(L, "r3_hd2_lua_gc");
+    lua_close(L);
+  }
+  printf("  [PASS] test_r3_hd2_direct_leaf_lua_gc_no_hang (auto_gc=1 & auto_gc=0)\n");
+}
+
+/* VM P1-1: Growing another coroutine's stack (L != cur_L) while g->jit_base != NULL
+** must NEVER shift cur_L's g->jit_base even when cur_L's stack sits immediately
+** above oldst_co in heap memory (within [oldst_co + origsize, oldst_co + realsize)). */
+static lua_State *g_r3_cos[32];
+static int g_r3_co_hits = 0;
+
+static int32_t nat_r3_cross_co_grow(int32_t iter)
+{
+  if (iter != 150)
+    return 0;
+  g_r3_co_hits++;
+  for (int i = 0; i < 32; i++) {
+    lua_State *co = g_r3_cos[i];
+    assert(lua_checkstack(co, 80) == 1);
+    lua_pushinteger(co, iter + i);
+    lua_pop(co, 1);
+    assert(lua_checkstack(co, 200) == 1);
+  }
+  return 0;
+}
+
+static int l_r3_cross_co_grow(lua_State *L)
+{
+  nat_r3_cross_co_grow((int32_t)luaL_checknumber(L, 1));
+  return 0;
+}
+
+static void test_r3_p11_cross_coroutine_resizestack(void)
+{
+  lua_State *L = make_vm();
+  SJDirectCFuncDesc d;
+  g_L = L;
+  g_r3_co_hits = 0;
+
+  lua_pushcfunction(L, l_r3_cross_co_grow);
+  lua_setglobal(L, "r3_cross_co_grow");
+  memset(&d, 0, sizeof(d));
+  d.lua_cfunc = l_r3_cross_co_grow;
+  d.native_fn = (void *)nat_r3_cross_co_grow;
+  d.nlua_args = 1;
+  d.nnative_args = 1;
+  d.arg_kinds[0] = SJ_DARG_INT32;
+  d.ret_kind = SJ_DRET_VOID;
+  assert(starvejit_register_direct_cfunc(L, &d) == 0);
+
+  /* Interleave coroutine creations and main-thread stack growth so several
+  ** coroutines' stack buffers sit directly adjacent to main L->stack on heap. */
+  for (int i = 0; i < 16; i++)
+    g_r3_cos[i] = lua_newthread(L);
+  assert(lua_checkstack(L, 64) == 1);
+  for (int i = 16; i < 32; i++)
+    g_r3_cos[i] = lua_newthread(L);
+
+  const char *script =
+    "local function run_loop(a, b, c)\n"
+    "  local sum = 0\n"
+    "  for i = 1, 250 do\n"
+    "    r3_cross_co_grow(i)\n"
+    "    sum = sum + i + a + b + c\n"
+    "  end\n"
+    "  return sum, a, b, c\n"
+    "end\n"
+    "local s, r1, r2, r3 = run_loop(10, 20, 30)\n"
+    "assert(s == 31375 + 250 * 60 and r1 == 10 and r2 == 20 and r3 == 30)\n";
+  assert(luaL_dostring(L, script) == 0);
+  assert(g_r3_co_hits == 1);
+  lua_settop(L, 0);
+  assert_can_still_compile_and_flush(L, "r3_p11_cross_co");
+  lua_close(L);
+  printf("  [PASS] test_r3_p11_cross_coroutine_resizestack\n");
+}
+
+/* VM P1-5: Protected stack growth in lua_checkstack (including oversized
+** size > LUAI_MAXCSTACK and OOM during guard growth) & lua_cpcall during
+** direct re-entry when safe_top >= L->maxstack! */
+typedef struct R3OomAlloc {
+  int fail_next;
+  int failed_cnt;
+} R3OomAlloc;
+
+static void *r3_oom_allocf(void *ud, void *ptr, size_t osize, size_t nsize)
+{
+  R3OomAlloc *st = (R3OomAlloc *)ud;
+  (void)osize;
+  if (nsize == 0) {
+    free(ptr);
+    return NULL;
+  }
+  if (st->fail_next && nsize >= 256) {
+    st->failed_cnt++;
+    return NULL;
+  }
+  return realloc(ptr, nsize);
+}
+
+static R3OomAlloc *g_r3_oom_ptr = NULL;
+static int g_r3_p15_hits = 0;
+
+static int l_r3_cpcall_ok(lua_State *L)
+{
+  int *p = (int *)lua_touserdata(L, 1);
+  if (p) (*p)++;
+  return 0;
+}
+
+static int32_t nat_r3_p15_leaf(int32_t iter)
+{
+  lua_State *L = g_L;
+  int cp_ran = 0;
+  if (iter != 180)
+    return 0;
+  g_r3_p15_hits++;
+  /* 1. Oversized lua_checkstack(L, 999999) > LUAI_MAXCSTACK must return 0 cleanly! */
+  assert(lua_checkstack(L, 999999) == 0);
+  assert(lua_checkstack(L, 100000) == 0);
+
+  /* 2. Inject OOM during protected guard / checkstack growth: must return 0 /
+  ** LUA_ERRMEM instead of panicking or unwinding the outer trace! */
+  if (g_r3_oom_ptr) {
+    g_r3_oom_ptr->fail_next = 1;
+    assert(lua_checkstack(L, 4000) == 0);
+    int st_oom = lua_cpcall(L, l_r3_cpcall_ok, &cp_ran);
+    g_r3_oom_ptr->fail_next = 0;
+    if (st_oom != 0) {
+      assert(st_oom == LUA_ERRMEM);
+      lua_pop(L, 1);
+    }
+    assert(g_r3_oom_ptr->failed_cnt >= 1);
+  }
+
+  /* 3. With allocator healthy, lua_cpcall & lua_checkstack succeed cleanly! */
+  assert(lua_checkstack(L, 256) == 1);
+  assert(lua_cpcall(L, l_r3_cpcall_ok, &cp_ran) == 0);
+  assert(cp_ran >= 1);
+  return 0;
+}
+
+static int l_r3_p15_leaf(lua_State *L)
+{
+  nat_r3_p15_leaf((int32_t)luaL_checknumber(L, 1));
+  return 0;
+}
+
+static void test_r3_p15_protected_checkstack_and_cpcall(void)
+{
+  R3OomAlloc oom = { 0, 0 };
+  lua_State *L = lua_newstate(r3_oom_allocf, &oom);
+  SJDirectCFuncDesc d;
+  assert(L != NULL);
+  luaL_openlibs(L);
+  g_L = L;
+  g_r3_oom_ptr = &oom;
+  g_r3_p15_hits = 0;
+
+  lua_pushcfunction(L, l_r3_p15_leaf);
+  lua_setglobal(L, "r3_p15_leaf");
+  memset(&d, 0, sizeof(d));
+  d.lua_cfunc = l_r3_p15_leaf;
+  d.native_fn = (void *)nat_r3_p15_leaf;
+  d.nlua_args = 1;
+  d.nnative_args = 1;
+  d.arg_kinds[0] = SJ_DARG_INT32;
+  d.ret_kind = SJ_DRET_VOID;
+  assert(starvejit_register_direct_cfunc(L, &d) == 0);
+
+  /* Use a deep frame with ~42 live locals so safe_top >= initial L->maxstack! */
+  const char *script =
+    "local function big_frame_loop()\n"
+    "  local l01,l02,l03,l04,l05,l06,l07,l08,l09,l10 = 1,2,3,4,5,6,7,8,9,10\n"
+    "  local l11,l12,l13,l14,l15,l16,l17,l18,l19,l20 = 11,12,13,14,15,16,17,18,19,20\n"
+    "  local l21,l22,l23,l24,l25,l26,l27,l28,l29,l30 = 21,22,23,24,25,26,27,28,29,30\n"
+    "  local l31,l32,l33,l34,l35,l36 = 31,32,33,34,35,36\n"
+    "  local sum = 0\n"
+    "  for i = 1, 240 do\n"
+    "    r3_p15_leaf(i)\n"
+    "    sum = sum + i + l01 + l20 + l36\n"
+    "  end\n"
+    "  assert(l05 == 5 and l15 == 15 and l25 == 25 and l35 == 35)\n"
+    "  return sum\n"
+    "end\n"
+    "local res = big_frame_loop()\n"
+    "assert(res == 28920 + 240 * 57)\n";
+  assert(luaL_dostring(L, script) == 0);
+  assert(g_r3_p15_hits == 1);
+  assert(oom.failed_cnt >= 2);
+  g_r3_oom_ptr = NULL;
+  lua_close(L);
+  printf("  [PASS] test_r3_p15_protected_checkstack_and_cpcall (failed_allocs=%d)\n",
+         oom.failed_cnt);
+}
+
+/* VM P0-1 + Carbon HD-1 + HD-4:
+**   1. Patched side-trace unpatch on deferred resizestack (T_loop -> T_side with
+**      high topslot = 32 unpatched cleanly on 0->1 transition, zero oldst OOB!).
+**   2. Baseline-nil overwrite after lua_pcall pollutes S1 slots with non-nil
+**      values and resumed trace (+ IR_RETF) writes nil!
+**   3. SJ_DARG_INT32 64-bit truncation parity for uint32_t >= 0x80000000! */
+static int g_r3_p01_hits = 0;
+static uint32_t g_r3_last_u32 = 0;
+
+static int32_t nat_r3_p01_pollute(int32_t iter)
+{
+  lua_State *L = g_L;
+  if (iter != 250)
+    return 0;
+  g_r3_p01_hits++;
+  int saved = lua_gettop(L);
+  assert(lua_checkstack(L, 256) == 1);
+  lua_getglobal(L, "__r3_pollute_cb");
+  assert(lua_isfunction(L, -1));
+  assert(lua_pcall(L, 0, 0, 0) == 0);
+  /* Also push & pop direct non-nil values above saved_top without pcall. */
+  for (int k = 0; k < 48; k++)
+    lua_pushinteger(L, 777000 + k);
+  lua_settop(L, saved);
+  return 0;
+}
+
+static int l_r3_p01_pollute(lua_State *L)
+{
+  (void)nat_r3_p01_pollute((int32_t)luaL_checknumber(L, 1));
+  return 0;
+}
+
+static int32_t nat_r3_u32_sink(int32_t v)
+{
+  g_r3_last_u32 = (uint32_t)v;
+  return 0;
+}
+
+static int l_r3_u32_sink(lua_State *L)
+{
+  double d = luaL_checknumber(L, 1);
+  g_r3_last_u32 = (uint32_t)(int64_t)d;
+  return 0;
+}
+
+static void test_r3_p01_hd1_unpatch_side_and_baseline_nil(void)
+{
+  lua_State *L = make_vm();
+  SJDirectCFuncDesc d1, d2;
+  g_L = L;
+  g_r3_p01_hits = 0;
+
+  lua_pushcfunction(L, l_r3_p01_pollute);
+  lua_setglobal(L, "r3_p01_pollute");
+  memset(&d1, 0, sizeof(d1));
+  d1.lua_cfunc = l_r3_p01_pollute;
+  d1.native_fn = (void *)nat_r3_p01_pollute;
+  d1.nlua_args = 1;
+  d1.nnative_args = 1;
+  d1.arg_kinds[0] = SJ_DARG_INT32;
+  d1.ret_kind = SJ_DRET_VOID;
+  assert(starvejit_register_direct_cfunc(L, &d1) == 0);
+
+  lua_pushcfunction(L, l_r3_u32_sink);
+  lua_setglobal(L, "r3_u32_sink");
+  memset(&d2, 0, sizeof(d2));
+  d2.lua_cfunc = l_r3_u32_sink;
+  d2.native_fn = (void *)nat_r3_u32_sink;
+  d2.nlua_args = 1;
+  d2.nnative_args = 1;
+  d2.arg_kinds[0] = SJ_DARG_INT32;
+  d2.ret_kind = SJ_DRET_VOID;
+  assert(starvejit_register_direct_cfunc(L, &d2) == 0);
+
+  const char *script =
+    "function __r3_pollute_cb()\n"
+    "  local a1,a2,a3,a4,a5,a6,a7,a8,a9,a10 = 'g1','g2','g3','g4','g5','g6','g7','g8','g9','g10'\n"
+    "  local b1,b2,b3,b4,b5,b6,b7,b8,b9,b10 = 'h1','h2','h3','h4','h5','h6','h7','h8','h9','h10'\n"
+    "  local function deep(n)\n"
+    "    if n <= 0 then return a1 .. b10 end\n"
+    "    local x1,x2,x3,x4 = 'x', 'y', 'z', 'w'\n"
+    "    return deep(n - 1)\n"
+    "  end\n"
+    "  assert(deep(12) == 'g1h10')\n"
+    "end\n"
+    "\n"
+    "-- Part A: Loop trace T_loop with already-patched high-topslot side trace T_side.\n"
+    "local function side_heavy(x)\n"
+    "  local s1,s2,s3,s4,s5,s6,s7,s8,s9,s10 = x+1,x+2,x+3,x+4,x+5,x+6,x+7,x+8,x+9,x+10\n"
+    "  local s11,s12,s13,s14,s15,s16,s17,s18,s19,s20 = x+11,x+12,x+13,x+14,x+15,x+16,x+17,x+18,x+19,x+20\n"
+    "  local s21,s22,s23,s24,s25,s26 = x+21,x+22,x+23,x+24,x+25,x+26\n"
+    "  return s1 + s10 + s20 + s26\n"
+    "end\n"
+    "local function run_loop_with_side()\n"
+    "  local total = 0\n"
+    "  for i = 1, 300 do\n"
+    "    r3_p01_pollute(i)\n"
+    "    -- Compile T_loop on i<=120, then compile & patch T_side on i=121..200,\n"
+    "    -- then on i=250 r3_p01_pollute triggers deferred resizestack AND takes T_side branch!\n"
+    "    if i > 120 then\n"
+    "      total = total + side_heavy(i)\n"
+    "    else\n"
+    "      total = total + i\n"
+    "    end\n"
+    "  end\n"
+    "  return total\n"
+    "end\n"
+    "local got_total = run_loop_with_side()\n"
+    "local exp_total = (120 * 121 / 2)\n"
+    "for i = 121, 300 do exp_total = exp_total + (4 * i + 57) end\n"
+    "assert(got_total == exp_total, 'Part A total mismatch: ' .. tostring(got_total))\n"
+    "\n"
+    "-- Part B: Root trace with inlined frame + IR_RETF + nil return slots after pcall pollution.\n"
+    "local function inner_retf(i)\n"
+    "  r3_p01_pollute(i)\n"
+    "  return i * 3, nil, nil, i * 5, nil\n"
+    "end\n"
+    "local function outer_retf(i)\n"
+    "  local a, b, c, d, e = inner_retf(i)\n"
+    "  return a, b, c, d, e\n"
+    "end\n"
+    "return outer_retf\n";
+
+  assert(luaL_dostring(L, script) == 0);
+  assert(g_r3_p01_hits == 1);
+
+  /* Reset hit counter and warm outer_retf from C so it compiles with inlined
+  ** inner_retf + IR_RETF + asm_tail_link returning nil slots! */
+  g_r3_p01_hits = 0;
+  for (int i = 1; i <= 250; i++) {
+    lua_pushvalue(L, -1);
+    lua_pushinteger(L, i);
+    assert(lua_pcall(L, 1, 5, 0) == 0);
+    assert(lua_tonumber(L, -5) == (double)(i * 3));
+    assert(lua_isnil(L, -4));
+    assert(lua_isnil(L, -3));
+    assert(lua_tonumber(L, -2) == (double)(i * 5));
+    assert(lua_isnil(L, -1));
+    lua_pop(L, 5);
+  }
+  assert(g_r3_p01_hits == 1);
+  lua_pop(L, 1);
+
+  /* Part C (Carbon HD-4 / VM P2-2): SJ_DARG_INT32 uint32_t >= 0x80000000 parity! */
+  const char *u32_script =
+    "local vals = { 2147483648.0, 3000000000.0, 4294967295.0 }\n"
+    "for i = 1, 200 do\n"
+    "  r3_u32_sink(vals[(i % 3) + 1])\n"
+    "end\n"
+    "r3_u32_sink(4294967295.0)\n";
+  assert(luaL_dostring(L, u32_script) == 0);
+  assert(g_r3_last_u32 == 0xffffffffu);
+
+  const char *u32_const_script =
+    "for i = 1, 200 do r3_u32_sink(3000000005.0) end\n";
+  assert(luaL_dostring(L, u32_const_script) == 0);
+  assert(g_r3_last_u32 == 3000000005u);
+
+  assert_can_still_compile_and_flush(L, "r3_p01_hd1_hd4");
+  lua_close(L);
+  printf("  [PASS] test_r3_p01_hd1_unpatch_side_and_baseline_nil (+ HD-4 SJ_DARG_INT32 u32)\n");
+}
+
 int main(void)
 {
   printf("Running StarveJIT VM Direct-Reentry & luaSJ_in_jit tests...\n");
@@ -1397,6 +1848,10 @@ int main(void)
   test_r2_p01_case_a_return_sync();
   test_r2_p01_case_b_linked_trace_uaf();
   test_r2_p24_negative_index_and_cclosure();
+  test_r3_hd2_direct_leaf_lua_gc_no_hang();
+  test_r3_p11_cross_coroutine_resizestack();
+  test_r3_p15_protected_checkstack_and_cpcall();
+  test_r3_p01_hd1_unpatch_side_and_baseline_nil();
   printf("VM_DIRECT_REENTRY_OK\n");
   return 0;
 }

@@ -417,9 +417,10 @@ static const GCtab  *g_srv_pw_ro_ents       = NULL;
 static const GCstr  *g_srv_pw_ro_str_ents   = NULL;
 static const GCstr  *g_srv_pw_ro_str_onpw   = NULL;
 static const GCstr  *g_srv_pw_ro_str_comps  = NULL;
-static const GCstr  *g_srv_pw_ro_str_index  = NULL;
-static const GCstr  *g_srv_pw_ro_str_under  = NULL;
-static const void   *g_srv_pw_ro_stock_fn   = NULL;
+static const GCstr  *g_srv_pw_ro_str_index     = NULL;
+static const GCstr  *g_srv_pw_ro_str_under     = NULL;
+static const GCstr  *g_srv_pw_ro_str_metatable = NULL;
+static const void   *g_srv_pw_ro_stock_fn      = NULL;
 static const void   *g_srv_pw_ro_class_idx  = NULL;
 static int           g_srv_pw_ro_stock_bad  = 0;
 static int           g_srv_pw_ro_cidx_tries = 0;
@@ -432,9 +433,10 @@ static void sj_srv_pw_ro_reset(void)
   g_srv_pw_ro_str_ents   = NULL;
   g_srv_pw_ro_str_onpw   = NULL;
   g_srv_pw_ro_str_comps  = NULL;
-  g_srv_pw_ro_str_index  = NULL;
-  g_srv_pw_ro_str_under  = NULL;
-  g_srv_pw_ro_stock_fn   = NULL;
+  g_srv_pw_ro_str_index     = NULL;
+  g_srv_pw_ro_str_under     = NULL;
+  g_srv_pw_ro_str_metatable = NULL;
+  g_srv_pw_ro_stock_fn      = NULL;
   g_srv_pw_ro_class_idx  = NULL;
   g_srv_pw_ro_stock_bad  = 0;
   g_srv_pw_ro_cidx_tries = 0;
@@ -572,7 +574,8 @@ static int sj_srv_pw_ro_chain_lacks_key(const GCtab *t, const GCstr *key, int ma
     } else { /* step == 3: Class(props) __index closure: check "_" then getmetatable(cur) */
       cTValue *utv;
       const GCtab *ut;
-      if (!g_srv_pw_ro_str_under)
+      if (!g_srv_pw_ro_str_under || !g_srv_pw_ro_str_metatable ||
+          sj_srv_pw_ro_tab_has_key(mt, g_srv_pw_ro_str_metatable))
         return 0;
       utv = sj_srv_lj_tab_getstr_fast(cur, g_srv_pw_ro_str_under);
       if (!utv || !tvistab(utv))
@@ -613,7 +616,8 @@ static int sj_srv_phys_can_skip_wake_readonly(const uint8_t *comp)
   env = tabref(L->env);
   if (!env) return 0;
   tv = sj_srv_lj_tab_getstr_fast(env, g_srv_pw_ro_str_onpw);
-  if (!tv || !tvisfunc(tv) || (const void *)funcV(tv) != g_srv_pw_ro_stock_fn)
+  if (!tv || !tvisfunc(tv) || (const void *)funcV(tv) != g_srv_pw_ro_stock_fn ||
+      tabref(funcV(tv)->c.env) != env)
     return 0;
   if (g_srv_pw_ro_str_ents) {
     cTValue *etv = sj_srv_lj_tab_getstr_fast(env, g_srv_pw_ro_str_ents);
@@ -927,6 +931,10 @@ static void sj_srv_pw_ro_try_init(lua_State *L, uint32_t guid)
 
   lua_pushliteral(L, "_");
   g_srv_pw_ro_str_under = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
+  (void)luaL_ref(L, LUA_REGISTRYINDEX);
+
+  lua_pushliteral(L, "__metatable");
+  g_srv_pw_ro_str_metatable = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
   (void)luaL_ref(L, LUA_REGISTRYINDEX);
 
   g_srv_pw_ro_ents      = ents_t;

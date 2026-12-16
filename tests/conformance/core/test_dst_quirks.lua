@@ -559,6 +559,12 @@ do
   end
   assert(tonumber("0." .. string.rep("0", 1048574) .. "1e1048576") == 10)
   assert(tonumber("0." .. string.rep("0", 1048574) .. "1e10485760abc") == nil)
+  -- Carbon HD-5 + VM R3 P2-3: >= 1,048,576 fractional zeros must NOT fail before exponent/underflow
+  assert(tonumber("0." .. string.rep("0", 1048576) .. "1") == 0)
+  assert(tonumber("0." .. string.rep("0", 1048576) .. "1e1048577") == 1)
+  assert(tonumber("0." .. string.rep("0", 1048576) .. "1e10485760") == math.huge)
+  assert(tonumber("-0." .. string.rep("0", 1048576) .. "1e10485760") == -math.huge)
+  assert(tonumber("0." .. string.rep("0", 1048576) .. "1e1048577abc") == nil)
 end
 
 -- =========================================================================

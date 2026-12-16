@@ -113,6 +113,18 @@ extern int      sj_opt_ut_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t 
                                                    int in_batch,
                                                    int *es_verified_inout,
                                                    int *es_recheck_inout);
+extern int      sj_opt_ut_batch_is_active(void);
+extern int      sj_opt_ut_try_skip_pw_current_batch(void *phys_comp);
+extern int      sj_opt_ut_phys_can_skip_sleep_ro_current_batch(const uint8_t *comp,
+                                                               const void *ps_stock_fn);
+extern int      sj_opt_ut_call_ent_intercept_in_batch(void *ent, int is_sleep,
+                                                      void (*mock_lua_cb)(void *),
+                                                      int *ents_v_inout,
+                                                      int *ew_v_inout,
+                                                      int *es_v_inout,
+                                                      int *saw_batch_in_lua);
+extern int      sj_opt_ut_flush_push_ents(lua_State *L);
+extern int      sj_opt_ut_pw_discover_class_index(lua_State *L, int ents_idx, uint32_t guid);
 
 static int g_fail = 0;
 
@@ -249,6 +261,8 @@ static void test_setparent_4_misses_linux(void)
 {
   uint8_t ent[0x240], parent_ent[0x240], child_ent[0x240], sim[0x100], em[0x240];
   void *plat_kids[2], *ent_kids[2];
+  memset(ent, 0, sizeof(ent));
+  memset(parent_ent, 0, sizeof(parent_ent));
 
   /* Pure kernel v3 truth cases */
   CHECK(sj_dir_setparent_decide_v3(NULL, NULL, parent_ent, 0, 0, 0, 0, 1, 0, 0, 0, 0) == 0,
@@ -1318,6 +1332,413 @@ static void test_round2_track2a_linux(void)
   }
 }
 
+/* =========================================================================
+** Round-3 Codex DST Engine Regression Tests (Linux):
+**   - P1-5: Re-entrant nested Lua callbacks inside FlushPendingEntities
+**           (OnPhysicsWake, OnPhysicsSleep, OnEntityWake, OnEntitySleep)
+**           suspend g_flush_wake_batch == NULL during Lua so B->mutate->C
+**           never hits a stale SAFE batch MT cache, then restore & invalidate.
+**   - P1-6 + P2-13: Zero metamethod invocation (lua_rawget) in
+**           sj_flush_push_ents, sj_pw_discover_class_index, & stock verifiers.
+**   - P1-7: EntityScript.__index != EntityScript & parent metatable __index
+**           rejected in both OnEntityWake and OnEntitySleep verifiers.
+**   - P2-14: Class(props) metatable with raw __metatable rejected cleanly.
+** ========================================================================= */
+typedef struct R3NestedState {
+  lua_State  *L;
+  void       *comp_b;
+  void       *comp_c;
+  const void *ps_stock_fn;
+  const void *class_idx_fn;
+  int         is_wake_mode;
+  int         saw_batch_active_in_lua;
+  int         b_skip_rc;
+  int         c_skip_rc;
+  int         c_sleep_ro_rc;
+  int         lua_cb_ran;
+} R3NestedState;
+
+static R3NestedState g_r3_nested;
+
+static void r3_mock_orig_phys_reentrant(void *comp_a, uint8_t notify_lua)
+{
+  R3NestedState *st = &g_r3_nested;
+  (void)notify_lua;
+  if (st->is_wake_mode) {
+    /* Simulate UpdateActiveState reaching DST_OFF_PHYS_WAKE_SITE for comp_a:
+       sj_try_skip_on_physics_wake MUST return 0, invalidate AND suspend batch! */
+    int skip_a = sj_opt_ut_try_skip_pw_current_batch(comp_a);
+    if (skip_a != 0)
+      return;
+  }
+  st->lua_cb_ran++;
+  st->saw_batch_active_in_lua = sj_opt_ut_batch_is_active();
+  /* Re-entrant transition B sharing MT_R3 (initially SAFE). */
+  if (st->is_wake_mode) {
+    st->b_skip_rc = sj_opt_ut_try_skip_pw_current_batch(st->comp_b);
+    (void)luaL_dostring(st->L,
+        "MT_R3.OnPhysicsWake  = function() end\n"
+        "MT_R3.OnPhysicsSleep = function() end\n");
+    /* Re-entrant transition C sharing MT_R3 MUST observe mutation (return 0)! */
+    st->c_skip_rc = sj_opt_ut_try_skip_pw_current_batch(st->comp_c);
+    st->c_sleep_ro_rc = sj_opt_ut_phys_can_skip_sleep_ro_current_batch(
+        (const uint8_t *)st->comp_c, st->ps_stock_fn);
+  } else {
+    st->b_skip_rc = sj_opt_ut_phys_can_skip_sleep_ro_current_batch(
+        (const uint8_t *)st->comp_b, st->ps_stock_fn);
+    (void)luaL_dostring(st->L, "MT_R3_SL.OnPhysicsSleep = function() end\n");
+    st->c_skip_rc = sj_opt_ut_phys_can_skip_sleep_ro_current_batch(
+        (const uint8_t *)st->comp_c, st->ps_stock_fn);
+  }
+}
+
+static void r3_mock_ent_lua_cb(void *ent)
+{
+  R3NestedState *st = &g_r3_nested;
+  const GCtab *c_ent;
+  (void)ent;
+  st->lua_cb_ran++;
+  st->saw_batch_active_in_lua = sj_opt_ut_batch_is_active();
+  lua_getglobal(st->L, "C_R3_ENT");
+  c_ent = tabV(st->L->top - 1);
+  lua_pop(st->L, 1);
+  /* Nested check B while g_flush_wake_batch is suspended (in_batch == 0). */
+  st->b_skip_rc = sj_opt_ut_wk_check_comp_ew(st->L, c_ent, st->class_idx_fn,
+                                             sj_opt_ut_batch_is_active(), NULL);
+  (void)luaL_dostring(st->L,
+      "MT_R3_ENT.OnEntityWake  = function() end\n"
+      "MT_R3_ENT.OnEntitySleep = function() end\n");
+  /* Nested check C sharing MT_R3_ENT MUST observe mutation (return 0)! */
+  st->c_skip_rc = sj_opt_ut_wk_check_comp_ew(st->L, c_ent, st->class_idx_fn,
+                                             sj_opt_ut_batch_is_active(), NULL);
+}
+
+static int g_r3_mm_calls = 0;
+
+static int r3_counting_index_mm(lua_State *L)
+{
+  (void)L;
+  g_r3_mm_calls++;
+  return luaL_error(L, "unexpected __index metamethod in raw probe");
+}
+
+static void test_round3_dst_engine_linux(void)
+{
+  lua_State *L = luaL_newstate();
+  CHECK(L != NULL, "luaL_newstate for Round-3 Linux DST engine tests");
+  if (!L) return;
+
+  luaL_openlibs(L);
+  CHECK(r2_load_chunk_named(L,
+      "Ents = {}\n"
+      "function OnPhysicsWake(guid) end\n"
+      "function OnPhysicsSleep(guid) end\n"
+      "function OnEntityWake(guid) end\n"
+      "function OnEntitySleep(guid) end\n",
+      "@scripts/mainfunctions.lua"),
+      "R3: load stock mainfunctions.lua callbacks");
+  CHECK(r2_load_chunk_named(L,
+      "EntityScript = {}\n"
+      "EntityScript.__index = EntityScript\n"
+      "setmetatable(EntityScript, { __call = function() end })\n"
+      "function EntityScript:PushEvent(ev, data) end\n"
+      "function EntityScript:PushEvent_Internal(ev, data) end\n"
+      "function EntityScript:_EnableBrain_Internal() end\n"
+      "function EntityScript:_DisableBrain_Internal() end\n"
+      "function EntityScript:IsInLimbo() return false end\n",
+      "@scripts/entityscript.lua"),
+      "R3: load stock entityscript.lua methods");
+  CHECK(luaL_dostring(L,
+      "function ClassIndex(t, k) local p = rawget(t, '_')[k]; if p ~= nil then return p[1] end return getmetatable(t)[k] end\n") == 0,
+      "R3: define ClassIndex");
+
+  {
+    const GCtab *ents_t;
+    const void *stock_pw_fn, *stock_ps_fn, *class_idx_fn;
+    uint8_t sim[0x100];
+    uint8_t ent_a[0x240], ent_b[0x240], ent_c[0x240];
+    uint8_t comp_a[0x100], comp_b[0x100], comp_c[0x100];
+    uint8_t body_a[0x100];
+
+    lua_getglobal(L, "Ents");          ents_t      = tabV(L->top - 1); lua_pop(L, 1);
+    lua_getglobal(L, "OnPhysicsWake"); stock_pw_fn = (const void *)funcV(L->top - 1); lua_pop(L, 1);
+    lua_getglobal(L, "OnPhysicsSleep");stock_ps_fn = (const void *)funcV(L->top - 1); lua_pop(L, 1);
+    lua_getglobal(L, "ClassIndex");    class_idx_fn= (const void *)funcV(L->top - 1); lua_pop(L, 1);
+
+    memset(sim, 0, sizeof(sim));
+    memset(ent_a, 0, sizeof(ent_a));
+    memset(ent_b, 0, sizeof(ent_b));
+    memset(ent_c, 0, sizeof(ent_c));
+    memset(comp_a, 0, sizeof(comp_a));
+    memset(comp_b, 0, sizeof(comp_b));
+    memset(comp_c, 0, sizeof(comp_c));
+    memset(body_a, 0, sizeof(body_a));
+    *(lua_State **)(sim + 0xd8) = L;
+    *(void **)(ent_a + 0xc8) = sim; *(uint32_t *)(ent_a + 0x08) = 3001u;
+    *(void **)(ent_b + 0xc8) = sim; *(uint32_t *)(ent_b + 0x08) = 3002u;
+    *(void **)(ent_c + 0xc8) = sim; *(uint32_t *)(ent_c + 0x08) = 3003u;
+    *(void **)(comp_a + 0x18) = ent_a; *(void **)(comp_a + 0x78) = body_a;
+    *(void **)(comp_b + 0x18) = ent_b;
+    *(void **)(comp_c + 0x18) = ent_c;
+
+    /* --- P1-5(a): Re-entrant OnPhysicsWake B -> mutate MT -> C never hits stale batch cache --- */
+    CHECK(luaL_dostring(L,
+        "MT_R3 = {}; MT_R3.__index = MT_R3\n"
+        "C_R3_B = setmetatable({}, MT_R3)\n"
+        "C_R3_C = setmetatable({}, MT_R3)\n"
+        "Ents[3001] = setmetatable({ OnPhysicsWake = function() end, components = {} }, EntityScript)\n"
+        "Ents[3002] = setmetatable({ components = { x = C_R3_B } }, EntityScript)\n"
+        "Ents[3003] = setmetatable({ components = { x = C_R3_C } }, EntityScript)\n") == 0,
+        "P1-5(a): setup re-entrant OnPhysicsWake entities");
+    sj_opt_ut_pw_ro_setup(L, ents_t, stock_pw_fn, class_idx_fn);
+    {
+      const GCtab *c_b;
+      int ents_v = 1, ew_v = 1, es_v = 1;
+      uint32_t ep_pw0 = 0u, ep_ew0 = 0u, ep_pw1 = 0u, ep_ew1 = 0u;
+      lua_getglobal(L, "C_R3_B"); c_b = tabV(L->top - 1); lua_pop(L, 1);
+      /* Warm MT_R3 as SAFE in RO batch cache BEFORE A's wake */
+      CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_b, 1) == 1,
+            "P1-5(a): warm MT_R3 as SAFE in RO batch cache");
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, &ep_pw0, &ep_ew0);
+      CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_b, 1) == 1,
+            "P1-5(a): re-warm MT_R3 at current epoch");
+
+      memset(&g_r3_nested, 0, sizeof(g_r3_nested));
+      g_r3_nested.L = L;
+      g_r3_nested.comp_b = comp_b;
+      g_r3_nested.comp_c = comp_c;
+      g_r3_nested.ps_stock_fn = stock_ps_fn;
+      g_r3_nested.class_idx_fn = class_idx_fn;
+      g_r3_nested.is_wake_mode = 1;
+      g_r3_nested.saw_batch_active_in_lua = -1;
+      comp_a[0xa4] = 1u; /* want = 1 */
+      *(void **)(body_a + 0xc0) = NULL; /* !in_bullet */
+
+      sj_opt_ut_phys_update_active_hook(comp_a, 1u, r3_mock_orig_phys_reentrant,
+                                        1, 0, 1, &ents_v, &ew_v, &es_v, &ep_pw1, &ep_ew1);
+      CHECK(g_r3_nested.lua_cb_ran == 1,
+            "P1-5(a): non-skipped OnPhysicsWake A entered Lua");
+      CHECK(g_r3_nested.saw_batch_active_in_lua == 0,
+            "P1-5(a): g_flush_wake_batch suspended (NULL) BEFORE OnPhysicsWake Lua ran");
+      CHECK(g_r3_nested.b_skip_rc == 1 && g_r3_nested.c_skip_rc == 0 && g_r3_nested.c_sleep_ro_rc == 0,
+            "P1-5(a): nested B->mutate->C sees MT_R3.OnPhysicsWake/Sleep (never hits stale SAFE cache)");
+      CHECK(ents_v == 0 && ew_v == 0 && es_v == 0 && ep_pw1 != ep_pw0 && ep_ew1 != ep_ew0,
+            "P1-5(a): outer batch restored and invalidated after OnPhysicsWake return");
+    }
+
+    /* --- P1-5(b): Re-entrant OnPhysicsSleep (in_bullet=1, notify_lua=1) suspends batch --- */
+    CHECK(luaL_dostring(L,
+        "MT_R3_SL = {}; MT_R3_SL.__index = MT_R3_SL\n"
+        "C_R3_SL_B = setmetatable({}, MT_R3_SL)\n"
+        "C_R3_SL_C = setmetatable({}, MT_R3_SL)\n"
+        "Ents[3002] = setmetatable({ components = { x = C_R3_SL_B } }, EntityScript)\n"
+        "Ents[3003] = setmetatable({ components = { x = C_R3_SL_C } }, EntityScript)\n") == 0,
+        "P1-5(b): setup re-entrant OnPhysicsSleep entities");
+    sj_opt_ut_pw_ro_setup(L, ents_t, stock_pw_fn, class_idx_fn);
+    {
+      int ents_v = 1, ew_v = 1, es_v = 1;
+      uint32_t ep_pw0 = 0u, ep_ew0 = 0u, ep_pw1 = 0u, ep_ew1 = 0u;
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, &ep_pw0, &ep_ew0);
+
+      memset(&g_r3_nested, 0, sizeof(g_r3_nested));
+      g_r3_nested.L = L;
+      g_r3_nested.comp_b = comp_b;
+      g_r3_nested.comp_c = comp_c;
+      g_r3_nested.ps_stock_fn = stock_ps_fn;
+      g_r3_nested.class_idx_fn = class_idx_fn;
+      g_r3_nested.is_wake_mode = 0;
+      g_r3_nested.saw_batch_active_in_lua = -1;
+      comp_a[0xa4] = 0u; /* want = 0 */
+      *(void **)(body_a + 0xc0) = (void *)(uintptr_t)0x1234; /* in_bullet = 1 */
+
+      sj_opt_ut_phys_update_active_hook(comp_a, 1u, r3_mock_orig_phys_reentrant,
+                                        1, 0, 1, &ents_v, &ew_v, &es_v, &ep_pw1, &ep_ew1);
+      CHECK(g_r3_nested.lua_cb_ran == 1 && g_r3_nested.saw_batch_active_in_lua == 0,
+            "P1-5(b): OnPhysicsSleep suspends g_flush_wake_batch (NULL) during Lua");
+      CHECK(g_r3_nested.c_skip_rc == 0,
+            "P1-5(b): nested sleep check C sees mutated MT_R3_SL.OnPhysicsSleep");
+      CHECK(ents_v == 0 && ew_v == 0 && es_v == 0 && ep_pw1 != ep_pw0 && ep_ew1 != ep_ew0,
+            "P1-5(b): outer batch restored and invalidated after OnPhysicsSleep return");
+    }
+
+    /* --- P1-5(c): Re-entrant OnEntityWake & OnEntitySleep intercept bracket --- */
+    CHECK(luaL_dostring(L,
+        "MT_R3_ENT = {}; MT_R3_ENT.__index = MT_R3_ENT\n"
+        "C_R3_ENT = setmetatable({}, MT_R3_ENT)\n"
+        "Ents[3004] = setmetatable({ OnEntityWake = function() end, OnEntitySleep = function() end, components = {} }, EntityScript)\n"
+        "Ents[3005] = setmetatable({ components = {} }, EntityScript)\n") == 0,
+        "P1-5(c): setup OnEntityWake/OnEntitySleep intercept test entities");
+    {
+      uint8_t ent_run[0x240], ent_skip[0x240];
+      int ents_v, ew_v, es_v, saw_b, skipped;
+      memset(ent_run, 0, sizeof(ent_run));
+      memset(ent_skip, 0, sizeof(ent_skip));
+      *(void **)(ent_run + 0xc8) = sim;  *(uint32_t *)(ent_run + 0x08) = 3004u;
+      *(void **)(ent_skip + 0xc8) = sim; *(uint32_t *)(ent_skip + 0x08) = 3005u;
+
+      /* Skipped wake/sleep leaves batch hot (zero invalidations) */
+      ents_v = 1; ew_v = 1; es_v = 1; saw_b = -1;
+      skipped = sj_opt_ut_call_ent_intercept_in_batch(ent_skip, 0, r3_mock_ent_lua_cb,
+                                                      &ents_v, &ew_v, &es_v, &saw_b);
+      CHECK(skipped == 1 && ents_v == 1 && ew_v == 1 && es_v == 1 && saw_b == -1,
+            "P1-5(c): skipped OnEntityWake leaves batch untouched");
+      skipped = sj_opt_ut_call_ent_intercept_in_batch(ent_skip, 1, r3_mock_ent_lua_cb,
+                                                      &ents_v, &ew_v, &es_v, &saw_b);
+      CHECK(skipped == 1 && ents_v == 1 && ew_v == 1 && es_v == 1 && saw_b == -1,
+            "P1-5(c): skipped OnEntitySleep leaves batch untouched");
+
+      /* Non-skipped OnEntityWake: suspends batch during Lua, nested B->mutate->C sees mutation */
+      memset(&g_r3_nested, 0, sizeof(g_r3_nested));
+      g_r3_nested.L = L;
+      g_r3_nested.class_idx_fn = class_idx_fn;
+      g_r3_nested.saw_batch_active_in_lua = -1;
+      ents_v = 1; ew_v = 1; es_v = 1; saw_b = -1;
+      skipped = sj_opt_ut_call_ent_intercept_in_batch(ent_run, 0, r3_mock_ent_lua_cb,
+                                                      &ents_v, &ew_v, &es_v, &saw_b);
+      CHECK(skipped == 0 && saw_b == 0 && g_r3_nested.saw_batch_active_in_lua == 0 &&
+            g_r3_nested.b_skip_rc == 1 && g_r3_nested.c_skip_rc == 0 &&
+            ents_v == 0 && ew_v == 0 && es_v == 0,
+            "P1-5(c): non-skipped OnEntityWake suspends batch during Lua, catches B->mutate->C, and invalidates on return");
+
+      /* Reset MT_R3_ENT and test non-skipped OnEntitySleep */
+      CHECK(luaL_dostring(L, "MT_R3_ENT.OnEntityWake = nil; MT_R3_ENT.OnEntitySleep = nil") == 0,
+            "P1-5(c): reset MT_R3_ENT");
+      memset(&g_r3_nested, 0, sizeof(g_r3_nested));
+      g_r3_nested.L = L;
+      g_r3_nested.class_idx_fn = class_idx_fn;
+      g_r3_nested.saw_batch_active_in_lua = -1;
+      ents_v = 1; ew_v = 1; es_v = 1; saw_b = -1;
+      skipped = sj_opt_ut_call_ent_intercept_in_batch(ent_run, 1, r3_mock_ent_lua_cb,
+                                                      &ents_v, &ew_v, &es_v, &saw_b);
+      CHECK(skipped == 0 && saw_b == 0 && g_r3_nested.saw_batch_active_in_lua == 0 &&
+            g_r3_nested.b_skip_rc == 1 && g_r3_nested.c_skip_rc == 0 &&
+            ents_v == 0 && ew_v == 0 && es_v == 0,
+            "P1-5(c): non-skipped OnEntitySleep suspends batch during Lua, catches B->mutate->C, and invalidates on return");
+    }
+
+    /* --- P1-6 + P2-13: Raw lookups never invoke __index metamethods on _G, inst, or mt --- */
+    {
+      int ents_idx, ew_v = 0, ew_rc = 0, es_v = 0, es_rc = 0;
+      lua_pushcfunction(L, r3_counting_index_mm);
+      lua_setglobal(L, "R3_THROW_MM");
+      CHECK(luaL_dostring(L,
+          "MT_THROW = { __index = R3_THROW_MM }\n"
+          "Ents[3010] = setmetatable({}, MT_THROW)\n" /* no raw components */
+          "COMP_MT_META = {}\n"
+          "setmetatable(COMP_MT_META, MT_THROW)\n" /* no raw __index on comp mt */
+          "Ents[3011] = { components = { c = setmetatable({}, COMP_MT_META) } }\n") == 0,
+          "P1-6: setup metamethod traps on inst and component metatable");
+
+      lua_getglobal(L, "Ents");
+      ents_idx = lua_gettop(L);
+      g_r3_mm_calls = 0;
+      CHECK(sj_opt_ut_pw_discover_class_index(L, ents_idx, 3010u) == 0 && g_r3_mm_calls == 0,
+            "P1-6: sj_pw_discover_class_index uses rawget on inst.components (0 metamethod calls)");
+      CHECK(sj_opt_ut_pw_discover_class_index(L, ents_idx, 3011u) == 0 && g_r3_mm_calls == 0,
+            "P1-6: sj_pw_discover_class_index uses rawget on mt.__index (0 metamethod calls)");
+      lua_pop(L, 1);
+
+      /* Attach throwing __index to _G while raw _G.Ents / OnEntityWake / OnEntitySleep are nil */
+      CHECK(luaL_dostring(L,
+          "R3_SAVED_ENTS = Ents; rawset(_G, 'Ents', nil)\n"
+          "R3_SAVED_OEW = OnEntityWake; rawset(_G, 'OnEntityWake', nil)\n"
+          "R3_SAVED_OES = OnEntitySleep; rawset(_G, 'OnEntitySleep', nil)\n"
+          "setmetatable(_G, MT_THROW)\n") == 0,
+          "P1-6: install throwing _G.__index with nil raw globals");
+      g_r3_mm_calls = 0;
+      CHECK(sj_opt_ut_flush_push_ents(L) == 0 && g_r3_mm_calls == 0,
+            "P1-6: sj_flush_push_ents uses rawget on _G.Ents (0 metamethod calls)");
+      CHECK(sj_opt_ut_try_skip_on_entity_wake(sim, 3005u, 0, &ew_v, &ew_rc) == 0 && g_r3_mm_calls == 0,
+            "P1-6/P2-13: sj_verify_stock_entity_wake uses rawget on _G (0 metamethod calls)");
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 3005u, 0, &es_v, &es_rc) == 0 && g_r3_mm_calls == 0,
+            "P1-6/P2-13: sj_verify_stock_entity_sleep uses rawget on _G (0 metamethod calls)");
+
+      CHECK(luaL_dostring(L,
+          "setmetatable(_G, nil)\n"
+          "Ents = R3_SAVED_ENTS; R3_SAVED_ENTS = nil\n"
+          "OnEntityWake = R3_SAVED_OEW; R3_SAVED_OEW = nil\n"
+          "OnEntitySleep = R3_SAVED_OES; R3_SAVED_OES = nil\n") == 0,
+          "P1-6: restore _G");
+    }
+
+    /* --- P1-7: Redirected EntityScript.__index & parent metatable __index rejected --- */
+    {
+      int ew_v = 0, ew_rc = 0, es_v = 0, es_rc = 0;
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+      /* Baseline: stock EntityScript skips cleanly */
+      CHECK(sj_opt_ut_try_skip_on_entity_wake(sim, 3005u, 1, &ew_v, &ew_rc) == 1 && ew_v == 1,
+            "P1-7: baseline stock EntityScript skips OnEntityWake");
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 3005u, 1, &es_v, &es_rc) == 1 && es_v == 1,
+            "P1-7: baseline stock EntityScript skips OnEntitySleep");
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 3005u, 0, NULL, NULL) == 1,
+            "P1-7: baseline out-of-batch OnEntitySleep skips");
+
+      /* (1) Mod redirects EntityScript.__index = proxy table with OnEntityWake/Sleep */
+      CHECK(luaL_dostring(L,
+          "EntityScript.__index = setmetatable({ OnEntityWake = function() end, OnEntitySleep = function() end }, { __index = EntityScript })\n") == 0,
+          "P1-7: redirect EntityScript.__index");
+      /* Out-of-batch fast check MUST reject immediately without invalidation! */
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 3005u, 0, NULL, NULL) == 0,
+            "P1-7: out-of-batch OnEntitySleep rejects redirected EntityScript.__index");
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+      ew_v = 0; ew_rc = 0; es_v = 0; es_rc = 0;
+      CHECK(sj_opt_ut_try_skip_on_entity_wake(sim, 3005u, 1, &ew_v, &ew_rc) == 0,
+            "P1-7: OnEntityWake rejects redirected EntityScript.__index");
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 3005u, 1, &es_v, &es_rc) == 0,
+            "P1-7: OnEntitySleep rejects redirected EntityScript.__index");
+
+      /* (2) Mod restores EntityScript.__index = EntityScript, adds parent metatable __index */
+      CHECK(luaL_dostring(L,
+          "EntityScript.__index = EntityScript\n"
+          "setmetatable(EntityScript, { __call = function() end, __index = { OnEntityWake = function() end, OnEntitySleep = function() end } })\n") == 0,
+          "P1-7: attach parent metatable __index to EntityScript");
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+      ew_v = 0; ew_rc = 0; es_v = 0; es_rc = 0;
+      CHECK(sj_opt_ut_try_skip_on_entity_wake(sim, 3005u, 1, &ew_v, &ew_rc) == 0,
+            "P1-7: OnEntityWake rejects EntityScript parent metatable __index");
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 3005u, 1, &es_v, &es_rc) == 0,
+            "P1-7: OnEntitySleep rejects EntityScript parent metatable __index");
+
+      /* Restore stock EntityScript -> recovers cleanly */
+      CHECK(luaL_dostring(L, "setmetatable(EntityScript, { __call = function() end })") == 0,
+            "P1-7: restore stock EntityScript metatable");
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+      ew_v = 0; ew_rc = 0; es_v = 0; es_rc = 0;
+      CHECK(sj_opt_ut_try_skip_on_entity_wake(sim, 3005u, 1, &ew_v, &ew_rc) == 1 &&
+            sj_opt_ut_try_skip_on_entity_sleep(sim, 3005u, 1, &es_v, &es_rc) == 1,
+            "P1-7: stock EntityScript recovers cleanly after restore");
+    }
+
+    /* --- P2-14: Class(props) metatable with raw __metatable rejected cleanly --- */
+    CHECK(luaL_dostring(L,
+        "MT_PROP_HID = { __index = ClassIndex, __metatable = { OnPhysicsWake = function() end, OnEntityWake = function() end } }\n"
+        "C_PROP_HID = setmetatable({ _ = {} }, MT_PROP_HID)\n"
+        "Ents[3020] = { components = { h = C_PROP_HID } }\n") == 0,
+        "P2-14: setup Class(props) component with __metatable");
+    sj_opt_ut_pw_ro_setup(L, ents_t, stock_pw_fn, class_idx_fn);
+    {
+      const GCtab *c_hid;
+      uint8_t st = 0u;
+      int ents_idx, cidx_idx;
+      lua_getglobal(L, "C_PROP_HID"); c_hid = tabV(L->top - 1); lua_pop(L, 1);
+      CHECK(sj_opt_ut_pw_ro_comp_safe_cached(c_hid, 0) == 0 &&
+            sj_opt_ut_pw_ro_comp_safe_cached(c_hid, 1) == 0,
+            "P2-14: Linux PW RO rejects Class(props) with raw __metatable");
+      CHECK(sj_opt_ut_wk_check_comp_ew(L, c_hid, class_idx_fn, 1, &st) == 0 && st == 2u,
+            "P2-14: Linux WK rejects Class(props) with raw __metatable as UNSAFE(2)");
+      lua_getglobal(L, "Ents");       ents_idx = lua_gettop(L);
+      lua_getglobal(L, "ClassIndex"); cidx_idx = lua_gettop(L);
+      CHECK(sj_opt_ut_pw_check_components_cached(L, ents_idx, 3020u, cidx_idx, 0, 0) == 0,
+            "P2-14: legacy PW rejects Class(props) with raw __metatable");
+      lua_pop(L, 2);
+    }
+
+    sj_opt_ut_pw_ro_setup(NULL, NULL, NULL, NULL);
+    sj_dst_opt_on_lua_close(L);
+    lua_close(L);
+  }
+}
+
 int main(void)
 {
   test_retire_phys_waker_linux();
@@ -1329,6 +1750,7 @@ int main(void)
   test_wave12_starvejit_2r_and_setpos_linux();
   test_wave15_p0_and_soundness_linux();
   test_round2_track2a_linux();
+  test_round3_dst_engine_linux();
   if (g_fail) {
     fprintf(stderr, "FAILED: %d assertion(s)\n", g_fail);
     return 1;

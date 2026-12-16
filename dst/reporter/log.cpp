@@ -237,8 +237,12 @@ string FoldedLog::render(size_t limit) const
     string text = header + recent;
     if (limit && text.size()>limit) {
         size_t start = text.size()-limit;
-        auto nl = text.find('\n', start);
-        text.erase(0, nl == string::npos || nl+1==text.size() ? start : nl+1);
+        if (start > 0 && text[start - 1] == '\n') {
+            text.erase(0, start);
+        } else {
+            auto nl = text.find('\n', start);
+            text.erase(0, nl == string::npos || nl+1==text.size() ? start : nl+1);
+        }
     }
     return text;
 }
@@ -360,6 +364,14 @@ static bool location(string_view &text, Frame &frame, bool traceback,
         frame.file = text.substr(1,len-1);
         text.remove_prefix(len);
         if (text.substr(0,4) == " in ") return true;
+    } else if (traceback && text.substr(0,4) == "[C]:") {
+        frame.file = "[C]";
+        text.remove_prefix(3);
+        return true;
+    } else if (traceback && text.substr(0,12) == "(tail call):") {
+        frame.file = "(tail call)";
+        text.remove_prefix(11);
+        return true;
     } else {
         auto end = text.find(".lua:");
         if (end != string_view::npos) end += 4;
@@ -432,11 +444,20 @@ static bool parse_lua_error_header(string_view body, Frame &frame, string &msg,
             }
         }
     }
+    const bool indented = !body.empty() && (body.front() == ' ' || body.front() == '\t');
     if (!location(body, frame, false, from_string) || body.empty() || body.front() != ':') return false;
     body.remove_prefix(1);
     if (!body.empty() && body.front() == ' ') body.remove_prefix(1);
     while (!body.empty() && (body.back() == ' ' || body.back() == '\t' || body.back() == '\r'))
         body.remove_suffix(1);
+    auto desc = body;
+    while (!desc.empty() && (desc.front() == ' ' || desc.front() == '\t')) desc.remove_prefix(1);
+    if ((indented && desc.substr(0, 3) == "in ") ||
+        desc.substr(0, 12) == "in function " ||
+        desc == "in main chunk" ||
+        desc == "in ?" ||
+        desc.substr(0, 4) == "in (")
+        return false;
     msg = body;
     if (msg.empty()) return false;
     if (wrapped_error) *wrapped_error = wrapped;
@@ -450,6 +471,13 @@ static bool parse_traceback_frame(string_view body, Frame &frame)
     if (body.front() == ':') body.remove_prefix(1);
     string desc = trim(string(body));
     if (desc.empty()) return true;
+    if (desc == "?" && (frame.file == "(tail call)" || frame.file == "[C]")) {
+        if (frame.file == "(tail call)") {
+            frame.scope = "tail call";
+            frame.function = "(tail call)";
+        }
+        return true;
+    }
     if (desc.compare(0,3,"in ")) return false;
     desc = trim(desc.substr(3));
     if (!desc.empty() && desc.front() == '(') {
@@ -560,14 +588,41 @@ void Diagnostics::parse(const string &line)
         crsm_stamp.clear();
     }
 
+    const bool plain_trace = (tbody == "stack traceback:");
+
     // Ignore multiline embedded debug.traceback() printed inside stacktrace.lua's
     // own "inCaseOfPanic = ..." local variable so one traceback never splits into two.
     if (collecting && !stamped && in_panic_var) {
         if (body.find("LUA ERROR stack traceback:") == 0 ||
+            plain_trace ||
             (!body.empty() && body[0] == '\t')) {
             return;
         }
         in_panic_var = false;
+    }
+
+    // Handle plain Lua 5.1 "stack traceback:" explicitly: attach to an active
+    // error header, or suppress standalone diagnostic print(debug.traceback())
+    // blocks so indented frames never turn into fake LuaErrors.
+    if (plain_trace) {
+        if (stamped && collecting) finish_trace();
+        if (collecting) return;
+        if (header_pending && (!stamped || header_stamp.empty() || header_stamp == stamp)) {
+            collecting = true;
+            first_frame_seen = false;
+            speculative_message = false;
+            in_panic_var = false;
+            header_pending = false;
+            header_stamp.clear();
+            header_from_string = false;
+            header_wrapped = false;
+            return;
+        }
+        if (header_pending) finish_trace();
+        prev_stamped_body.clear();
+        prev_stamp.clear();
+        prev_was_lifecycle = true;
+        return;
     }
 
     if (body.find("LUA ERROR stack traceback:") == 0) {
@@ -633,6 +688,28 @@ void Diagnostics::parse(const string &line)
             }
             speculative_message = false;
             return;
+        }
+        // If a genuine new non-indented unstamped error header arrives after we
+        // already saw traceback frames, commit the finished trace and start the
+        // new header instead of silently dropping it.
+        if (first_frame_seen && !body.empty() && body[0] != ' ' && body[0] != '\t') {
+            string msg;
+            bool from_str = false;
+            bool wrapped = false;
+            if (parse_lua_error_header(body, f, msg, &from_str, &wrapped)) {
+                finish_trace();
+                current = {};
+                current.message = move(msg);
+                current.frames.push_back(move(f));
+                header_pending = true;
+                header_stamp.clear();
+                header_from_string = from_str;
+                header_wrapped = wrapped;
+                prev_was_lifecycle = false;
+                prev_stamped_body.clear();
+                prev_stamp.clear();
+                return;
+            }
         }
         return;
     }

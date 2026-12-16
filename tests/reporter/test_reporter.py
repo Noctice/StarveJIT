@@ -1088,6 +1088,66 @@ scripts/widgets/widget.lua:364 in (method) Kill (Lua) <352-375>
             "unexpected [(KU_abc12345) PlayerName] ReceiveRemoteExecute(bar())",
         )
 
+    def test_plain_debug_traceback_and_unstamped_header_in_collecting(self):
+        # P1-3: Ordinary print(debug.traceback()) with 8 Lua 5.1 stack frames
+        # MUST produce 0 LuaErrors (never spam Sentry or burn quota).
+        diag_tb = (
+            "[00:01:20]: stack traceback:\n"
+            "\tscripts/foo.lua:42: in function 'update'\n"
+            '\t[string "../mods/mod_a/main.lua"]:18: in function \'tick\'\n'
+            "\t[C]: in function 'xpcall'\n"
+            "\t(tail call): ?\n"
+            "\tscripts/bar.lua:99: in function <scripts/bar.lua:80>\n"
+            "\tscripts/baz.lua:12: in ?\n"
+            "\tscripts/util.lua:50: in (local) helper (Lua)\n"
+            "\tscripts/main.lua:10: in main chunk\n"
+        )
+        self.assertEqual(self.run_case(body=diag_tb), [])
+
+        # Diagnostic print(debug.traceback("note")) and stamped per-line frames -> 0 LuaErrors.
+        diag_note_tb = (
+            "[00:01:20]: diagnostic trace note\n"
+            "stack traceback:\n"
+            "\tscripts/foo.lua:42: in function 'update'\n"
+            "\tscripts/main.lua:10: in main chunk\n"
+            "[00:01:21]: stack traceback:\n"
+            "[00:01:21]: \tscripts/foo.lua:42: in function 'update'\n"
+            "[00:01:21]: scripts/main.lua:10: in main chunk\n"
+        )
+        self.assertEqual(self.run_case(body=diag_note_tb), [])
+
+        # Genuine error header followed by plain "stack traceback:" -> 1 LuaError with full traceback.
+        real_plain_tb = (
+            '[00:01:22]: [string "../mods/mymod/modmain.lua"]:42: attempt to index a nil value\n'
+            "stack traceback:\n"
+            "\t../mods/mymod/modmain.lua:42: in function 'broken'\n"
+            "\t[C]: in function 'xpcall'\n"
+            "\tscripts/main.lua:10: in main chunk\n"
+        )
+        e_real, _ = self.single("LuaError", body=real_plain_tb)
+        ex_real = e_real["exception"]["values"][0]
+        self.assertEqual(ex_real["value"], "attempt to index a nil value")
+        frames_real = [f["filename"] for f in ex_real["stacktrace"]["frames"]]
+        self.assertEqual(frames_real, ["scripts/main.lua", "[C]", "../mods/mymod/modmain.lua"])
+        self.assertEqual(ex_real["stacktrace"]["frames"][-1]["function"], "broken")
+
+        # P2-9: A genuine non-indented unstamped error header arriving right after
+        # traceback frames while collecting MUST commit the prior trace and capture the new error.
+        back_to_back = (
+            '[00:02:00]: [string "../mods/mod_a/a.lua"]:10: first trace error\n'
+            "LUA ERROR stack traceback:\n"
+            "../mods/mod_a/a.lua:10 in (local) fn_a (Lua) <8-14>\n"
+            '[string "../mods/mod_b/b.lua"]:20: second unstamped error\n'
+            "LUA ERROR stack traceback:\n"
+            "../mods/mod_b/b.lua:20 in (local) fn_b (Lua) <18-24>\n"
+        )
+        ev_b2b = self.run_case(body=back_to_back)
+        self.assertEqual(len(ev_b2b), 2)
+        self.assertEqual(
+            [ev["exception"]["values"][0]["value"] for ev, _ in ev_b2b],
+            ["first trace error", "second unstamped error"],
+        )
+
     def test_dev_sentry_dsn_precedence(self):
         # B11: In development mode, an explicit non-empty SENTRY_DSN MUST take
         # precedence over a staged dsn.txt alongside the reporter executable.
@@ -1419,6 +1479,23 @@ scripts/widgets/widget.lua:364 in (method) Kill (Lua) <352-375>
                 self.assertTrue(e["exception"]["values"][0]["stacktrace"]["frames"])
                 self.assertEqual(e["debug_meta"]["images"][0]["code_file"].lower(),"sjreportfixture.exe")
         self.assertEqual(self.run_case(during=lambda:os.utime(self.cwd/"donotstarvetogether_client.dmp")),[])
+
+    @unittest.skipUnless(WINDOWS, "Windows pre-exit dump wait")
+    def test_win64_dump_written_waits_for_exit(self):
+        # P1-4: When ".dmp written" is logged while the crashing process stays alive
+        # past the grace window before flushing/exiting, the reporter MUST wait for
+        # exit instead of prematurely emitting a bare "DST crash dump" event.
+        marker = "[00:00:06]: donotstarvetogether_client.dmp written\n"
+        e_dmp, files_dmp = self.single("NativeCrash", "av", body=marker, later="")
+        self.assertEqual(e_dmp["tags"]["minidump"], "attached")
+        self.assertEqual(files_dmp["dst.dmp"], (self.cwd / "donotstarvetogether_client.dmp").read_bytes())
+        self.assertIn("0xc0000005", e_dmp["message"])
+
+        e_veh, files_veh = self.single("NativeCrash", "nodump", body=marker, later="")
+        self.assertNotIn("dst.dmp", files_veh)
+        ex_veh = e_veh["exception"]["values"][0]
+        self.assertEqual(ex_veh["value"], "0xc0000005")
+        self.assertEqual(ex_veh["stacktrace"]["frames"][-1]["package"].lower(), "sjreportfixture.exe")
 
     @unittest.skipUnless(WINDOWS,"Windows crash telemetry and proxy scan")
     def test_win64_crash_telemetry_and_jit_live_dump(self):

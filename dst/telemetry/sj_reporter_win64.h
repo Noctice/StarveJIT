@@ -28,24 +28,27 @@ static wchar_t g_sj_telem_path[MAX_PATH + 64] = {0};
 typedef struct SJActiveLuaSlot {
   SRWLOCK lock;
   lua_State *L;
+  DWORD owner_tid;
 } SJActiveLuaSlot;
 
 static SJActiveLuaSlot g_sj_active_states[SJ_MAX_ACTIVE_LUA_STATES] = {
-  { SRWLOCK_INIT, NULL }, { SRWLOCK_INIT, NULL },
-  { SRWLOCK_INIT, NULL }, { SRWLOCK_INIT, NULL },
-  { SRWLOCK_INIT, NULL }, { SRWLOCK_INIT, NULL },
-  { SRWLOCK_INIT, NULL }, { SRWLOCK_INIT, NULL }
+  { SRWLOCK_INIT, NULL, 0 }, { SRWLOCK_INIT, NULL, 0 },
+  { SRWLOCK_INIT, NULL, 0 }, { SRWLOCK_INIT, NULL, 0 },
+  { SRWLOCK_INIT, NULL, 0 }, { SRWLOCK_INIT, NULL, 0 },
+  { SRWLOCK_INIT, NULL, 0 }, { SRWLOCK_INIT, NULL, 0 }
 };
 static volatile LONG g_sj_active_cursor = 0;
 
 static void sj_telemetry_set_lua_state_win64(lua_State *L)
 {
   int i;
+  DWORD tid;
   if (!L) return;
+  tid = GetCurrentThreadId();
   for (i = 0; i < SJ_MAX_ACTIVE_LUA_STATES; i++) {
     int found;
     AcquireSRWLockShared(&g_sj_active_states[i].lock);
-    found = (g_sj_active_states[i].L == L);
+    found = (g_sj_active_states[i].L == L && g_sj_active_states[i].owner_tid == tid);
     ReleaseSRWLockShared(&g_sj_active_states[i].lock);
     if (found) return;
   }
@@ -54,6 +57,7 @@ static void sj_telemetry_set_lua_state_win64(lua_State *L)
     AcquireSRWLockExclusive(&g_sj_active_states[i].lock);
     if (g_sj_active_states[i].L == NULL || g_sj_active_states[i].L == L) {
       g_sj_active_states[i].L = L;
+      g_sj_active_states[i].owner_tid = tid;
       placed = 1;
     }
     ReleaseSRWLockExclusive(&g_sj_active_states[i].lock);
@@ -63,6 +67,7 @@ static void sj_telemetry_set_lua_state_win64(lua_State *L)
     LONG idx = (InterlockedIncrement(&g_sj_active_cursor) - 1) & (SJ_MAX_ACTIVE_LUA_STATES - 1);
     AcquireSRWLockExclusive(&g_sj_active_states[idx].lock);
     g_sj_active_states[idx].L = L;
+    g_sj_active_states[idx].owner_tid = tid;
     ReleaseSRWLockExclusive(&g_sj_active_states[idx].lock);
   }
 }
@@ -73,8 +78,10 @@ static void sj_telemetry_clear_lua_state_win64(lua_State *L)
   if (!L) return;
   for (i = 0; i < SJ_MAX_ACTIVE_LUA_STATES; i++) {
     AcquireSRWLockExclusive(&g_sj_active_states[i].lock);
-    if (g_sj_active_states[i].L == L)
+    if (g_sj_active_states[i].L == L) {
       g_sj_active_states[i].L = NULL;
+      g_sj_active_states[i].owner_tid = 0;
+    }
     ReleaseSRWLockExclusive(&g_sj_active_states[i].lock);
   }
 }
@@ -83,6 +90,7 @@ static void sj_telemetry_clear_lua_state_win64(lua_State *L)
 static uint32_t sj_win64_trace_lookup(uint64_t pc, char *loc, size_t loc_sz)
 {
   int i;
+  DWORD cur_tid = GetCurrentThreadId();
   for (i = 0; i < SJ_MAX_ACTIVE_LUA_STATES; i++) {
     SJActiveLuaSlot *slot = &g_sj_active_states[i];
     lua_State *L;
@@ -90,7 +98,7 @@ static uint32_t sj_win64_trace_lookup(uint64_t pc, char *loc, size_t loc_sz)
     int found = 0;
     if (!TryAcquireSRWLockShared(&slot->lock))
       continue;
-    L = slot->L;
+    L = (slot->owner_tid == cur_tid) ? slot->L : NULL;
     if (L)
       found = luaSJ_find_trace_by_pc(L, (uintptr_t)pc, &traceno, loc, loc_sz);
     ReleaseSRWLockShared(&slot->lock);
@@ -323,17 +331,30 @@ static int sj_resolve_storage_root_w(const wchar_t *storage, wchar_t *out, size_
     return n > 0 && (size_t)n < out_cap;
   }
 
-  for (const wchar_t *p = storage; *p; p++) {
-    wchar_t ch = (*p == L'/') ? L'\\' : *p;
-    if (ch == L'"') return 0;
-    if (ch == L'\\' && i > 0 && out[i - 1] == L'\\' && !(i == 1 && out[0] == L'\\'))
-      continue;
-    if (i + 1 >= out_cap) return 0;
-    out[i++] = ch;
+  {
+    wchar_t norm[1024];
+    size_t ncap = sizeof(norm) / sizeof(norm[0]);
+    for (const wchar_t *p = storage; *p; p++) {
+      wchar_t ch = (*p == L'/') ? L'\\' : *p;
+      if (ch == L'"') return 0;
+      if (ch == L'\\' && i > 0 && norm[i - 1] == L'\\' && !(i == 1 && norm[0] == L'\\'))
+        continue;
+      if (i + 1 >= ncap) return 0;
+      norm[i++] = ch;
+    }
+    norm[i] = 0;
+    if (!i) return 0;
+    {
+      /* Resolve relative -persistent_storage_root against DST's current working
+       * directory before launching StarveJITReporter.exe with StarveJIT cwd. */
+      DWORD full_n = GetFullPathNameW(norm, (DWORD)out_cap, out, NULL);
+      if (full_n == 0 || full_n >= (DWORD)out_cap || wcschr(out, L'"')) return 0;
+      i = (size_t)full_n;
+      while (i > 0 && out[i - 1] == L'\\') i--;
+      out[i] = 0;
+      return i > 0;
+    }
   }
-  while (i > 0 && out[i - 1] == L'\\') i--;
-  out[i] = 0;
-  return i > 0;
 }
 
 static void sj_report_start(int client, int jit, int own_alloc, int auto_gc,

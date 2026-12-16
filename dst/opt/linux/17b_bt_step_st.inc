@@ -868,6 +868,7 @@ static int install_opt_wake_pace(int budget)
 
   g_orig_em_wall_update = (em_wall_update_fn)orig_wall;
   g_wake_branch_hooked = 1;
+  g_sleep_branch_hooked = 1;
   return 1;
 }
 

@@ -141,6 +141,13 @@ void Process::snapshot(Diagnostics &s) const
 #endif
     ) {
         t.crash_recorded = true;
+        if (!consistent && t.ranges.empty() && snap.num_ranges <= SJ_TELEMETRY_MAX_RANGES) {
+            t.ranges.reserve(snap.num_ranges);
+            for (uint32_t i = 0; i < snap.num_ranges; ++i) {
+                if (snap.ranges[i].base && snap.ranges[i].size)
+                    t.ranges.push_back(snap.ranges[i]);
+            }
+        }
         COPY(crash_signal); COPY(crash_si_code); COPY(crash_fault_addr);
         COPY(crash_rip); COPY(crash_rsp); COPY(crash_rbp);
         t.crash_bt.assign(snap.crash_bt, snap.crash_bt + min(snap.crash_bt_len, SJ_TELEMETRY_MAX_BT));
@@ -287,7 +294,6 @@ static int monitor(Process &process, const fs::path &telemetry)
         if (exited || s.dump_written || !s.assertion.empty() || s.telemetry.crash_recorded) {
             if (!terminal_since) terminal_since = now;
             if (!exited && now-terminal_since < grace) continue;
-            s.finish_trace();
             uint32_t code = process.exit_code();
 #ifdef SJ_TEST_FIXTURES
             if (exited && code == 1u) {
@@ -298,6 +304,16 @@ static int monitor(Process &process, const fs::path &telemetry)
             if (code) s.exit_code = hexadecimal(code,8);
             process.diagnose(s, false, exited);
             auto &site = s.native;
+#ifdef _WIN32
+            if (!exited && s.assertion.empty() &&
+                (s.dump_written || s.telemetry.crash_recorded) &&
+                site.dump.empty() && site.status != "too-large" &&
+                now - terminal_since < (process.fixture ? 4000u : 30000u)) {
+                site = {};
+                continue;
+            }
+#endif
+            s.finish_trace();
             if (!s.assertion.empty()) {
                 string key = s.assertion_site == "unknown" ? normalize_for_fingerprint(s.assertion) : s.assertion_site;
                 if (!s.last_asset.empty()) key += " " + s.last_asset;

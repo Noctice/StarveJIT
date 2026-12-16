@@ -411,11 +411,11 @@ do
   ]]))()
   for i = 1, 300 do assert(neg_goto2() == 105) end
 
-  -- B4.3: PROTO_UV_IMMUTABLE with pre-existing open upvalue (floater/useshield pattern)
-  -- Single-closure loop captures x (interpreter warmup opens L->openupval for x before
-  -- trace recording starts, exercising rec_fnew's preexist branch with 0 aborts), while
-  -- sibling multi-closure capture (VSTACK_UV_CAPM) preserves shared upvalue identity under
-  -- debug.setupvalue (VM P1-4).
+  -- B4.3: Loop-safe PROTO_UV_PRECLOSE vs shared outer/sibling GCupval identity:
+  -- Per-iteration immutable loop-body local (with pre-existing lower open upvalue on y)
+  -- retains PROTO_UV_PRECLOSE and compiles with 0 aborts, while outer locals surviving
+  -- across loop iterations (Carbon HD-6) and sibling multi-closure captures (VSTACK_UV_CAPM,
+  -- VM P1-4) preserve shared GCupval identity under debug.setupvalue.
   do
     local run_preexist = assert(loadstring([[
       return function(jit_on, prof)
@@ -425,7 +425,8 @@ do
         if jit_on and prof then prof.start({ sample_us = 0, alloc_bytes = 0 }) end
         local acc = 0
         for i = 1, 1500 do
-          local g = function() return x end
+          local xi = x
+          local g = function() return xi end
           acc = acc + g()
         end
         assert(acc == 1500 * 7)
@@ -433,9 +434,24 @@ do
           local sum = prof.summary()
           prof.stop()
           assert(sum.jit.compiles > 0 and sum.jit.aborts == 0,
-            "B4.3 pre-existing open uv on immutable local should have 0 aborts")
+            "B4.3 per-iteration immutable local with open lower uv should have 0 aborts")
         end
         assert(f_open(3) == 3 and f_open(5) == 8)
+
+        -- Outer local surviving across loop iterations (Carbon HD-6): must share GCupval.
+        local ox = 13
+        local first_og, last_og
+        local oacc = 0
+        for i = 1, 200 do
+          local g = function() return ox end
+          if i == 1 then first_og = g end
+          last_og = g
+          oacc = oacc + g()
+        end
+        assert(oacc == 200 * 13 and first_og() == 13 and last_og() == 13)
+        debug.setupvalue(first_og, 1, 77)
+        assert(first_og() == 77 and last_og() == 77,
+          "B4.3/HD-6 outer loop-surviving upvalue must share identity under debug.setupvalue")
 
         -- Sibling multi-closure capture (VSTACK_UV_CAPM): must share GCupval identity.
         local sx = 11

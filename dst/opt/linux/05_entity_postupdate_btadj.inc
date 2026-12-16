@@ -1645,7 +1645,10 @@ static void sj_pw_mt_cache_invalidate_global(void);
 static void sj_flush_batch_invalidate_lua(void);
 static void sj_flush_snapshot_clients_r28(void);
 static int g_phys_wake_skip_installed = 0;
+static int g_wake_branch_hooked = 0;
+static int g_sleep_branch_hooked = 0;
 static uint32_t g_pw_lua_ran_seq = 0u;
+static uint32_t g_ew_es_lua_ran_seq = 0u;
 
 static void sj_em_flush_pending_hook(void *mgr, void *out_spawned)
 {
@@ -1705,6 +1708,8 @@ static void sj_em_flush_pending_hook(void *mgr, void *out_spawned)
   }
   if (g_opt_flush_fast) {
     g_flush_wake_batch = prev_batch;
+    if (__builtin_expect(prev_batch != NULL, 0))
+      sj_flush_batch_invalidate_lua();
   }
 }
 

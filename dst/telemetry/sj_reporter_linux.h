@@ -22,6 +22,7 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -339,6 +340,66 @@ static int sj_find_reporter_bin_linux(char *out, size_t out_sz)
   return 0;
 }
 
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1U << 2)
+#endif
+
+static void sj_cloexec_inherited_fds_linux(int keep_fd)
+{
+  /* Async-signal-safe: runs in forked grandchild of a multithreaded host. */
+#if defined(SYS_close_range)
+  if (syscall(SYS_close_range, 3u, ~0u, CLOSE_RANGE_CLOEXEC) == 0) {
+    if (keep_fd > STDERR_FILENO) fcntl(keep_fd, F_SETFD, 0);
+    return;
+  }
+#endif
+#if defined(SYS_getdents64)
+  {
+    int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+      char buf[4096];
+      for (;;) {
+        long nread = syscall(SYS_getdents64, dfd, buf, sizeof(buf));
+        long pos = 0;
+        if (nread <= 0) break;
+        while (pos < nread) {
+          unsigned short reclen;
+          const char *name;
+          int fd = 0;
+          int valid = 1;
+          /* struct linux_dirent64: d_ino(8), d_off(8), d_reclen(2), d_type(1), d_name[] */
+          memcpy(&reclen, buf + pos + 16, sizeof(reclen));
+          if (reclen < 20 || pos + reclen > nread) break;
+          name = buf + pos + 19;
+          if (name[0] < '0' || name[0] > '9') {
+            valid = 0;
+          } else {
+            for (const char *p = name; *p; ++p) {
+              if (*p < '0' || *p > '9' || fd > 100000000) { valid = 0; break; }
+              fd = fd * 10 + (*p - '0');
+            }
+          }
+          if (valid && fd > STDERR_FILENO && fd != dfd && fd != keep_fd)
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+          pos += reclen;
+        }
+      }
+      close(dfd);
+      if (keep_fd > STDERR_FILENO) fcntl(keep_fd, F_SETFD, 0);
+      return;
+    }
+  }
+#endif
+  {
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
+    for (int fd = STDERR_FILENO + 1; fd < (int)max_fd; ++fd) {
+      if (fd != keep_fd) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    if (keep_fd > STDERR_FILENO) fcntl(keep_fd, F_SETFD, 0);
+  }
+}
+
 static void sj_report_start_linux(int jit, int own_alloc, int auto_gc,
                                   uintptr_t pie_base, uintptr_t tramp_base,
                                   size_t tramp_size, const char *patches)
@@ -383,13 +444,15 @@ static void sj_report_start_linux(int jit, int own_alloc, int auto_gc,
     pid_t p2 = fork();
     if (p2 == 0) {
       int devnull;
-      if (log_fd >= 0) fcntl(log_fd, F_SETFD, 0);
       setsid();
       devnull = open("/dev/null", O_RDWR);
       if (devnull >= 0) {
-        dup2(devnull, STDIN_FILENO);
-        if (devnull > 2) close(devnull);
+        if (devnull != STDIN_FILENO)  dup2(devnull, STDIN_FILENO);
+        if (devnull != STDOUT_FILENO) dup2(devnull, STDOUT_FILENO);
+        if (devnull != STDERR_FILENO) dup2(devnull, STDERR_FILENO);
+        if (devnull > STDERR_FILENO)  close(devnull);
       }
+      sj_cloexec_inherited_fds_linux(log_fd);
       {
         char *argv[8];
         int argc = 0;

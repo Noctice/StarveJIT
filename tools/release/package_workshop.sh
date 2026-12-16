@@ -10,8 +10,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
+VERSION="$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/workshop/modinfo.lua")"
+if [[ -z "$VERSION" ]]; then
+    echo "Error: failed to parse version from $ROOT_DIR/workshop/modinfo.lua" >&2
+    exit 1
+fi
+
 PGO_DIR=""
-OUT_DIR="$ROOT_DIR/dist/workshop/StarveJIT"
+OUT_DIR="$ROOT_DIR/dist/workshop/v${VERSION}/StarveJIT"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -74,7 +80,7 @@ fi
 
 # Bundled Win64 proxy DLL + native Windows & Proton installers
 cp -f "$WIN64_DLL" "$OUT_DIR/bin64/dbghelp.dll"
-version="$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/workshop/modinfo.lua")"
+version="$VERSION"
 stage_reporter "$OUT_DIR/bin64" "$version" win64
 stage_reporter "$OUT_DIR/linux64" "$version" linux
 cp -f "$ROOT_DIR/tools/install.ps1" "$OUT_DIR/install.ps1"

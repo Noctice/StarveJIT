@@ -1901,9 +1901,43 @@ static int sj_ent_is_descendant_of_r28(const void *ent_p, const void *anc)
   return 0;
 }
 
-static int sj_server_sleep_pred_hook(void *pred_ptr, void *ent_ptr)
+static inline void sj_call_em_set_sleeping_r3(void *em, void *ent, uint8_t sleeping)
 {
   typedef void (*em_set_sleep_fn)(void *em, void *ent, uint8_t sleeping);
+  SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+  uint32_t seq0 = g_ew_es_lua_ran_seq;
+  int hooked = sleeping ? g_sleep_branch_hooked : g_wake_branch_hooked;
+  if (__builtin_expect(!hooked, 0)) {
+    sj_flush_batch_invalidate_lua();
+    g_flush_wake_batch = NULL;
+  }
+  ((em_set_sleep_fn)(g_opt_pie + DST_OFF_EM_SET_SLEEPING))(em, ent, sleeping);
+  if (__builtin_expect(!hooked || g_ew_es_lua_ran_seq != seq0, 0)) {
+    g_flush_wake_batch = saved_b;
+    sj_flush_batch_invalidate_lua();
+  }
+}
+
+static inline int sj_call_orig_server_sleep_pred_r3(void *pred_ptr, void *ent_ptr)
+{
+  SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+  uint32_t seq0 = g_ew_es_lua_ran_seq;
+  int hooked = (g_sleep_branch_hooked && g_wake_branch_hooked);
+  int r;
+  if (__builtin_expect(!hooked, 0)) {
+    sj_flush_batch_invalidate_lua();
+    g_flush_wake_batch = NULL;
+  }
+  r = g_orig_server_sleep_pred(pred_ptr, ent_ptr);
+  if (__builtin_expect(!hooked || g_ew_es_lua_ran_seq != seq0, 0)) {
+    g_flush_wake_batch = saved_b;
+    sj_flush_batch_invalidate_lua();
+  }
+  return r;
+}
+
+static int sj_server_sleep_pred_hook(void *pred_ptr, void *ent_ptr)
+{
   typedef void (*net_set_vismask_fn)(void *net, uint8_t flag, uint64_t mask);
   uint8_t *pred = (uint8_t *)pred_ptr;
   uint8_t *ent = (uint8_t *)ent_ptr;
@@ -1913,7 +1947,7 @@ static int sj_server_sleep_pred_hook(void *pred_ptr, void *ent_ptr)
   uint8_t should_sleep = 1u;
 
   if (!g_opt_empu_phase_a_r28 || !pred || !ent)
-    return g_orig_server_sleep_pred(pred_ptr, ent_ptr);
+    return sj_call_orig_server_sleep_pred_r3(pred_ptr, ent_ptr);
   if (!g_flush_client_snap.valid) {
     /* Opt 73C-1: Re-snapshot in ~15ns if a nested callback invalidated the
        snapshot during FlushPendingEntities, instead of bailing to stock 0x2747c0
@@ -1921,14 +1955,14 @@ static int sj_server_sleep_pred_hook(void *pred_ptr, void *ent_ptr)
     if (g_opt_empu_emwu_r30 && !g_flush_client_snap_overflow && g_flush_wake_batch != NULL)
       sj_flush_snapshot_clients_r28();
     if (!g_flush_client_snap.valid)
-      return g_orig_server_sleep_pred(pred_ptr, ent_ptr);
+      return sj_call_orig_server_sleep_pred_r3(pred_ptr, ent_ptr);
   }
 
   em  = *(uint8_t **)(pred + 0x10);
   net = *(uint8_t **)(ent + 0x1b8);
   /* Exact match to 0x2747d8..0x274817: !can_sleep || !in_spatial_hash -> wake & full vis. */
   if (ent[0x1ae] == 0u || ent[0x1b1] == 0u) {
-    ((em_set_sleep_fn)(g_opt_pie + DST_OFF_EM_SET_SLEEPING))(em, ent, 0u);
+    sj_call_em_set_sleeping_r3(em, ent, 0u);
     if (net && *(const uint64_t *)(net + 0x1c0) != 0ULL)
       ((net_set_vismask_fn)(g_opt_pie + DST_OFF_NETCOMP_SET_VISMASK_FN))(net, 0u, UINT64_MAX);
     return 1;
@@ -1952,13 +1986,13 @@ static int sj_server_sleep_pred_hook(void *pred_ptr, void *ent_ptr)
           ent[0x1ac],
           sj_ent_is_descendant_of_r28,
           &awake_mask, &should_sleep))
-    return g_orig_server_sleep_pred(pred_ptr, ent_ptr);
+    return sj_call_orig_server_sleep_pred_r3(pred_ptr, ent_ptr);
 
   if (net && *(const uint64_t *)(net + 0x1c0) != ~awake_mask)
     ((net_set_vismask_fn)(g_opt_pie + DST_OFF_NETCOMP_SET_VISMASK_FN))(net, 0u, awake_mask);
 
   if (pred[0x18] != 0u || should_sleep != ent[0x1ac])
-    ((em_set_sleep_fn)(g_opt_pie + DST_OFF_EM_SET_SLEEPING))(em, ent, should_sleep);
+    sj_call_em_set_sleeping_r3(em, ent, should_sleep);
   return 1;
 }
 
@@ -2107,6 +2141,7 @@ static int         g_pw_str_onpw_ref = LUA_NOREF;
 static int         g_pw_str_comps_ref = LUA_NOREF;
 static int         g_pw_str_index_ref = LUA_NOREF;
 static int         g_pw_str_under_ref = LUA_NOREF;
+static int         g_pw_str_metatable_ref = LUA_NOREF;
 static lua_State  *g_flush_ents_L = NULL;
 static const void *g_flush_ents_ptr = NULL;
 static int         g_flush_ents_ref = LUA_NOREF;
@@ -2128,6 +2163,10 @@ static void sj_pw_ensure_str_refs(lua_State *L)
   if (g_pw_str_under_ref == LUA_NOREF) {
     lua_pushliteral(L, "_");
     g_pw_str_under_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  }
+  if (g_pw_str_metatable_ref == LUA_NOREF) {
+    lua_pushliteral(L, "__metatable");
+    g_pw_str_metatable_ref = luaL_ref(L, LUA_REGISTRYINDEX);
   }
 }
 
@@ -2235,10 +2274,18 @@ static int sj_pw_check_components_cached(lua_State *L, int ents_idx,
             }
           } else if (class_idx != 0 && lua_rawequal(L, -1, class_idx)) {
             lua_pop(L, 1);
-            lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_onpw_ref);
+            lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_metatable_ref);
             lua_rawget(L, mt_idx);
-            st = lua_isnil(L, -1) ? SJ_COMP_MT_PROP : SJ_COMP_MT_UNSAFE;
-            lua_pop(L, 1);
+            if (!lua_isnil(L, -1)) {
+              lua_pop(L, 1);
+              st = SJ_COMP_MT_UNSAFE;
+            } else {
+              lua_pop(L, 1);
+              lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_onpw_ref);
+              lua_rawget(L, mt_idx);
+              st = lua_isnil(L, -1) ? SJ_COMP_MT_PROP : SJ_COMP_MT_UNSAFE;
+              lua_pop(L, 1);
+            }
             if (st == SJ_COMP_MT_PROP && lua_getmetatable(L, mt_idx)) {
               lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_index_ref);
               lua_rawget(L, -2);
@@ -2310,7 +2357,10 @@ static int sj_flush_push_ents(lua_State *L)
     lua_pop(L, 1);
     b->ents_verified = 0;
   }
-  lua_getfield(L, LUA_GLOBALSINDEX, "Ents");
+  /* R3 P1-6: Raw lookup only so _G.__index metamethods never run while
+     callers hold live raw GCtab* pointers (mirrors Win64 05_db_core_leaves.inc). */
+  lua_pushliteral(L, "Ents");
+  lua_rawget(L, LUA_GLOBALSINDEX);
   if (!lua_istable(L, -1)) {
     lua_pop(L, 1);
     if (b && b->L == (void *)L) b->ents_verified = -1;
@@ -2333,8 +2383,12 @@ static int sj_flush_push_ents(lua_State *L)
 
 static void sj_pw_discover_class_index(lua_State *L, int ents_idx, uint32_t guid)
 {
-  int base_top = lua_gettop(L);
+  int base_top;
   int comp_checked = 0;
+
+  if (!lua_checkstack(L, 8))
+    return;
+  base_top = lua_gettop(L);
 
   if (guid <= (uint32_t)INT32_MAX) {
     lua_rawgeti(L, ents_idx, (int)guid);
@@ -2347,7 +2401,9 @@ static void sj_pw_discover_class_index(lua_State *L, int ents_idx, uint32_t guid
     return;
   }
 
-  lua_getfield(L, -1, "components");
+  /* R3 P1-6: Raw lookup only (never invoke metamethods during GCtab* probe). */
+  lua_pushliteral(L, "components");
+  lua_rawget(L, -2);
   if (!lua_istable(L, -1)) {
     lua_settop(L, base_top);
     return;
@@ -2357,7 +2413,8 @@ static void sj_pw_discover_class_index(lua_State *L, int ents_idx, uint32_t guid
   while (comp_checked < 32 && lua_next(L, -2) != 0) {
     comp_checked++;
     if (lua_istable(L, -1) && lua_getmetatable(L, -1)) {
-      lua_getfield(L, -1, "__index");
+      lua_pushliteral(L, "__index");
+      lua_rawget(L, -2);
       if (lua_isfunction(L, -1)) {
         lua_Debug ar;
         memset(&ar, 0, sizeof(ar));
@@ -2443,6 +2500,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
     g_pw_str_comps_ref = LUA_NOREF;
     g_pw_str_index_ref = LUA_NOREF;
     g_pw_str_under_ref = LUA_NOREF;
+    g_pw_str_metatable_ref = LUA_NOREF;
     sj_pw_mt_cache_invalidate_global();
 #ifdef STARVEJIT_HAS_DIRECT_CFUNC
     g_pw_ro_L = NULL;
@@ -2452,6 +2510,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
     g_pw_ro_str_comps = NULL;
     g_pw_ro_str_index = NULL;
     g_pw_ro_str_under = NULL;
+    g_pw_ro_str_metatable = NULL;
     g_pw_ro_stock_fn = NULL;
     g_ps_ro_stock_fn = NULL;
     g_pw_ro_class_idx = NULL;
@@ -2461,6 +2520,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
     g_pw_ro_s_comps_ref = LUA_NOREF;
     g_pw_ro_s_index_ref = LUA_NOREF;
     g_pw_ro_s_under_ref = LUA_NOREF;
+    g_pw_ro_s_metatable_ref = LUA_NOREF;
     memset(g_ps_ro_mt_states, 0, sizeof(g_ps_ro_mt_states));
 #endif
   }
@@ -2472,7 +2532,8 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
     if (b->pw_verified < 0)
       goto run_lua;
     if (b->pw_recheck) {
-      lua_getfield(L, LUA_GLOBALSINDEX, "OnPhysicsWake");
+      lua_pushliteral(L, "OnPhysicsWake");
+      lua_rawget(L, LUA_GLOBALSINDEX);
       {
         const void *fn_ptr = lua_isfunction(L, -1) ? lua_topointer(L, -1) : NULL;
         lua_pop(L, 1);
@@ -2484,7 +2545,8 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
       b->pw_recheck = 0;
     }
   } else {
-    lua_getfield(L, LUA_GLOBALSINDEX, "OnPhysicsWake");
+    lua_pushliteral(L, "OnPhysicsWake");
+    lua_rawget(L, LUA_GLOBALSINDEX);
     if (!lua_isfunction(L, -1)) {
       lua_settop(L, top);
       if (b) { b->L = (void *)L; b->pw_verified = -1; }
@@ -2540,7 +2602,8 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
       g_ps_ro_str_onps = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
       g_ps_ro_s_onps_ref = luaL_ref(L, LUA_REGISTRYINDEX);
       g_ps_ro_stock_fn = NULL;
-      lua_getfield(L, LUA_GLOBALSINDEX, "OnPhysicsSleep");
+      lua_pushliteral(L, "OnPhysicsSleep");
+      lua_rawget(L, LUA_GLOBALSINDEX);
       if (lua_isfunction(L, -1)) {
         const void *ps_fn = lua_topointer(L, -1);
         lua_Debug ar_ps;
@@ -2561,6 +2624,9 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
       lua_pushliteral(L, "_");
       g_pw_ro_str_under = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
       g_pw_ro_s_under_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+      lua_pushliteral(L, "__metatable");
+      g_pw_ro_str_metatable = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
+      g_pw_ro_s_metatable_ref = luaL_ref(L, LUA_REGISTRYINDEX);
       g_pw_ro_ents = ents_t;
       g_pw_ro_stock_fn = g_pw_stock_fn_ptr;
       g_pw_ro_L = L;
@@ -2617,8 +2683,12 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
   if (rc <= 0)
     return 1;
 run_lua:
+  /* R3 P1-5: Invalidate batch AND suspend g_flush_wake_batch BEFORE Lua runs so
+     re-entrant transitions inside OnPhysicsWake never read/populate batch caches;
+     sj_phys_update_active_hook restores saved_b and re-invalidates on return. */
   g_pw_lua_ran_seq++;
   sj_flush_batch_invalidate_lua();
+  g_flush_wake_batch = NULL;
   return 0;
 }
 

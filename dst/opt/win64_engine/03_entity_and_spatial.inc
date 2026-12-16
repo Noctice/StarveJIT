@@ -1076,13 +1076,67 @@ SJ_SRV_API size_t sj_srv_fe_scan_cells_raw(const SjMsvcSpatialCell *cells_beg,
   return total;
 }
 
+static inline int sj_srv_spatial_visit_cell(const SjMsvcSpatialCell *cell,
+                                            int use_sse2_vis,
+                                            SjMsvcPtrVec *results,
+                                            float px, float py, float pz, float r2,
+                                            const uint32_t *must_d, uint32_t must_n,
+                                            const uint32_t *cant_d, uint32_t cant_n,
+                                            const uint32_t *oneof_d, uint32_t oneof_n,
+                                            void *ctx, srv_spatial_vis_fn visitor)
+{
+  /* Zero-copy direct iteration over cell->ents + Opt 8 v4 inline SSE2 tag matcher
+     (eliminates per-cell std::vector copy AND per-entity visitor/HasTag calls). */
+  if (use_sse2_vis) {
+    void **it  = cell->ents.begin;
+    void **end = cell->ents.end;
+    for (; it != end; it++) {
+      void *ent_p = *it;
+      const uint8_t *ent = (const uint8_t *)ent_p;
+      float dx, dy, dz, d2;
+      const SjMsvcTagSet *ets;
+      if (ent[0x20c] != 0u)
+        continue;
+      dx = px - *(const float *)(ent + 0x200);
+      dy = py - *(const float *)(ent + 0x204);
+      dz = pz - *(const float *)(ent + 0x208);
+      d2 = dx * dx + dy * dy + dz * dz;
+      if (!(d2 <= r2))
+        continue;
+      ets = (const SjMsvcTagSet *)(ent + 0x150);
+      if (!sj_srv_find_ent_match_tags_sse2(ets->data, ets->count,
+                                           must_d, must_n,
+                                           cant_d, cant_n,
+                                           oneof_d, oneof_n))
+        continue;
+      if (results->end < results->cap) {
+        *results->end++ = ent_p;
+      } else {
+        g_srv_vec_insert_n(results, results->end, 1u, &ent_p);
+      }
+    }
+    return 1;
+  }
+  {
+    void **it  = cell->ents.begin;
+    void **end = cell->ents.end;
+    for (; it != end; it++) {
+      if (!visitor(ctx, *it))
+        return 0;
+    }
+  }
+  return 1;
+}
+
 static void sj_srv_spatial_query_impl(void *sh, const float *center2,
                                       float radius, void *ctx,
                                       srv_spatial_vis_fn visitor)
 {
   const uint8_t *s = (const uint8_t *)sh;
+  const SjMsvcSpatialCell *cbegin, *cend;
   float cell_sz, cx0, cz0, f_x0, f_z0, f_x1, f_z1;
   int32_t min_cx, min_cz, max_cx, max_cz;
+  uint64_t nx, nz, ncells;
   int skip_circle_test;
   int use_sse2_vis;
   SjMsvcPtrVec *results = NULL;
@@ -1115,6 +1169,10 @@ static void sj_srv_spatial_query_impl(void *sh, const float *center2,
   max_cz = (int32_t)f_z1;
   if (min_cx > max_cx || min_cz > max_cz)
     return;
+  cbegin = *(const SjMsvcSpatialCell *const *)(s + 0x08);
+  cend   = *(const SjMsvcSpatialCell *const *)(s + 0x10);
+  if (!cbegin || cbegin >= cend)
+    return;
   skip_circle_test = (cell_sz > radius * 2.0f);
   use_sse2_vis = (g_srv_vec_insert_n != NULL && ctx != NULL);
 
@@ -1136,10 +1194,36 @@ static void sj_srv_spatial_query_impl(void *sh, const float *center2,
     }
   }
 
+  /* R3 P1-9: Widen spans without signed overflow; when grid box exceeds occupied
+     cells (e.g. radius = 1e6 -> 250B grid slots vs ~200 cells), scan the sorted
+     occupied-cell vector directly in (cx, cz) order. Both nx and nz are <= 2^32-1
+     from the [-2147483520, +2147483520] clamp above, so nx * nz cannot overflow. */
+  nx = (uint64_t)((int64_t)max_cx - (int64_t)min_cx + 1);
+  nz = (uint64_t)((int64_t)max_cz - (int64_t)min_cz + 1);
+  ncells = (uint64_t)(cend - cbegin);
+  if (nx > ncells || nz > ncells || nx * nz > ncells) {
+    const SjMsvcSpatialCell *cell = sj_srv_spatial_lower_bound(cbegin, cend, min_cx, min_cz);
+    for (; cell < cend; cell++) {
+      if (cell->cx > max_cx)
+        break;
+      if (cell->cz < min_cz || cell->cz > max_cz)
+        continue;
+      if (!skip_circle_test) {
+        float x0 = (float)cell->cx * cell_sz;
+        float z0 = (float)cell->cz * cell_sz;
+        if (!g_srv_cell_circle_fn(sh, center2, radius, x0, z0, x0 + cell_sz, z0 + cell_sz))
+          continue;
+      }
+      if (!sj_srv_spatial_visit_cell(cell, use_sse2_vis, results, px, py, pz, r2,
+                                     must_d, must_n, cant_d, cant_n, oneof_d, oneof_n,
+                                     ctx, visitor))
+        return;
+    }
+    return;
+  }
+
   for (ix = min_cx; ix <= max_cx; ix++) {
     for (iz = min_cz; iz <= max_cz; iz++) {
-      const SjMsvcSpatialCell *cbegin;
-      const SjMsvcSpatialCell *cend;
       const SjMsvcSpatialCell *cell;
 
       if (!skip_circle_test) {
@@ -1155,44 +1239,10 @@ static void sj_srv_spatial_query_impl(void *sh, const float *center2,
       if (!cell)
         continue;
 
-      /* Zero-copy direct iteration over cell->ents + Opt 8 v4 inline SSE2 tag matcher
-         (eliminates per-cell std::vector copy AND per-entity visitor/HasTag calls). */
-      if (use_sse2_vis) {
-        void **it  = cell->ents.begin;
-        void **end = cell->ents.end;
-        for (; it != end; it++) {
-          void *ent_p = *it;
-          const uint8_t *ent = (const uint8_t *)ent_p;
-          float dx, dy, dz, d2;
-          const SjMsvcTagSet *ets;
-          if (ent[0x20c] != 0u)
-            continue;
-          dx = px - *(const float *)(ent + 0x200);
-          dy = py - *(const float *)(ent + 0x204);
-          dz = pz - *(const float *)(ent + 0x208);
-          d2 = dx * dx + dy * dy + dz * dz;
-          if (!(d2 <= r2))
-            continue;
-          ets = (const SjMsvcTagSet *)(ent + 0x150);
-          if (!sj_srv_find_ent_match_tags_sse2(ets->data, ets->count,
-                                               must_d, must_n,
-                                               cant_d, cant_n,
-                                               oneof_d, oneof_n))
-            continue;
-          if (results->end < results->cap) {
-            *results->end++ = ent_p;
-          } else {
-            g_srv_vec_insert_n(results, results->end, 1u, &ent_p);
-          }
-        }
-      } else {
-        void **it  = cell->ents.begin;
-        void **end = cell->ents.end;
-        for (; it != end; it++) {
-          if (!visitor(ctx, *it))
-            return;
-        }
-      }
+      if (!sj_srv_spatial_visit_cell(cell, use_sse2_vis, results, px, py, pz, r2,
+                                     must_d, must_n, cant_d, cant_n, oneof_d, oneof_n,
+                                     ctx, visitor))
+        return;
     }
   }
 }
@@ -1301,6 +1351,138 @@ static int sj_srv_fe_parse_tag_tv(const TValue *tv, uint32_t *out, int max_n)
   return cnt;
 }
 
+typedef struct SjSrvFeItemsBuildCtx {
+  const SjSrvFindEntItem *items;
+  size_t                  n;
+  int                     res_ref;
+} SjSrvFeItemsBuildCtx;
+
+typedef struct SjSrvFeGuidsBuildCtx {
+  const uint32_t *guids;
+  size_t          n;
+  int             res_ref;
+} SjSrvFeGuidsBuildCtx;
+
+/* R3 P1-8 + P2-15: Protected cold heap-backed result builder for FindEntities. */
+static int sj_srv_fe_build_items_cpcall(lua_State *L)
+{
+  SjSrvFeItemsBuildCtx *ctx = (SjSrvFeItemsBuildCtx *)lua_touserdata(L, 1);
+  const SjSrvFindEntItem *items = ctx->items;
+  size_t n = ctx->n;
+  global_State *g = G(L);
+  const GCtab *et;
+  int built = 0;
+
+  if (g_srv_lua_cache_g == g && n <= 65536u &&
+      (et = sj_current_plain_ents(L, g_srv_ents_key_ref)) != NULL) {
+    sj_guid_new_result(L, et, (int)n);
+    {
+      GCtab *out_t = tabV(L->top - 1);
+      if (out_t && out_t->asize > (uint32_t)n && !isblack(obj2gco(out_t))) {
+        TValue *arr = tvref(out_t->array);
+        size_t i;
+        for (i = 0u; i < n; i++) {
+          uint32_t guid = items[i].guid;
+          cTValue *value = sj_lj_tab_getu32_fast(et, guid);
+          if (value)
+            arr[i + 1u].u64 = value->u64;
+          else
+            setnilV(&arr[i + 1u]);
+        }
+        built = 1;
+      } else {
+        lua_pop(L, 1);
+      }
+    }
+  }
+  if (!built) {
+    int ents_idx;
+    size_t i;
+    lua_getfield(L, LUA_GLOBALSINDEX, "Ents");
+    ents_idx = lua_gettop(L);
+    if (!lua_istable(L, ents_idx))
+      return luaL_error(L, "global 'Ents' must be a table");
+    lua_createtable(L, (n > (size_t)INT32_MAX) ? INT32_MAX : (int)n, 0);
+    for (i = 0u; i < n; i++) {
+      uint32_t guid = items[i].guid;
+      if (guid <= (uint32_t)INT32_MAX) {
+        lua_rawgeti(L, ents_idx, (int)guid);
+      } else {
+        lua_pushnumber(L, (lua_Number)guid);
+        lua_rawget(L, ents_idx);
+      }
+      lua_rawseti(L, -2, (int)(i + 1u));
+    }
+    lua_remove(L, ents_idx);
+  }
+  ctx->res_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  return 0;
+}
+
+/* R3 P1-8 + P2-16: Cold engine_scan GUID table builder with _G.Ents table guard. */
+static int sj_srv_fe_build_guids_table(lua_State *L, const uint32_t *guids, size_t n)
+{
+  global_State *g = G(L);
+  const GCtab *et;
+  int ents_idx;
+  size_t i;
+
+  if (g_srv_lua_cache_g == g && n <= 65536u &&
+      (et = sj_current_plain_ents(L, g_srv_ents_key_ref)) != NULL) {
+    sj_guid_new_result(L, et, (int)n);
+    {
+      GCtab *out_t = tabV(L->top - 1);
+      if (out_t && out_t->asize > (uint32_t)n && !isblack(obj2gco(out_t))) {
+        TValue *arr = tvref(out_t->array);
+        for (i = 0u; i < n; i++) {
+          cTValue *value = sj_lj_tab_getu32_fast(et, guids[i]);
+          if (value)
+            arr[i + 1u].u64 = value->u64;
+          else
+            setnilV(&arr[i + 1u]);
+        }
+        return 1;
+      }
+      lua_pop(L, 1);
+    }
+  }
+
+  lua_getfield(L, LUA_GLOBALSINDEX, "Ents");
+  ents_idx = lua_gettop(L);
+  if (!lua_istable(L, ents_idx)) {
+    lua_pop(L, 1);
+    return luaL_error(L, "global 'Ents' must be a table");
+  }
+#ifdef STARVEJIT_HAS_TABLE_HELPERS
+  if (n > 0u && n <= 65536u) {
+    starvejit_table_gather_ints(L, ents_idx, guids, (int)n);
+    lua_remove(L, ents_idx);
+    return 1;
+  }
+#endif
+  lua_createtable(L, (n > (size_t)INT32_MAX) ? INT32_MAX : (int)n, 0);
+  for (i = 0u; i < n; i++) {
+    uint32_t guid = guids[i];
+    if (guid <= (uint32_t)INT32_MAX) {
+      lua_rawgeti(L, ents_idx, (int)guid);
+    } else {
+      lua_pushnumber(L, (lua_Number)guid);
+      lua_rawget(L, ents_idx);
+    }
+    lua_rawseti(L, -2, (int)(i + 1u));
+  }
+  lua_remove(L, ents_idx);
+  return 1;
+}
+
+static int sj_srv_fe_build_guids_cpcall(lua_State *L)
+{
+  SjSrvFeGuidsBuildCtx *ctx = (SjSrvFeGuidsBuildCtx *)lua_touserdata(L, 1);
+  (void)sj_srv_fe_build_guids_table(L, ctx->guids, ctx->n);
+  ctx->res_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  return 0;
+}
+
 static int sj_srv_sim_find_entities_impl(void *sim_proxy, lua_State *L, int arg_base)
 {
   TValue *base = L->base;
@@ -1377,15 +1559,33 @@ static int sj_srv_sim_find_entities_impl(void *sim_proxy, lua_State *L, int arg_
           if (n > 1u)
             sj_srv_find_ent_radix_sort(items, n);
 
-          {
+          if (n == 0u) {
+            if (items != stack_items)
+              free(items);
+            lua_createtable(L, 0, 0);
+          } else if (items != stack_items) {
+            /* R3 P2-15: Cold (>SJ_SRV_FE_CELL_SNAP_MAX_ENT) heap-backed path runs under
+               lua_cpcall so `items` is guaranteed freed on OOM, _G.__index error, or non-table Ents. */
+            SjSrvFeItemsBuildCtx ctx;
+            int rc;
+            ctx.items = items;
+            ctx.n = n;
+            ctx.res_ref = LUA_NOREF;
+            rc = lua_cpcall(L, sj_srv_fe_build_items_cpcall, &ctx);
+            free(items);
+            if (rc != 0) {
+              if (ctx.res_ref != LUA_NOREF)
+                luaL_unref(L, LUA_REGISTRYINDEX, ctx.res_ref);
+              return lua_error(L);
+            }
+            lua_rawgeti(L, LUA_REGISTRYINDEX, ctx.res_ref);
+            luaL_unref(L, LUA_REGISTRYINDEX, ctx.res_ref);
+          } else {
             global_State *g = G(L);
             const GCtab *et;
             int built = 0;
-            if (n == 0u) {
-              lua_createtable(L, 0, 0);
-              built = 1;
-            } else if (g_srv_lua_cache_g == g && n <= 65536u &&
-                       (et = sj_current_plain_ents(L, g_srv_ents_key_ref)) != NULL) {
+            if (g_srv_lua_cache_g == g && n <= 65536u &&
+                (et = sj_current_plain_ents(L, g_srv_ents_key_ref)) != NULL) {
               sj_guid_new_result(L, et, (int)n);
               {
                 GCtab *out_t = tabV(L->top - 1);
@@ -1411,7 +1611,11 @@ static int sj_srv_sim_find_entities_impl(void *sim_proxy, lua_State *L, int arg_
               size_t i;
               lua_getfield(L, LUA_GLOBALSINDEX, "Ents");
               ents_idx = lua_gettop(L);
-              lua_createtable(L, (int)n, 0);
+              if (!lua_istable(L, ents_idx)) {
+                lua_pop(L, 1);
+                return luaL_error(L, "global 'Ents' must be a table");
+              }
+              lua_createtable(L, (n > (size_t)INT32_MAX) ? INT32_MAX : (int)n, 0);
               for (i = 0u; i < n; i++) {
                 uint32_t guid = items[i].guid;
                 if (guid <= (uint32_t)INT32_MAX) {
@@ -1425,8 +1629,6 @@ static int sj_srv_sim_find_entities_impl(void *sim_proxy, lua_State *L, int arg_
               lua_remove(L, ents_idx);
             }
           }
-          if (items != stack_items)
-            free(items);
           if (arg_base != 0) {
             /* Zero-stack-shift return for Luna<SimProxy>::thunk! */
             TValue *res_tv = L->top - 1;
@@ -1451,14 +1653,15 @@ engine_scan:
     float radius;
     SjHashedStr inlimbo_hs;
 
-    g_srv_tagset_ctor(&must_ts);
-    g_srv_tagset_ctor(&cant_ts);
-    g_srv_tagset_ctor(&oneof_ts);
-
+    /* R3 P2-16: Validate numeric args before constructing native TagSets. */
     pos[2] = (float)luaL_checknumber(L, 3);
     pos[1] = (float)luaL_checknumber(L, 2);
     pos[0] = (float)luaL_checknumber(L, 1);
     radius = (float)luaL_checknumber(L, 4);
+
+    g_srv_tagset_ctor(&must_ts);
+    g_srv_tagset_ctor(&cant_ts);
+    g_srv_tagset_ctor(&oneof_ts);
 
     if (nargs >= 5) {
       lua_pushvalue(L, 5);
@@ -1490,89 +1693,61 @@ engine_scan:
                       oneof_ts.count > 0 ? &oneof_ts : NULL,
                       &results);
 
-    {
-      size_t n = (results.end > results.begin) ? (size_t)(results.end - results.begin) : 0;
-      int ents_idx;
-      const GCtab *et;
-      global_State *g = G(L);
-
-      if (n == 0u) {
-        lua_createtable(L, 0, 0);
-        goto cleanup_fallback;
-      }
-
-      if (g_srv_lua_cache_g == g && n <= 65536u &&
-          (et = sj_current_plain_ents(L, g_srv_ents_key_ref)) != NULL) {
-        sj_guid_new_result(L, et, (int)n);
-        {
-          GCtab *out_t = tabV(L->top - 1);
-          if (out_t && out_t->asize > (uint32_t)n && !isblack(obj2gco(out_t))) {
-            TValue *arr = tvref(out_t->array);
-            size_t i;
-            for (i = 0u; i < n; i++) {
-              const uint8_t *ent = (const uint8_t *)results.begin[i];
-              uint32_t guid = *(const uint32_t *)(ent + 0x08);
-              if (i + 8u < n)
-                __builtin_prefetch(results.begin[i + 8u], 0, 1);
-              cTValue *value = sj_lj_tab_getu32_fast(et, guid);
-              if (value)
-                arr[i + 1u].u64 = value->u64;
-              else
-                setnilV(&arr[i + 1u]);
-            }
-            goto cleanup_fallback;
-          }
-          lua_pop(L, 1);
-        }
-      }
-
-      lua_getfield(L, LUA_GLOBALSINDEX, "Ents");
-      ents_idx = lua_gettop(L);
-
-#ifdef STARVEJIT_HAS_TABLE_HELPERS
-      if (n > 0 && n <= 65536) {
-        uint32_t stack_guids[256];
-        uint32_t *guids = (n <= 256) ? stack_guids
-                                     : (uint32_t *)malloc(n * sizeof(uint32_t));
-        if (guids) {
-          size_t i;
-          for (i = 0; i < n; i++) {
-            const uint8_t *ent = (const uint8_t *)results.begin[i];
-            guids[i] = *(const uint32_t *)(ent + 0x08);
-          }
-          starvejit_table_gather_ints(L, ents_idx, guids, (int)n);
-          if (guids != stack_guids)
-            free(guids);
-          lua_remove(L, ents_idx);
-          goto cleanup_fallback;
-        }
-      }
-#endif
-      {
-        size_t i;
-        lua_createtable(L, (int)n, 0);
-        for (i = 0; i < n; i++) {
-          const uint8_t *ent = (const uint8_t *)results.begin[i];
-          uint32_t guid = *(const uint32_t *)(ent + 0x08);
-          if (guid <= (uint32_t)INT32_MAX) {
-            lua_rawgeti(L, ents_idx, (int)guid);
-          } else {
-            lua_pushnumber(L, (lua_Number)guid);
-            lua_rawget(L, ents_idx);
-          }
-          lua_rawseti(L, -2, (int)(i + 1));
-        }
-        lua_remove(L, ents_idx);
-      }
-    }
-
-cleanup_fallback:
-    if (results.begin)
-      g_srv_klei_free(results.begin);
+    /* R3 P2-16: Destroy all native TagSets & free results.begin BEFORE any Lua
+       C-API call so OOM / _G.__index error / non-table Ents can never leak. */
     g_srv_tagset_dtor(&oneof_ts);
     g_srv_tagset_dtor(&cant_ts);
     g_srv_tagset_dtor(&must_ts);
-    return 1;
+
+    {
+      size_t n = (results.end > results.begin) ? (size_t)(results.end - results.begin) : 0u;
+      uint32_t stack_guids[256];
+      uint32_t *guids = stack_guids;
+      size_t i;
+
+      if (n == 0u) {
+        if (results.begin)
+          g_srv_klei_free(results.begin);
+        lua_createtable(L, 0, 0);
+        return 1;
+      }
+
+      if (n > 256u) {
+        guids = (uint32_t *)malloc(n * sizeof(uint32_t));
+        if (!guids) {
+          if (results.begin)
+            g_srv_klei_free(results.begin);
+          return luaL_error(L, "not enough memory");
+        }
+      }
+      for (i = 0u; i < n; i++) {
+        const uint8_t *ent = (const uint8_t *)results.begin[i];
+        if (i + 8u < n)
+          __builtin_prefetch(results.begin[i + 8u], 0, 1);
+        guids[i] = *(const uint32_t *)(ent + 0x08);
+      }
+      if (results.begin)
+        g_srv_klei_free(results.begin);
+
+      if (guids != stack_guids) {
+        SjSrvFeGuidsBuildCtx ctx;
+        int rc;
+        ctx.guids = guids;
+        ctx.n = n;
+        ctx.res_ref = LUA_NOREF;
+        rc = lua_cpcall(L, sj_srv_fe_build_guids_cpcall, &ctx);
+        free(guids);
+        if (rc != 0) {
+          if (ctx.res_ref != LUA_NOREF)
+            luaL_unref(L, LUA_REGISTRYINDEX, ctx.res_ref);
+          return lua_error(L);
+        }
+        lua_rawgeti(L, LUA_REGISTRYINDEX, ctx.res_ref);
+        luaL_unref(L, LUA_REGISTRYINDEX, ctx.res_ref);
+        return 1;
+      }
+      return sj_srv_fe_build_guids_table(L, guids, n);
+    }
   }
 }
 

@@ -22,13 +22,13 @@ Obtain the three official 64-bit executables for the new DST build:
 
 ## Step 2: Update Linux Dedicated Server Offsets (`dst/`)
 
-1. **`dst/sj_dst_inject.c`**
+1. **`dst/inject/sj_dst_inject.c`**
    - Update the 20-byte `DST_BUILD_ID_*` array (currently `DST_BUILD_ID_765779`).
    - Update Klei helper offsets (`DST_OFF_LUAOPEN_IO`, `DST_OFF_LUAOPEN_OS`, `DST_OFF_DB_ERRORFB`, `DST_OFF_LUA_GETERROR`).
    - Re-locate all 115 Lua 5.1 C API / Klei / Profiler entrypoints in `g_hooks_*[]` and verify each starts with `endbr64` (`f3 0f 1e fa`) or update expected prologue checks.
    - Update the startup log build string.
-2. **`dst/sj_dst_opt_linux.c`**
-   - Update the PIE RVA `#define DST_OFF_*` block at the top of the file (currently L113–L1669), vtable RVAs, and any mid-function patch offsets.
+2. **`dst/opt/sj_dst_opt_linux.c`** *(unity driver for `dst/opt/linux/*.inc`)*
+   - Update the PIE RVA `#define DST_OFF_*` block in `dst/opt/linux/01_rvas_765779.inc`, vtable RVAs, and any mid-function patch offsets.
    - Re-verify critical C++ struct field offsets (`cEntity` NetVar dirty byte `0x1a9`, `Replica3` fields, `SpatialHash` / `cTransform` / `cPhysicsComponent` / Bullet layouts) against disassembly — compiler/SDK bumps can shift struct offsets even when function signatures match.
    - Confirm every prologue verification array matches the new ELF bytes.
 
@@ -38,17 +38,17 @@ Obtain the three official 64-bit executables for the new DST build:
 
 Win64 offsets live in **three** files — do not miss the injector or client-exclusive file!
 
-1. **`dst/sj_dst_inject_win64.c`**
+1. **`dst/inject/sj_dst_inject_win64.c`**
    - Update both `DstProfile` entries (Client & Server): `name`, `timestamp`, `size_of_image`, `entry_point`, and Klei library/error offsets (`off_luaopen_io`, `off_luaopen_os`, `off_db_errorfb`, etc.).
    - Update all 111 paired `{ client_rva, server_rva, sig[4] }` entries in `g_hooks_*[]`.
-2. **`dst/sj_dst_win64_rvas.h`**
+2. **`dst/opt/sj_dst_win64_rvas.h`**
    - Update `SJ_DST_WIN64_SRV_TS_*`, `SJ_DST_WIN64_CLI_TS_*`, `g_sj_win64_rvas_srv_*`, and `g_sj_win64_rvas_cli_*`, plus the dispatcher in `sj_win64_find_rvas()`.
    - Re-locate the 33 NULL-terminated `Luna<T>::RegType[]` tables (18 proxy + 15 `net_*`) and vtable RVAs.
-   - Double-check **Client-vs-Server behavioral divergences** documented at the top of `sj_dst_win64_rvas.h`:
+   - Double-check **Client-vs-Server behavioral divergences** documented at the top of `dst/opt/sj_dst_win64_rvas.h`:
      - `NetworkProxy:IsDedicated` & `GetIsHosting` (Server folds both to constant `1`; Client must read `g_netmgr + 0x1a58` — never bind `const_true` on Client!).
      - Client-only `KLEI_ASSERT`-expanded prologues (`CLIENT_ASSERT_PROLOGUES` in `tools/verify_win64_rvas.py`).
      - `cEntity` NetVar dirty/re-arm byte (`0x1c1 = 0x02`) and `cNetworkManager` flags (`isServer` `0x309`, `m_doneLoadingMap` `0x500`).
-3. **`dst/sj_dst_opt_win64.c`** *(Client-exclusive hooks — NOT checked by `verify_win64_rvas.py`!)*
+3. **`dst/opt/sj_dst_opt_win64.c`** *(Client-exclusive hooks in `dst/opt/win64_client/*.inc` — NOT checked by `verify_win64_rvas.py`!)*
    - Update all inline `dontstarve_steam_x64.exe` RVAs and byte-patch/prologue signatures for:
      - `g_net_mgr` global pointer (`0x5faaf0UL` in 765779) and `m_doneLoadingMap`/`isServer` offsets.
      - Opt 3 (`NetPace` + `PhysDefer`: `RM3::OnFramePacket`, `RakPeer::Receive`, Bullet `AddRigidBody` / `RemoveRigidBody` / `~PhysicsComponent`).
@@ -68,7 +68,7 @@ Win64 offsets live in **three** files — do not miss the injector or client-exc
    ```
    Require **100% pass, 0 errors** (PE headers, section placement, zero RVA collisions, prologue bytes, cross-EXE `.pdata` normalized fingerprints, vtable slots, and all 33 `Luna<T>::RegType[]` tables).
 3. Run `python3 tests/dst/test_win64_rvas.py` to confirm metadata completeness and regression checks.
-4. Manually verify all 111 hooks in `dst/sj_dst_inject_win64.c` and all Opt 3/7/8 hooks in `dst/sj_dst_opt_win64.c` load with **zero skipped hooks** on the real executables.
+4. Manually verify all 111 hooks in `dst/inject/sj_dst_inject_win64.c` and all Opt 3/7/8 hooks in `dst/opt/sj_dst_opt_win64.c` load with **zero skipped hooks** on the real executables.
 
 ---
 

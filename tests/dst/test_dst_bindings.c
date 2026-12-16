@@ -295,6 +295,15 @@ int main(int argc, char **argv)
     "assert(not ok_trav and tostring(err_trav):find('invalid filepath', 1, true))\n"
     "local ok_wbad, err_wbad = pcall(io.open, 'scripts/evil.txt', 'w')\n"
     "assert(not ok_wbad and tostring(err_wbad):find('invalid filepath', 1, true))\n"
+    "-- Overlong paths (> PATH_MAX) must fail cleanly instead of silently truncating\n"
+    "local overlong_w = 'unsafedata/' .. string.rep('./', 2100) .. 'overlong.txt'\n"
+    "local ok_olw, err_olw = pcall(io.open, overlong_w, 'w')\n"
+    "assert(not ok_olw and tostring(err_olw):find('invalid filepath', 1, true))\n"
+    "local overlong_r = 'scripts/' .. string.rep('./', 2100) .. 'hello.lua'\n"
+    "local ok_olr, err_olr = pcall(io.open, overlong_r, 'r')\n"
+    "assert(not ok_olr and tostring(err_olr):find('invalid filepath', 1, true))\n"
+    "assert(kleifileexists(overlong_r) == false)\n"
+    "assert(kleiloadlua(overlong_r) == nil)\n"
     "\n"
     "-- Allowed read in data_root & allowed write in unsafedata/\n"
     "local rf = assert(io.open('scripts/hello.lua', 'r'))\n"
@@ -632,6 +641,46 @@ int main(int argc, char **argv)
       lua_close(L_def);
       assert(sj_test_chdir(saved_cwd) == 0);
     }
+  }
+
+  /* 8. Verify l_dst_errhandler uses rawget for debug/traceback so a throwing
+        _G.__index or debug.__index never causes LUA_ERRERR and skips crash_handler. */
+  {
+    lua_State *L_err = luaL_newstate();
+    CrashRecord err_rec;
+    StarveJITDSTConfig err_cfg;
+    assert(L_err != NULL);
+    luaL_openlibs(L_err);
+    memset(&err_rec, 0, sizeof(err_rec));
+    memset(&err_cfg, 0, sizeof(err_cfg));
+    err_cfg.data_root = data_root;
+    err_cfg.mods_root = mods_root;
+    err_cfg.sandbox_io_os = 1;
+    err_cfg.crash_handler = test_crash_cb;
+    err_cfg.crash_userdata = &err_rec;
+    assert(starvejit_dst_open(L_err, &err_cfg) == 0);
+
+    assert(luaL_dostring(L_err,
+      "rawset(_G, 'debug', nil)\n"
+      "setmetatable(_G, { __index = function() error('STRICT_G_INDEX_BOOM') end })\n"
+    ) == 0);
+    assert(luaL_loadstring(L_err, "error('RAWGET_ERRHANDLER_MARKER')") == 0);
+    rc = starvejit_dst_pcall(L_err, 0, 0);
+    assert(rc == LUA_ERRRUN);
+    assert(err_rec.called == 1);
+    assert(strstr(err_rec.err, "RAWGET_ERRHANDLER_MARKER") != NULL);
+    lua_pop(L_err, 1);
+
+    assert(luaL_dostring(L_err,
+      "rawset(_G, 'debug', setmetatable({}, { __index = function() error('DEBUG_INDEX_BOOM') end }))\n"
+    ) == 0);
+    assert(luaL_loadstring(L_err, "error('RAWGET_DEBUG_MARKER')") == 0);
+    rc = starvejit_dst_pcall(L_err, 0, 0);
+    assert(rc == LUA_ERRRUN);
+    assert(err_rec.called == 2);
+    assert(strstr(err_rec.err, "RAWGET_DEBUG_MARKER") != NULL);
+    lua_pop(L_err, 1);
+    lua_close(L_err);
   }
 
   lua_close(L);

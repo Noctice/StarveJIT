@@ -390,7 +390,7 @@ static int sj_plugin_scoped_require(lua_State *L)
   return lua_gettop(L) - 1;
 }
 
-/* Plugin env __index(t, key): upvalues = (bindings_tbl, owner_tbl) */
+/* Plugin env __index(t, key): upvalues = (bindings_tbl, owner_tbl, captured _G) */
 static int sj_plugin_env_index(lua_State *L)
 {
   int bindings_idx = lua_upvalueindex(1);
@@ -425,9 +425,10 @@ static int sj_plugin_env_index(lua_State *L)
     lua_pop(L, 1);
   }
 
-  /* 3. rawget(_G, key) (avoids strict.lua false-positive on optional globals) */
+  /* 3. rawget(captured _G, key) (avoids strict.lua false-positive and coroutine
+  **    setfenv(0, ...) hijacking, matching sj_plugin_env_newindex) */
   lua_pushvalue(L, 2);
-  lua_rawget(L, LUA_GLOBALSINDEX);
+  lua_rawget(L, lua_upvalueindex(3));
   return 1;
 }
 
@@ -535,6 +536,8 @@ static int sj_plugin_ctx_import(lua_State *L)
   return lua_gettop(L) - top_before;
 }
 
+static const char SJ_STAGED_CLOSED_KEY = 0;
+
 /* ctx.services:get(id) or ctx.services.get(id):
 ** upvalues = (committed_services_tbl, staged_services_tbl, iface_tbl) */
 static int sj_plugin_services_get(lua_State *L)
@@ -544,11 +547,18 @@ static int sj_plugin_services_get(lua_State *L)
   if (lua_gettop(L) >= 2 && lua_rawequal(L, 1, lua_upvalueindex(3)))
     id_idx = 2;
   id = luaL_checkstring(L, id_idx);
-  /* Check current plugin's staged services first, then committed services. */
-  lua_pushstring(L, id);
+  /* Check current plugin's staged services while staging is open, then committed. */
+  lua_pushlightuserdata(L, (void *)&SJ_STAGED_CLOSED_KEY);
   lua_rawget(L, lua_upvalueindex(2));
-  if (!lua_isnil(L, -1)) return 1;
-  lua_pop(L, 1);
+  if (!lua_toboolean(L, -1)) {
+    lua_pop(L, 1);
+    lua_pushstring(L, id);
+    lua_rawget(L, lua_upvalueindex(2));
+    if (!lua_isnil(L, -1)) return 1;
+    lua_pop(L, 1);
+  } else {
+    lua_pop(L, 1);
+  }
   lua_pushstring(L, id);
   lua_rawget(L, lua_upvalueindex(1));
   return 1;
@@ -570,8 +580,18 @@ static int sj_plugin_services_publish(lua_State *L)
   }
   id = luaL_checkstring(L, id_idx);
   luaL_checkany(L, val_idx);
+  if (lua_isnil(L, val_idx))
+    return luaL_error(L, "cannot publish nil value for service '%s'", id);
   plugin_id = lua_tostring(L, lua_upvalueindex(4));
   if (!plugin_id) plugin_id = "<unknown>";
+  lua_pushlightuserdata(L, (void *)&SJ_STAGED_CLOSED_KEY);
+  lua_rawget(L, lua_upvalueindex(2));
+  if (lua_toboolean(L, -1)) {
+    lua_pop(L, 1);
+    return luaL_error(L, "plugin '%s': cannot publish service '%s' after plugin initialization",
+                      plugin_id, id);
+  }
+  lua_pop(L, 1);
   if (!sj_is_safe_id(id, SJ_PLUGIN_ID_MAX))
     return luaL_error(L, "invalid service id '%s'", id);
   if (strcmp(id, "vm.luajit") == 0 || strcmp(id, "io2") == 0 ||
@@ -661,7 +681,8 @@ static void sj_build_plugin_env_and_ctx(lua_State *L,
   lua_createtable(L, 0, 2);
   lua_pushvalue(L, bindings_idx);
   lua_pushvalue(L, owner_idx);
-  lua_pushcclosure(L, sj_plugin_env_index, 2);
+  lua_pushvalue(L, LUA_GLOBALSINDEX);
+  lua_pushcclosure(L, sj_plugin_env_index, 3);
   lua_setfield(L, -2, "__index");
   lua_pushvalue(L, LUA_GLOBALSINDEX);
   lua_pushcclosure(L, sj_plugin_env_newindex, 1);

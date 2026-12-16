@@ -273,6 +273,24 @@ def test_mjit_budget():
     print("  [PASS] shared trace and method budget, deferral and rearm")
 
 
+def test_track_4a_5a_6a_c():
+    inc = os.path.join(ROOT, "vm", "src")
+    lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
+    with tempfile.TemporaryDirectory() as td:
+        for name, marker, extra_env in (
+            ("test_track4a_c_api", "TRACK4A_C_API_OK", {}),
+            ("test_track5a_c_api", "TRACK5A_C_API_OK", {}),
+            ("test_track6a_c_api", "TRACK6A_C_API_OK", {"STARVEJIT_MJIT": "0"}),
+        ):
+            src = os.path.join(ROOT, "tests", "c_api", "vm", name + ".c")
+            exe = os.path.join(td, name)
+            run(["gcc", "-O2", "-Wall", "-Wextra", f"-I{inc}", src, lib_a, "-lm", "-ldl", "-o", exe])
+            env = dict(os.environ, **extra_env) if extra_env else None
+            out = run([exe], env=env, timeout=60)
+            assert marker in out, f"Unexpected {name} output: {out!r}"
+    print("  [PASS] Track 4A/5A/6A VM C-API suites (table helpers, property class probes, JIT frame budget & GC deferral)")
+
+
 def test_r32_vm_c():
     src = os.path.join(ROOT, "tests", "c_api", "vm", "test_r32_vm_c.c")
     inc = os.path.join(ROOT, "vm", "src")
@@ -1003,6 +1021,8 @@ def main():
     if is_linux_x64:
         test_vm_table_paths()
         test_mjit_budget()
+        if jit_compiled:
+            test_track_4a_5a_6a_c()
     test_hostile_luac_fuzz()
     test_cross_vm_tsetm_dump()
     test_large_static_dump()

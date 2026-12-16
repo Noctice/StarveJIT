@@ -9,6 +9,8 @@ set "SJ_MODE=bat-launcher"
 set "SJ_SRC_CHECK=not_checked"
 set "SJ_SETUP=%~dp0install.ps1"
 if not exist "%SJ_SETUP%" set "SJ_SETUP=%~dp0..\tools\install.ps1"
+if not exist "%SJ_SETUP%" if exist "%~dp0..\..\tools\install.ps1" set "SJ_ROOT=%~dp0..\.."
+if not exist "%SJ_SETUP%" set "SJ_SETUP=%~dp0..\..\tools\install.ps1"
 if not exist "%SJ_SETUP%" goto :basic
 set "SJ_PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
 if not exist "%SJ_PS%" set "SJ_PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -97,6 +99,7 @@ echo Target: "%BIN64_DIR%"
 set "PROXY_DLL=%~dp0dbghelp.dll"
 if exist "%~dp0bin64\dbghelp.dll" set "PROXY_DLL=%~dp0bin64\dbghelp.dll"
 if not exist "%PROXY_DLL%" set "PROXY_DLL=%~dp0..\lib\win64\dbghelp.dll"
+if not exist "%PROXY_DLL%" set "PROXY_DLL=%~dp0..\..\lib\win64\dbghelp.dll"
 if not exist "%PROXY_DLL%" goto :incomplete
 for %%D in ("%PROXY_DLL%") do (
     if %%~zD EQU 0 (

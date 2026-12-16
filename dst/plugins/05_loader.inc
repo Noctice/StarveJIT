@@ -279,9 +279,13 @@ static void sj_commit_staged_services(lua_State *L, int state_idx, int staged_id
   lua_getfield(L, state_idx, "services");
   lua_pushnil(L);
   while (lua_next(L, staged_idx) != 0) {
-    lua_pushvalue(L, -2);
-    lua_insert(L, -2);
-    lua_rawset(L, -4);
+    if (lua_type(L, -2) == LUA_TSTRING) {
+      lua_pushvalue(L, -2);
+      lua_insert(L, -2);
+      lua_rawset(L, -4);
+    } else {
+      lua_pop(L, 1);
+    }
   }
   lua_pop(L, 1); /* pop committed services */
 }
@@ -497,6 +501,12 @@ int sj_dst_plugins_dispatch_mods(lua_State *L, int mods_idx)
       lua_pop(L, 1);
       executed++;
     }
+
+    /* Close staging once plugin init finishes so retained ctx cannot publish
+    ** post-init or observe rolled-back staged entries. */
+    lua_pushlightuserdata(L, (void *)&SJ_STAGED_CLOSED_KEY);
+    lua_pushboolean(L, 1);
+    lua_rawset(L, staged_idx);
 
     lua_pop(L, 4); /* staged, ctx, env, owner */
   }

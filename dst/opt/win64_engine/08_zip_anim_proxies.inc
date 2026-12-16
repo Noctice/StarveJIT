@@ -1071,16 +1071,18 @@ static void *sj_srv_dir_sim_find_entities_reg(void *sim_proxy, lua_State *L,
 }
 #endif
 
-/* 2A-08: Cold (>256) protected result table builder so heap-allocated `guids`
-   is ALWAYS freed even if lua_getfield("Ents") or lua_createtable raises. */
+/* 2A-08 + R3 P1-8/P2-17: Cold (>256) protected result table builder invoked via
+   lua_cpcall (zero pre-call GC alloc) so heap-allocated `guids` is ALWAYS freed
+   even if lua_getfield("Ents"), non-table Ents check, or lua_createtable raises. */
 typedef struct SjSrvFeregBuildCtx {
   const uint32_t *guids;
   size_t          count;
+  int             res_ref;
 } SjSrvFeregBuildCtx;
 
 static int sj_srv_fereg_build_table_c(lua_State *L)
 {
-  const SjSrvFeregBuildCtx *ctx = (const SjSrvFeregBuildCtx *)lua_touserdata(L, 1);
+  SjSrvFeregBuildCtx *ctx = (SjSrvFeregBuildCtx *)lua_touserdata(L, 1);
   const uint32_t *guids = ctx->guids;
   size_t count = ctx->count;
   size_t i;
@@ -1088,6 +1090,8 @@ static int sj_srv_fereg_build_table_c(lua_State *L)
 
   lua_getfield(L, LUA_GLOBALSINDEX, "Ents");
   ents_idx = lua_gettop(L);
+  if (!lua_istable(L, ents_idx))
+    return luaL_error(L, "global 'Ents' must be a table");
   lua_createtable(L, (count > (size_t)INT32_MAX) ? INT32_MAX : (int)count, 0);
   res_idx = lua_gettop(L);
 
@@ -1104,8 +1108,9 @@ static int sj_srv_fereg_build_table_c(lua_State *L)
     else
       lua_pop(L, 1);
   }
-  lua_remove(L, ents_idx);
-  return 1;
+  ctx->res_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pop(L, 1); /* pop Ents */
+  return 0;
 }
 
 #ifdef STARVEJIT_WIN64_SRV_UNIT_TEST
@@ -1177,31 +1182,44 @@ static int sj_srv_sim_find_ents_reg_hook(void *proxy, lua_State *L)
     return g_srv_orig_find_ents_reg(proxy, L);
 
   if (guids != guid_stack) {
-    /* 2A-08: Cold heap-backed path (>256 results) runs inside lua_pcall so
-       `guids` is guaranteed freed on Lua error/OOM (lua_cpcall cannot be used
-       because Lua 5.1 lua_cpcall discards return values). */
+    /* 2A-08 + R3 P2-17: Cold heap-backed path (>256 results) runs inside
+       lua_cpcall (zero pre-call GC alloc) so `guids` is ALWAYS freed even on
+       OOM / _G.__index error / non-table Ents. */
     SjSrvFeregBuildCtx ctx;
     int rc;
     ctx.guids = guids;
     ctx.count = count;
-    lua_pushcfunction(L, sj_srv_fereg_build_table_c);
-    lua_pushlightuserdata(L, &ctx);
-    rc = lua_pcall(L, 1, 1, 0);
+    ctx.res_ref = LUA_NOREF;
+    rc = lua_cpcall(L, sj_srv_fereg_build_table_c, &ctx);
     free(guids);
 #ifdef STARVEJIT_WIN64_SRV_UNIT_TEST
     g_srv_ut_fereg_frees++;
 #endif
-    if (rc != 0)
+    if (rc != 0) {
+      if (ctx.res_ref != LUA_NOREF)
+        luaL_unref(L, LUA_REGISTRYINDEX, ctx.res_ref);
       return lua_error(L);
+    }
+    lua_rawgeti(L, LUA_REGISTRYINDEX, ctx.res_ref);
+    luaL_unref(L, LUA_REGISTRYINDEX, ctx.res_ref);
+    return 1;
+  }
+
+  if (count == 0u) {
+    lua_createtable(L, 0, 0);
     return 1;
   }
 
   lua_getfield(L, LUA_GLOBALSINDEX, "Ents");
   ents_idx = lua_gettop(L);
+  if (!lua_istable(L, ents_idx)) {
+    lua_pop(L, 1);
+    return luaL_error(L, "global 'Ents' must be a table");
+  }
   lua_createtable(L, (count > (size_t)INT32_MAX) ? INT32_MAX : (int)count, 0);
   res_idx = lua_gettop(L);
 
-  if (count > 0u) {
+  {
     int out_i = 1;
     for (i = 0u; i < count; i++) {
       uint32_t guid = guids[i];
