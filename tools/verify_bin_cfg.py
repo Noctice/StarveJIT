@@ -43,6 +43,7 @@ import dataclasses
 import json
 import os
 import pathlib
+import posixpath
 import re
 import struct
 import subprocess
@@ -133,9 +134,14 @@ CHECK_C_ALLOWLIST: Dict[Tuple[str, str, str], Tuple[Set[int], str]] = {
 }
 
 # ---------------------------------------------------------------------------
-# Git / Source Reading Helper (strictly read-only)
+# Git / Source Reading Helper (strictly read-only, expands local .inc slices)
 # ---------------------------------------------------------------------------
-def read_repo_file(repo: pathlib.Path, rel_path: str, git_rev: Optional[str]) -> str:
+_LOCAL_INC_RE = re.compile(
+    r'^\s*#\s*include\s+"([^"]+\.inc)"\s*(?:/\*.*?\*/\s*|//[^\n]*)?$'
+)
+
+
+def _read_repo_file_raw(repo: pathlib.Path, rel_path: str, git_rev: Optional[str]) -> str:
     if not git_rev or git_rev == "WORKTREE":
         return (repo / rel_path).read_text(encoding="utf-8", errors="replace")
     p = subprocess.run(
@@ -145,6 +151,33 @@ def read_repo_file(repo: pathlib.Path, rel_path: str, git_rev: Optional[str]) ->
         check=True,
     )
     return p.stdout
+
+
+def read_repo_file(
+    repo: pathlib.Path,
+    rel_path: str,
+    git_rev: Optional[str],
+    _seen: Optional[Set[str]] = None,
+) -> str:
+    norm_rel = posixpath.normpath(rel_path.replace("\\", "/"))
+    seen = set() if _seen is None else _seen
+    if norm_rel in seen:
+        raise ValueError(f"Circular .inc include detected: {norm_rel}")
+    next_seen = seen | {norm_rel}
+    text = _read_repo_file_raw(repo, norm_rel, git_rev)
+    base_dir = posixpath.dirname(norm_rel)
+    out: List[str] = []
+    for line in text.splitlines(keepends=True):
+        m = _LOCAL_INC_RE.match(line.rstrip("\r\n"))
+        if m:
+            inc_rel = posixpath.normpath(posixpath.join(base_dir, m.group(1)))
+            child = read_repo_file(repo, inc_rel, git_rev, next_seen)
+            out.append(child)
+            if child and not child.endswith("\n"):
+                out.append("\n")
+        else:
+            out.append(line)
+    return "".join(out)
 
 
 # ---------------------------------------------------------------------------

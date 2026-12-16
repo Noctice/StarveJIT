@@ -126,7 +126,7 @@ verify-vm-build:
 		need=0; \
 		if [ ! -x "$(VERIFIER_BIN)" ] || [ ! -f "$(VERIFIER_A)" ]; then \
 			need=1; \
-		elif [ -n "$$(find "$(VM_DIR)" -maxdepth 2 \( -name "*.c" -o -name "*.h" -o -name "*.dasc" -o -name "Makefile" \) -newer "$(VERIFIER_BIN)" -print -quit)" ]; then \
+		elif [ -n "$$(find "$(VM_DIR)" -maxdepth 3 \( -name "*.c" -o -name "*.h" -o -name "*.inc" -o -name "*.dasc" -o -name "Makefile" \) -newer "$(VERIFIER_BIN)" -print -quit)" ]; then \
 			need=1; \
 		fi; \
 		if [ "$$need" -eq 0 ]; then exit 0; fi; \
@@ -190,7 +190,7 @@ verify-san-build:
 		need=0; \
 		if [ ! -x "$(SAN_BIN)" ] || [ ! -f "$(SAN_A)" ]; then \
 			need=1; \
-		elif [ -n "$$(find "$(VM_DIR)" -maxdepth 2 \( -name "*.c" -o -name "*.h" -o -name "*.dasc" -o -name "Makefile" \) -newer "$(SAN_BIN)" -print -quit)" ]; then \
+		elif [ -n "$$(find "$(VM_DIR)" -maxdepth 3 \( -name "*.c" -o -name "*.h" -o -name "*.inc" -o -name "*.dasc" -o -name "Makefile" \) -newer "$(SAN_BIN)" -print -quit)" ]; then \
 			need=1; \
 		fi; \
 		if [ "$$need" -eq 0 ]; then exit 0; fi; \
