@@ -387,6 +387,151 @@ pcall(error, "SJOT_RING_TRIGGER", 0)
                     f"{tr_name} HOOK filter did not scope to SJOT_HOOK_TARGET",
                 )
 
+    def test_live_klei_chunkid_and_bytecode_rejection_parity(self) -> None:
+        lua_script = r"""
+-- 1. Verify string.dump still works identically to Vanilla DST, while \x1b loading
+--    is unconditionally rejected with Klei's exact LoadHeader error string.
+local dumped = string.dump(function() return 1 end)
+assert(type(dumped) == "string" and dumped:sub(1, 5) == "\27LuaQ",
+       "string.dump header mismatch")
+local dump_c_ok = pcall(string.dump, pcall)
+assert(dump_c_ok == false, "pcall(string.dump, pcall) must fail")
+
+local f_dump, e_dump = loadstring(dumped)
+assert(f_dump == nil and e_dump == "binary string: Disallowed functionality in precompiled chunk",
+       "loadstring(dump) mismatch: " .. tostring(e_dump))
+
+local f_at, e_at = loadstring("\27Lua", "@foo.lua")
+assert(f_at == nil and e_at == "foo.lua: Disallowed functionality in precompiled chunk",
+       "loadstring @foo.lua mismatch: " .. tostring(e_at))
+
+local f_eq, e_eq = loadstring("\27Lua", "=bar")
+assert(f_eq == nil and e_eq == "bar: Disallowed functionality in precompiled chunk",
+       "loadstring =bar mismatch: " .. tostring(e_eq))
+
+local f_my, e_my = loadstring("\27Lua", "mychunk")
+assert(f_my == nil and e_my == "mychunk: Disallowed functionality in precompiled chunk",
+       "loadstring mychunk mismatch: " .. tostring(e_my))
+
+-- Also exercise filtered LOADBUF events so oracle_diff compares rc=3 + exact err across all 3 VMs.
+local f_t1, e_t1 = loadstring("\27Lua", "@SJOT_KLEI_BC_AT.lua")
+assert(f_t1 == nil and e_t1 == "SJOT_KLEI_BC_AT.lua: Disallowed functionality in precompiled chunk")
+local f_t2, e_t2 = loadstring("\27Lua", "=SJOT_KLEI_BC_EQ")
+assert(f_t2 == nil and e_t2 == "SJOT_KLEI_BC_EQ: Disallowed functionality in precompiled chunk")
+local f_t3, e_t3 = loadstring("\27Lua", "SJOT_KLEI_BC_RAW")
+assert(f_t3 == nil and e_t3 == "SJOT_KLEI_BC_RAW: Disallowed functionality in precompiled chunk")
+local f_t4, e_t4 = loadstring("\27Lua", "\27SJOT_KLEI_BC_BIN")
+assert(f_t4 == nil and e_t4 == "binary string: Disallowed functionality in precompiled chunk")
+
+local sent = false
+local f_rd, e_rd = load(function()
+    if sent then return nil end
+    sent = true
+    return "\27Lua"
+end, "SJOT_KLEI_BC_READER")
+assert(f_rd == nil and e_rd == "SJOT_KLEI_BC_READER: Disallowed functionality in precompiled chunk",
+       "load(reader) mismatch: " .. tostring(e_rd))
+
+local sent2 = false
+local f_rd2, e_rd2 = load(function()
+    if sent2 then return nil end
+    sent2 = true
+    return "\27Lua"
+end)
+assert(f_rd2 == nil and e_rd2 == "(load): Disallowed functionality in precompiled chunk",
+       "load(reader default) mismatch: " .. tostring(e_rd2))
+
+-- 2. Verify exact Klei PUC-Rio Lua 5.1.4 luaO_chunkid (short_src) boundary parity.
+local function pad_name(prefix, total_len)
+    return prefix .. string.rep("x", total_len - #prefix)
+end
+
+for _, n in ipairs({42, 43, 44, 45, 47, 52, 53, 56, 60}) do
+    -- Plain [string "..."] boundary (max = 43)
+    local p_name = pad_name("SJOT_KLEI_S" .. tostring(n) .. "_", n)
+    local p_fn = assert(loadstring("error('SJOT_KLEI_E')", p_name))
+    local p_exp = (n <= 43) and ('[string "' .. p_name .. '"]')
+                            or  ('[string "' .. p_name:sub(1, 43) .. '..."]')
+    local p_got = debug.getinfo(p_fn, "S").short_src
+    assert(p_got == p_exp, "plain n=" .. n .. " got=" .. tostring(p_got) .. " exp=" .. p_exp)
+    local pok, perr = pcall(p_fn)
+    assert(not pok and perr == p_exp .. ":1: SJOT_KLEI_E", "plain err n=" .. n .. " got=" .. tostring(perr))
+
+    -- @file boundary (max = 52)
+    local a_body = pad_name("SJOT_KLEI_A" .. tostring(n) .. "_", n)
+    local a_fn = assert(loadstring("error('SJOT_KLEI_E')", "@" .. a_body))
+    local a_exp = (n <= 52) and a_body or ("..." .. a_body:sub(n - 52 + 1))
+    local a_got = debug.getinfo(a_fn, "S").short_src
+    assert(a_got == a_exp, "@file n=" .. n .. " got=" .. tostring(a_got) .. " exp=" .. a_exp)
+    local aok, aerr = pcall(a_fn)
+    assert(not aok and aerr == a_exp .. ":1: SJOT_KLEI_E", "@file err n=" .. n .. " got=" .. tostring(aerr))
+
+    -- =custom boundary (max = 59)
+    local q_body = pad_name("SJOT_KLEI_Q" .. tostring(n) .. "_", n)
+    local q_fn = assert(loadstring("return 1", "=" .. q_body))
+    local q_exp = q_body:sub(1, 59)
+    local q_got = debug.getinfo(q_fn, "S").short_src
+    assert(q_got == q_exp, "=custom n=" .. n .. " got=" .. tostring(q_got) .. " exp=" .. q_exp)
+end
+
+-- Tab (\t) preserved vs newline (\n) / carriage-return (\r) truncated with "..."
+local t_fn = assert(loadstring("error('SJOT_KLEI_E')", "SJOT_KLEI\tTAB"))
+assert(debug.getinfo(t_fn, "S").short_src == '[string "SJOT_KLEI\tTAB"]')
+local tok, terr = pcall(t_fn)
+assert(not tok and terr == '[string "SJOT_KLEI\tTAB"]:1: SJOT_KLEI_E', "tab err: " .. tostring(terr))
+
+local n_fn = assert(loadstring("error('SJOT_KLEI_E')", "SJOT_KLEI\nNL"))
+assert(debug.getinfo(n_fn, "S").short_src == '[string "SJOT_KLEI..."]')
+local nok, nerr = pcall(n_fn)
+assert(not nok and nerr == '[string "SJOT_KLEI..."]:1: SJOT_KLEI_E', "nl err: " .. tostring(nerr))
+
+local r_fn = assert(loadstring("error('SJOT_KLEI_E')", "SJOT_KLEI\rCR"))
+assert(debug.getinfo(r_fn, "S").short_src == '[string "SJOT_KLEI..."]')
+local rok, rerr = pcall(r_fn)
+assert(not rok and rerr == '[string "SJOT_KLEI..."]:1: SJOT_KLEI_E', "cr err: " .. tostring(rerr))
+"""
+        with tempfile.TemporaryDirectory(prefix="sj_live_klei_parity_") as td:
+            out_dir = Path(td)
+            r = subprocess.run(
+                [
+                    sys.executable, str(ORACLE_RUN),
+                    "--mode", "3way",
+                    "--events", "load,pcall,err",
+                    "--filter", "SJOT_KLEI",
+                    "--lua", lua_script,
+                    "--out-dir", str(out_dir),
+                    "--json",
+                ],
+                capture_output=True, text=True, timeout=150,
+            )
+            self.assertEqual(r.returncode, 0, f"oracle_run failed:\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
+            summary = json.loads(r.stdout)
+            self.assertTrue(summary["diff_vanilla_vs_joff"]["match"], summary["diff_vanilla_vs_joff"])
+            self.assertTrue(summary["diff_vanilla_vs_jon"]["match"], summary["diff_vanilla_vs_jon"])
+            for slog in ("vanilla.stdout.log", "sj_joff.stdout.log", "sj_jon.stdout.log"):
+                self.assertNotIn("ORACLE_RUN_LUA_ERR", (out_dir / slog).read_text(), f"Probe failed in {slog}")
+
+            # Confirm all 3 traces recorded the exact rejected bytecode LOADBUF events & short_src ERROR events
+            exp_s43 = '[string "SJOT_KLEI_S43_' + ("x" * (43 - len("SJOT_KLEI_S43_"))) + '"]:1: SJOT_KLEI_E'
+            exp_s44 = '[string "SJOT_KLEI_S44_' + ("x" * (43 - len("SJOT_KLEI_S44_"))) + '...\"]:1: SJOT_KLEI_E'
+            exp_a52 = "SJOT_KLEI_A52_" + ("x" * (52 - len("SJOT_KLEI_A52_"))) + ":1: SJOT_KLEI_E"
+            exp_a53 = "...JOT_KLEI_A53_" + ("x" * (53 - len("SJOT_KLEI_A53_"))) + ":1: SJOT_KLEI_E"
+            for tr_name in ("vanilla.jsonl", "sj_joff.jsonl", "sj_jon.jsonl"):
+                recs = [json.loads(l) for l in (out_dir / tr_name).read_text().splitlines() if l.strip()]
+                bc_loads = [
+                    x for x in recs
+                    if x.get("ev") == "LOADBUF" and x.get("rc") == 3
+                    and "Disallowed functionality in precompiled chunk" in x.get("err", "")
+                ]
+                self.assertGreaterEqual(len(bc_loads), 5, f"{tr_name} bc_loads={bc_loads}")
+                err_msgs = [x.get("msg", "") for x in recs if x.get("ev") == "ERROR"]
+                self.assertIn('[string "SJOT_KLEI\tTAB"]:1: SJOT_KLEI_E', err_msgs, f"{tr_name} missing tab err")
+                self.assertIn('[string "SJOT_KLEI..."]:1: SJOT_KLEI_E', err_msgs, f"{tr_name} missing nl/cr err")
+                self.assertIn(exp_s43, err_msgs, f"{tr_name} missing exact len=43 err")
+                self.assertIn(exp_s44, err_msgs, f"{tr_name} missing exact len=44 truncated err")
+                self.assertIn(exp_a52, err_msgs, f"{tr_name} missing exact @ len=52 err")
+                self.assertIn(exp_a53, err_msgs, f"{tr_name} missing exact @ len=53 truncated err")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

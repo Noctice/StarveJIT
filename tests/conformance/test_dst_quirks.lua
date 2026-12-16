@@ -452,6 +452,83 @@ do
 end
 
 -- =========================================================================
+-- Klei / PUC-Rio Lua 5.1.4 luaO_chunkid (short_src) exact boundary parity
+-- =========================================================================
+do
+  local function mk(n, ch)
+    return string.rep(ch or "a", n)
+  end
+
+  -- 1. Plain string chunks: max = LUA_IDSIZE - sizeof(" [string \"...\"] ") = 60 - 17 = 43.
+  for _, n in ipairs({0, 1, 42, 43, 44, 45, 47, 52, 53, 56, 60, 80}) do
+    local name = mk(n, "s")
+    local fn = assert(loadstring("return 1", name))
+    local info = debug.getinfo(fn, "S")
+    local exp = (n <= 43) and ('[string "' .. name .. '"]')
+                          or  ('[string "' .. name:sub(1, 43) .. '..."]')
+    assert(info.short_src == exp,
+           string.format("plain len=%d: got %q, exp %q", n, info.short_src, exp))
+
+    -- Runtime error location uses the exact same short_src.
+    local efn = assert(loadstring("error('BOOM')", name))
+    local ok, err = pcall(efn)
+    assert(not ok and err == exp .. ":1: BOOM",
+           string.format("plain err len=%d: got %q", n, tostring(err)))
+
+    -- Syntax error location uses PUC-Rio 5.1.4 MAXSRC=80 (80 - 17 = 63).
+    local exp_lex = (n <= 63) and ('[string "' .. name .. '"]')
+                              or  ('[string "' .. name:sub(1, 63) .. '..."]')
+    local sfn, serr = loadstring("return @", name)
+    assert(sfn == nil and serr:sub(1, #exp_lex + 3) == exp_lex .. ":1:",
+           string.format("plain syn len=%d: got %q, exp prefix %q", n, tostring(serr), exp_lex))
+  end
+
+  -- 2. Plain string chunks stop ONLY at '\n' or '\r' (preserving '\t' and other ctrl chars).
+  do
+    local tab_cases = {
+      { "a\tb", '[string "a\tb"]' },
+      { "a\001b", '[string "a\001b"]' },
+      { mk(20, "x") .. "\t" .. mk(22, "y"), '[string "' .. mk(20, "x") .. "\t" .. mk(22, "y") .. '"]' },
+      { mk(20, "x") .. "\t" .. mk(23, "y"), '[string "' .. mk(20, "x") .. "\t" .. mk(22, "y") .. '..."]' },
+      { "a\nb", '[string "a..."]' },
+      { "a\rb", '[string "a..."]' },
+      { "\nabc", '[string "..."]' },
+      { "\rabc", '[string "..."]' },
+      { mk(43, "k") .. "\n", '[string "' .. mk(43, "k") .. '..."]' },
+      { mk(43, "k") .. "\r", '[string "' .. mk(43, "k") .. '..."]' },
+      { mk(42, "k") .. "\n" .. "z", '[string "' .. mk(42, "k") .. '..."]' },
+    }
+    for _, tc in ipairs(tab_cases) do
+      local fn = assert(loadstring("return 1", tc[1]))
+      local got = debug.getinfo(fn, "S").short_src
+      assert(got == tc[2], string.format("ctrl %q: got %q, exp %q", tc[1], got, tc[2]))
+    end
+  end
+
+  -- 3. '@' file chunks: max = LUA_IDSIZE - sizeof(" '...' ") = 60 - 8 = 52.
+  for _, n in ipairs({0, 1, 42, 43, 44, 45, 47, 52, 53, 56, 60, 80}) do
+    local body = ""
+    for i = 1, n do body = body .. string.char(97 + ((i - 1) % 26)) end
+    local fn = assert(loadstring("return 1", "@" .. body))
+    local info = debug.getinfo(fn, "S")
+    local exp = (n <= 52) and body or ("..." .. body:sub(n - 52 + 1))
+    assert(info.short_src == exp,
+           string.format("@file len=%d: got %q, exp %q", n, info.short_src, exp))
+  end
+
+  -- 4. '=' custom chunks: verbatim up to LUA_IDSIZE - 1 = 59 bytes.
+  for _, n in ipairs({0, 1, 42, 43, 44, 45, 47, 52, 53, 56, 59, 60, 75}) do
+    local body = ""
+    for i = 1, n do body = body .. string.char(65 + ((i - 1) % 26)) end
+    local fn = assert(loadstring("return 1", "=" .. body))
+    local info = debug.getinfo(fn, "S")
+    local exp = body:sub(1, 59)
+    assert(info.short_src == exp,
+           string.format("=custom len=%d: got %q, exp %q", n, info.short_src, exp))
+  end
+end
+
+-- =========================================================================
 -- PR-3: DST strict.lua pattern (at end so _G metatable doesn't affect earlier tests)
 -- =========================================================================
 do

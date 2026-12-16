@@ -297,6 +297,18 @@ static lua_State *sj_dst_newstate(lua_Alloc f, void *ud)
      environment override must not leak into a game state. */
   if (L) starvejit_set_tnew_presize(L, 0);
 #endif
+#ifdef STARVEJIT_HAS_DISALLOW_BYTECODE
+  /* Mirror Klei DST's unconditional LoadHeader rejection of \x1b bytecode
+     unless explicitly opted out via STARVEJIT_DST_ALLOW_BYTECODE=1. */
+  if (L)
+    starvejit_set_disallow_bytecode(L, !sj_env_is_true("STARVEJIT_DST_ALLOW_BYTECODE"));
+#endif
+#ifdef STARVEJIT_HAS_MSVCR90_STRTOD
+  /* Mirror Vanilla Win64 DST's MSVCR90.dll strtod() parse-time rounding
+     (STARVEJIT-62) via pure-C zero-dependency implementation. */
+  if (L)
+    starvejit_set_msvcr90_strtod(L, 1);
+#endif
 #ifdef STARVEJIT_HAS_RODATA_RANGE
   if (L && g_exe_base && g_profile)
     starvejit_set_rodata_range(L, g_exe_base + g_profile->off_rdata, g_profile->sz_rdata);

@@ -283,6 +283,15 @@ static lua_State *sj_dst_newstate(lua_Alloc f, void *ud)
      environment override must not leak into a game state. */
   if (L) starvejit_set_tnew_presize(L, 0);
 #endif
+#ifdef STARVEJIT_HAS_DISALLOW_BYTECODE
+  /* Mirror Klei DST's unconditional LoadHeader rejection of \x1b bytecode
+     unless explicitly opted out via STARVEJIT_DST_ALLOW_BYTECODE=1. */
+  if (L) {
+    const char *allow_bc = getenv("STARVEJIT_DST_ALLOW_BYTECODE");
+    int allow_bc_on = (allow_bc && allow_bc[0] && strcmp(allow_bc, "0") != 0);
+    starvejit_set_disallow_bytecode(L, !allow_bc_on);
+  }
+#endif
 #ifdef STARVEJIT_HAS_RODATA_RANGE
   if (L && g_pie_base)
     starvejit_set_rodata_range(L, g_pie_base + 0x43d000UL, 0x0d68e8UL);

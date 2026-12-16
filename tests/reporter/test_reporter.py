@@ -815,6 +815,84 @@ scripts/widgets/widget.lua:364 in (method) Kill (Lua) <352-375>
         e_stale, _ = self.single("LuaError", body=c_stale_only)
         self.assertEqual(e_stale["exception"]["values"][0]["value"], "Lua runtime error")
 
+    def test_logupload_trace_block_and_unstamped_prev_clear(self):
+        # STARVEJIT-6J: non-fatal LogUpLoad diagnostic dump blocks
+        # (----ErrorTraceStart By LogUpLoad--- .. ----ErrorTraceEnd By LogUpLoad---)
+        # must emit zero LuaError reports, while real LuaErrors immediately
+        # following ----ErrorTraceEnd By LogUpLoad--- (even same-second) MUST
+        # still be captured, and intervening unstamped lines must clear
+        # prev_stamped_body so a later unstamped traceback never adopts an
+        # unrelated earlier stamped line like "Level: 1 Function Info:".
+        logupload_block = (
+            "[03:55:49]: ----ErrorTraceStart By LogUpLoad---\n"
+            "[03:55:49]: Level: 1 Function Info:\n"
+            "\tsource : scripts/stacktrace.lua\n"
+            "\tname : _TRACEBACK\n"
+            "\t\tLocal err : nil\n"
+            "\t\tLocal inCaseOfPanic : nil\n"
+            "LUA ERROR stack traceback:\n"
+            "\tscripts/stacktrace.lua:124 in (global) _TRACEBACK (Lua) <122-127>\n"
+            "\tscripts/prefabs/heatrock.lua:34 in (method) OnRemoveEntity (Lua) <31-36>\n"
+            "Level: 2 Function Info:\n"
+            "\tsource : scripts/prefabs/heatrock.lua\n"
+            "[03:55:49]: Level: 1 Function Info:\n"
+            "\tsource : scripts/stacktrace.lua\n"
+            "\t\tLocal err : nil\n"
+            "\t\tLocal inCaseOfPanic : nil\n"
+            "LUA ERROR stack traceback:\n"
+            "\tscripts/stacktrace.lua:124 in (global) _TRACEBACK (Lua) <122-127>\n"
+            "\tscripts/prefabs/heatrock.lua:34 in (method) OnRemoveEntity (Lua) <31-36>\n"
+            "[03:55:49]: \n"
+            "\t\t\t\taction : table: 0x1ec01378,\n"
+            "[03:55:49]: \t\t\t\ttags : table: 0x028e6bc7d8,\n"
+            "[03:55:49]: \t\t\t}\n"
+            "[03:55:49]: ----ErrorTraceEnd By LogUpLoad---\n"
+        )
+        # 1. Non-fatal LogUpLoad trace dump alone -> zero reports.
+        self.assertEqual(
+            self.run_case(body=logupload_block + "[03:55:49]: Invalid RPC sender list\n"),
+            [],
+        )
+
+        # 2. Real standard LuaError immediately after LogUpLoad end (same second) -> captured.
+        real_after = (
+            '[03:55:49]: [string "../mods/workshop-1234567890/modmain.lua"]:42: real crash after dump\n'
+            "LUA ERROR stack traceback:\n"
+            "../mods/workshop-1234567890/modmain.lua:42 in (local) DoRefuel (Lua) <38-55>\n"
+        )
+        e_std, _ = self.single("LuaError", body=logupload_block + real_after)
+        ex_std = e_std["exception"]["values"][0]
+        self.assertEqual(ex_std["value"], "real crash after dump")
+        self.assertIn(
+            "../mods/workshop-1234567890/modmain.lua",
+            [f["filename"] for f in ex_std["stacktrace"]["frames"]],
+        )
+
+        # 3. Real reversed-header LuaError immediately after LogUpLoad end (same second) -> captured.
+        reversed_after = (
+            "[03:55:49]: LUA ERROR stack traceback:\n"
+            "bad argument #3 to 'OverrideSkinSymbol' (string expected, got nil)\n"
+            "=[C]:-1 in (method) OverrideSkinSymbol (C) <-1--1>\n"
+            "../mods/workshop-345692228/scripts/musha.lua:204 in (local) apply (Lua) <190-220>\n"
+        )
+        e_rev, _ = self.single("LuaError", body=logupload_block + reversed_after)
+        self.assertEqual(
+            e_rev["exception"]["values"][0]["value"],
+            "bad argument #3 to 'OverrideSkinSymbol' (string expected, got nil)",
+        )
+
+        # 4. Unstamped lines before an unstamped traceback (without LogUpLoad markers)
+        # must clear prev_stamped_body so "Level: 1 Function Info:" is never adopted.
+        unstamped_sep = (
+            "[03:55:49]: Level: 1 Function Info:\n"
+            "\tsource : scripts/stacktrace.lua\n"
+            "\t\tLocal err : nil\n"
+            "LUA ERROR stack traceback:\n"
+            "\tscripts/foo.lua:12 in (local) bar (Lua) <10-20>\n"
+        )
+        e_sep, _ = self.single("LuaError", body=unstamped_sep)
+        self.assertEqual(e_sep["exception"]["values"][0]["value"], "Lua runtime error")
+
     def test_exit_minus_one_is_unexpected_exit(self):
         # STARVEJIT-50/51: external TerminateProcess(-1) (0xffffffff) with no dump
         # and no recorded native crash must classify as UnexpectedExit, NOT NativeCrash.

@@ -436,27 +436,41 @@ void Diagnostics::parse(const string &line)
 
     const string tbody = trim(body);
 
-    // Ignore CRSM (crash_recovery mod) and Insight formatted re-dump blocks so
-    // one error never splits into duplicate header-only or mod-prefixed issues.
-    if (stamped && (tbody == "----------Lua Error Start----------" ||
-                    tbody.find("TRACEBACK\t#") == 0 ||
-                    tbody.find("A crash has occured (THIS DOES NOT MEAN IT WAS INSIGHT") != string::npos ||
-                    tbody.find("A crash has occurred (THIS DOES NOT MEAN IT WAS INSIGHT") != string::npos)) {
+    // Ignore CRSM (crash_recovery mod), Insight, and LogUpLoad formatted dump
+    // blocks so non-fatal traces or re-dumps never emit bogus/duplicate issues.
+    const bool logupload_start = stamped && tbody.find("ErrorTraceStart By LogUpLoad") != string::npos;
+    if (logupload_start ||
+        (stamped && (tbody == "----------Lua Error Start----------" ||
+                     tbody.find("TRACEBACK\t#") == 0 ||
+                     tbody.find("A crash has occured (THIS DOES NOT MEAN IT WAS INSIGHT") != string::npos ||
+                     tbody.find("A crash has occurred (THIS DOES NOT MEAN IT WAS INSIGHT") != string::npos))) {
         if (collecting || header_pending) finish_trace();
         in_crsm_summary = true;
-        crsm_stamp = stamp;
+        crsm_stamp = logupload_start ? "L:" + stamp : stamp;
+        prev_stamped_body.clear();
+        prev_stamp.clear();
         prev_was_lifecycle = true;
         return;
     }
     if (in_crsm_summary) {
-        if (tbody == "----------Lua Error End----------") {
+        const bool in_logupload = crsm_stamp.compare(0, 2, "L:") == 0;
+        if ((!in_logupload && tbody == "----------Lua Error End----------") ||
+            (in_logupload && tbody.find("ErrorTraceEnd By LogUpLoad") != string::npos)) {
             in_crsm_summary = false;
+            crsm_stamp.clear();
+            prev_stamped_body.clear();
+            prev_stamp.clear();
             prev_was_lifecycle = true;
             return;
         }
         bool crsm_line = !stamped ||
             (!body.empty() && (body[0] == ' ' || body[0] == '\t' || body[0] == '#' || body[0] == '@'));
-        if (!crsm_line && stamp == crsm_stamp) {
+        if (!crsm_line && in_logupload) {
+            crsm_line = tbody.empty() ||
+                tbody.find("Level: ") == 0 ||
+                tbody.find("LUA ERROR stack traceback:") == 0 ||
+                tbody.find("stack traceback:") == 0;
+        } else if (!crsm_line && stamp == crsm_stamp) {
             Frame crsm_f;
             string crsm_msg;
             crsm_line = body.find("[string \"") == 0 ||
@@ -474,6 +488,7 @@ void Diagnostics::parse(const string &line)
             return;
         }
         in_crsm_summary = false;
+        crsm_stamp.clear();
     }
 
     // Ignore multiline embedded debug.traceback() printed inside stacktrace.lua's
@@ -552,7 +567,9 @@ void Diagnostics::parse(const string &line)
 
     // Recognize unstamped [string "..."] error headers (e.g. immediately after
     // "MOD ERROR: ..." or nested inside a modimport error header) before
-    // dropping unstamped non-error lines.
+    // dropping unstamped non-error lines. Clear prev_stamped_body/prev_stamp so
+    // an intervening unstamped dump cannot leak a prior stamped line into a
+    // later unstamped traceback.
     if (!stamped) {
         Frame f;
         string msg;
@@ -563,6 +580,8 @@ void Diagnostics::parse(const string &line)
             header_pending = true;
             prev_was_lifecycle = false;
         }
+        prev_stamped_body.clear();
+        prev_stamp.clear();
         return;
     }
 

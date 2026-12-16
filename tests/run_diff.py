@@ -95,6 +95,51 @@ local function outer_l() return inner_c() end
 local i1, i2 = outer_l()
 print("L2C:", i1.what, tostring(i1.name), i2.what, string.format("%q", tostring(i2.name)))
 """,
+    "chunkid_short_src_parity": r"""
+local function mk(n, base)
+  local t = {}
+  for i = 1, n do t[i] = string.char(base + ((i - 1) % 26)) end
+  return table.concat(t)
+end
+for _, n in ipairs({0, 1, 42, 43, 44, 45, 47, 52, 53, 56, 59, 60, 63, 64, 72, 73, 79, 80}) do
+  local ps = mk(n, 97)
+  local fp = assert(loadstring("error('E')", ps))
+  local okp, ep = pcall(fp)
+  local _, sp = loadstring("return @", ps)
+  local sp_pfx = sp:match("^(.-):1:")
+  print("P", n, debug.getinfo(fp, "S").short_src, okp, ep, sp_pfx)
+
+  local fa = assert(loadstring("error('E')", "@" .. ps))
+  local oka, ea = pcall(fa)
+  local _, sa = loadstring("return @", "@" .. ps)
+  local sa_pfx = sa:match("^(.-):1:")
+  print("A", n, debug.getinfo(fa, "S").short_src, oka, ea, sa_pfx)
+
+  local fq = assert(loadstring("error('E')", "=" .. ps))
+  local okq, eq = pcall(fq)
+  local _, sq = loadstring("return @", "=" .. ps)
+  local sq_pfx = sq:match("^(.-):1:")
+  print("Q", n, debug.getinfo(fq, "S").short_src, okq, eq, sq_pfx)
+end
+local ctrl = {
+  "a\tb",
+  "a\001b",
+  mk(20, 97) .. "\t" .. mk(22, 65),
+  mk(20, 97) .. "\t" .. mk(23, 65),
+  "a\nb",
+  "a\rb",
+  "\nabc",
+  "\rabc",
+  mk(43, 97) .. "\n",
+  mk(43, 97) .. "\r",
+  mk(42, 97) .. "\nz",
+}
+for i, s in ipairs(ctrl) do
+  local f = assert(loadstring("error('E')", s))
+  local ok, e = pcall(f)
+  print("C", i, debug.getinfo(f, "S").short_src, ok, e)
+end
+""",
     "closures_upvalues_loops": r"""
 local function mk(base)
   local acc = base
