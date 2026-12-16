@@ -2142,9 +2142,29 @@ static int         g_pw_str_comps_ref = LUA_NOREF;
 static int         g_pw_str_index_ref = LUA_NOREF;
 static int         g_pw_str_under_ref = LUA_NOREF;
 static int         g_pw_str_metatable_ref = LUA_NOREF;
-static lua_State  *g_flush_ents_L = NULL;
-static const void *g_flush_ents_ptr = NULL;
-static int         g_flush_ents_ref = LUA_NOREF;
+static lua_State    *g_flush_ents_L = NULL;
+static global_State *g_flush_ents_g = NULL;
+static const void   *g_flush_ents_ptr = NULL;
+static int           g_flush_ents_ref = LUA_NOREF;
+static const GCstr  *g_flush_str_ents = NULL;
+static int           g_flush_str_ents_ref = LUA_NOREF;
+
+static void sj_pw_ensure_state(lua_State *L)
+{
+  if (L != g_pw_L) {
+    g_pw_L = L;
+    g_pw_stock_fn_ptr = NULL;
+    g_pw_class_idx_found = 0;
+    g_pw_class_idx_ref = LUA_NOREF;
+    g_pw_class_idx_ptr = NULL;
+    g_pw_str_onpw_ref = LUA_NOREF;
+    g_pw_str_comps_ref = LUA_NOREF;
+    g_pw_str_index_ref = LUA_NOREF;
+    g_pw_str_under_ref = LUA_NOREF;
+    g_pw_str_metatable_ref = LUA_NOREF;
+    sj_pw_mt_cache_invalidate_global();
+  }
+}
 
 static void sj_pw_ensure_str_refs(lua_State *L)
 {
@@ -2338,12 +2358,62 @@ static int sj_pw_check_components_cached(lua_State *L, int ents_idx,
   return 1;
 }
 
+/* R4 P0-1: 100% GC-free raw string-key lookup on GCtab* (handles both SJShape
+   and hash tables with zero lj_gc_check, zero metamethods, zero stack touches).
+   Only inspects non-nil slots so swept/dead hash keys are never read. */
+static cTValue *sj_tab_rawget_cstr_gcfree(const GCtab *t, const char *lit,
+                                          uint32_t len, const GCstr **out_str)
+{
+  uint32_t i;
+  if (!t)
+    return NULL;
+#if defined(STARVEJIT) && LJ_GC64
+  if (sj_tab_is_shaped(t)) {
+    const SJShape *sh = sj_tab_shape(t);
+    const TValue *slots = tvref(t->array);
+    uint32_t nk = (uint32_t)sh->nkeys;
+    for (i = 0; i < nk; i++) {
+      const GCstr *k = sh->keys[i];
+      if (k && k->len == len && memcmp(strdata(k), lit, len) == 0) {
+        if (out_str && !tvisnil(&slots[i]))
+          *out_str = k;
+        return &slots[i];
+      }
+    }
+    return NULL;
+  }
+#endif
+  {
+    const Node *nd = noderef(t->node);
+    uint32_t hm = t->hmask;
+    for (i = 0; i <= hm; i++) {
+      if (!tvisnil(&nd[i].val) && tvisstr(&nd[i].key)) {
+        const GCstr *k = strV(&nd[i].key);
+        if (k->len == len && memcmp(strdata(k), lit, len) == 0) {
+          if (out_str)
+            *out_str = k;
+          return &nd[i].val;
+        }
+      }
+    }
+  }
+  return NULL;
+}
+
 /* Push _G.Ents onto L's stack (using per-FlushPendingEntities cached ref when
    active, eliminating thousands of lua_getfield(G, "Ents") calls). Returns 1
    with Ents on top of stack, or 0 (stack unchanged) if Ents is not a table. */
 static int sj_flush_push_ents(lua_State *L)
 {
   SjFlushWakeBatch *b = g_flush_wake_batch;
+  const GCtab *env;
+  cTValue *etv;
+
+  if (g_flush_ents_L == NULL || G(L) != g_flush_ents_g) {
+    g_flush_ents_g = G(L);
+    g_flush_str_ents = NULL;
+    g_flush_str_ents_ref = LUA_NOREF;
+  }
   if (L != g_flush_ents_L) {
     g_flush_ents_L = L;
     g_flush_ents_ptr = NULL;
@@ -2351,21 +2421,41 @@ static int sj_flush_push_ents(lua_State *L)
   }
   if (b && b->L == (void *)L && b->ents_verified == 1 &&
       g_flush_ents_ref != LUA_NOREF) {
+    if (!lua_checkstack(L, 2))
+      return 0;
     lua_rawgeti(L, LUA_REGISTRYINDEX, g_flush_ents_ref);
     if (lua_istable(L, -1))
       return 1;
     lua_pop(L, 1);
     b->ents_verified = 0;
   }
-  /* R3 P1-6: Raw lookup only so _G.__index metamethods never run while
-     callers hold live raw GCtab* pointers (mirrors Win64 05_db_core_leaves.inc). */
-  lua_pushliteral(L, "Ents");
-  lua_rawget(L, LUA_GLOBALSINDEX);
-  if (!lua_istable(L, -1)) {
-    lua_pop(L, 1);
+  /* R3 P1-6 + R4 P0-1: Raw GC-free lookup on L->env so neither _G.__index
+     metamethods nor lua_pushliteral -> lj_gc_check (__gc finalizers) can run. */
+  env = tabref(L->env);
+  if (!env) {
     if (b && b->L == (void *)L) b->ents_verified = -1;
     return 0;
   }
+  if (g_flush_str_ents) {
+    etv = sj_lj_tab_getstr_fast(env, g_flush_str_ents);
+  } else {
+    const GCstr *found_k = NULL;
+    etv = sj_tab_rawget_cstr_gcfree(env, "Ents", 4u, &found_k);
+    if (found_k && lua_checkstack(L, 4)) {
+      if (g_flush_str_ents_ref != LUA_NOREF)
+        luaL_unref(L, LUA_REGISTRYINDEX, g_flush_str_ents_ref);
+      setstrV(L, L->top, found_k);
+      L->top++;
+      g_flush_str_ents_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+      g_flush_str_ents = found_k;
+    }
+  }
+  if (!etv || !tvistab(etv) || !lua_checkstack(L, 4)) {
+    if (b && b->L == (void *)L) b->ents_verified = -1;
+    return 0;
+  }
+  settabV(L, L->top, tabV(etv));
+  L->top++;
   if (b) {
     const void *p = lua_topointer(L, -1);
     if (p != g_flush_ents_ptr || g_flush_ents_ref == LUA_NOREF) {
@@ -2381,62 +2471,114 @@ static int sj_flush_push_ents(lua_State *L)
   return 1;
 }
 
-static void sj_pw_discover_class_index(lua_State *L, int ents_idx, uint32_t guid)
+static int sj_pw_try_pin_class_index_slot(lua_State *L, cTValue *val,
+                                          const GCstr *s_idx)
 {
-  int base_top;
+  const GCtab *mt;
+  cTValue *idx_tv;
+  GCfunc *fn;
+  const GCproto *pt;
+
+  if (!tvistab(val))
+    return 0;
+  mt = tabref(tabV(val)->metatable);
+  if (!mt)
+    return 0;
+  /* R3 P1-6 + R4 P0-1: Raw GCtab lookup + direct GCproto inspection (zero
+     metamethods, zero lua_pushliteral / lua_getinfo / lj_gc_check). */
+  idx_tv = sj_lj_tab_getstr_fast(mt, s_idx);
+  if (!idx_tv || !tvisfunc(idx_tv))
+    return 0;
+  fn = funcV(idx_tv);
+  if (!isluafunc(fn))
+    return 0;
+  pt = funcproto(fn);
+  if (pt->firstline != 28 ||
+      !sj_source_is_stock_script(strdata(proto_chunkname(pt)),
+                                 "scripts/class.lua"))
+    return 0;
+  if (!lua_checkstack(L, 4))
+    return 0;
+  sj_pw_ensure_state(L);
+  if (g_pw_class_idx_ref != LUA_NOREF)
+    luaL_unref(L, LUA_REGISTRYINDEX, g_pw_class_idx_ref);
+  setfuncV(L, L->top, fn);
+  L->top++;
+  g_pw_class_idx_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  g_pw_class_idx_ptr = (const void *)fn;
+  g_pw_class_idx_found = 1;
+  return 1;
+}
+
+static void sj_pw_discover_class_index_gctab(lua_State *L, const GCtab *comps)
+{
+  const GCstr *s_idx;
+  uint32_t i, asz, hm;
   int comp_checked = 0;
 
-  if (!lua_checkstack(L, 8))
+  if (!L || !comps)
     return;
-  base_top = lua_gettop(L);
-
-  if (guid <= (uint32_t)INT32_MAX) {
-    lua_rawgeti(L, ents_idx, (int)guid);
-  } else {
-    lua_pushnumber(L, (lua_Number)guid);
-    lua_rawget(L, ents_idx);
-  }
-  if (!lua_istable(L, -1)) {
-    lua_settop(L, base_top);
+  sj_pw_ensure_state(L);
+  s_idx = mmname_str(G(L), MM_index);
+  if (!s_idx)
     return;
-  }
-
-  /* R3 P1-6: Raw lookup only (never invoke metamethods during GCtab* probe). */
-  lua_pushliteral(L, "components");
-  lua_rawget(L, -2);
-  if (!lua_istable(L, -1)) {
-    lua_settop(L, base_top);
-    return;
-  }
-
-  lua_pushnil(L);
-  while (comp_checked < 32 && lua_next(L, -2) != 0) {
-    comp_checked++;
-    if (lua_istable(L, -1) && lua_getmetatable(L, -1)) {
-      lua_pushliteral(L, "__index");
-      lua_rawget(L, -2);
-      if (lua_isfunction(L, -1)) {
-        lua_Debug ar;
-        memset(&ar, 0, sizeof(ar));
-        lua_pushvalue(L, -1);
-        if (lua_getinfo(L, ">S", &ar) &&
-            sj_source_is_stock_script(ar.source, "scripts/class.lua") &&
-            ar.linedefined == 28) {
-          if (g_pw_class_idx_ref != LUA_NOREF)
-            luaL_unref(L, LUA_REGISTRYINDEX, g_pw_class_idx_ref);
-          g_pw_class_idx_ptr = lua_topointer(L, -1);
-          lua_pushvalue(L, -1);
-          g_pw_class_idx_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-          g_pw_class_idx_found = 1;
-          lua_settop(L, base_top);
-          return;
-        }
-      }
-      lua_pop(L, 2); /* __index + mt */
+#if defined(STARVEJIT) && LJ_GC64
+  if (sj_tab_is_shaped(comps)) {
+    const SJShape *sh = sj_tab_shape(comps);
+    const TValue *slots = tvref(comps->array);
+    uint32_t nk = (uint32_t)sh->nkeys;
+    for (i = 0; i < nk; i++) {
+      if (tvisnil(&slots[i])) continue;
+      if (comp_checked++ >= 32) return;
+      if (sj_pw_try_pin_class_index_slot(L, &slots[i], s_idx))
+        return;
     }
-    lua_pop(L, 1); /* value; keep key for lua_next */
+    return;
   }
-  lua_settop(L, base_top);
+#endif
+  asz = comps->asize;
+  if (asz > 0) {
+    const TValue *arr = tvref(comps->array);
+    for (i = 0; i < asz; i++) {
+      if (tvisnil(&arr[i])) continue;
+      if (comp_checked++ >= 32) return;
+      if (sj_pw_try_pin_class_index_slot(L, &arr[i], s_idx))
+        return;
+    }
+  }
+  hm = comps->hmask;
+  {
+    const Node *nd = noderef(comps->node);
+    for (i = 0; i <= hm; i++) {
+      if (tvisnil(&nd[i].val)) continue;
+      if (comp_checked++ >= 32) return;
+      if (sj_pw_try_pin_class_index_slot(L, &nd[i].val, s_idx))
+        return;
+    }
+  }
+}
+
+static void sj_pw_discover_class_index(lua_State *L, int ents_idx, uint32_t guid)
+{
+  const GCtab *ents_tab, *inst;
+  cTValue *inst_tv, *comps_tv;
+
+  if (!L || !lua_istable(L, ents_idx))
+    return;
+  ents_tab = (const GCtab *)lua_topointer(L, ents_idx);
+  inst_tv = sj_lj_tab_getu32_fast(ents_tab, guid);
+  if (!inst_tv || !tvistab(inst_tv))
+    return;
+  inst = tabV(inst_tv);
+  comps_tv =
+#ifdef STARVEJIT_HAS_DIRECT_CFUNC
+      (g_pw_ro_L == L && g_pw_ro_str_comps != NULL)
+      ? sj_lj_tab_getstr_fast(inst, g_pw_ro_str_comps) :
+#endif
+      sj_tab_rawget_cstr_gcfree(inst, "components", 10u, NULL);
+  if (!comps_tv || !tvistab(comps_tv))
+    return;
+  sj_pw_discover_class_index_gctab(L, tabV(comps_tv));
 }
 
 #ifdef STARVEJIT_HAS_DIRECT_CFUNC
@@ -2535,7 +2677,9 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
       lua_pushliteral(L, "OnPhysicsWake");
       lua_rawget(L, LUA_GLOBALSINDEX);
       {
-        const void *fn_ptr = lua_isfunction(L, -1) ? lua_topointer(L, -1) : NULL;
+        const void *fn_ptr = (lua_isfunction(L, -1) &&
+                              tabref(funcV(L->top - 1)->c.env) == tabref(L->env))
+                             ? lua_topointer(L, -1) : NULL;
         lua_pop(L, 1);
         if (!g_pw_stock_fn_ptr || fn_ptr != g_pw_stock_fn_ptr) {
           b->pw_verified = -1;
@@ -2547,7 +2691,8 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
   } else {
     lua_pushliteral(L, "OnPhysicsWake");
     lua_rawget(L, LUA_GLOBALSINDEX);
-    if (!lua_isfunction(L, -1)) {
+    if (!lua_isfunction(L, -1) ||
+        tabref(funcV(L->top - 1)->c.env) != tabref(L->env)) {
       lua_settop(L, top);
       if (b) { b->L = (void *)L; b->pw_verified = -1; }
       goto run_lua;
@@ -2604,7 +2749,8 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
       g_ps_ro_stock_fn = NULL;
       lua_pushliteral(L, "OnPhysicsSleep");
       lua_rawget(L, LUA_GLOBALSINDEX);
-      if (lua_isfunction(L, -1)) {
+      if (lua_isfunction(L, -1) &&
+          tabref(funcV(L->top - 1)->c.env) == tabref(L->env)) {
         const void *ps_fn = lua_topointer(L, -1);
         lua_Debug ar_ps;
         memset(&ar_ps, 0, sizeof(ar_ps));
@@ -2670,6 +2816,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
   }
 #else
   (void)sj_pw_discover_class_index;
+  (void)sj_pw_discover_class_index_gctab;
   (void)sj_pw_check_components_cached;
   rc = starvejit_has_child_field(L, ents_idx, guid, "OnPhysicsWake", "components");
 #endif
@@ -2691,6 +2838,41 @@ run_lua:
   g_flush_wake_batch = NULL;
   return 0;
 }
+
+#ifdef STARVEJIT_OPT_UNIT_TEST
+SJ_OPT_API int sj_opt_ut_try_skip_pw_capi_only(void *phys_comp, int in_batch,
+                                               int pw_verified, int pw_recheck,
+                                               int flush_fast, int empu_v2,
+                                               int *pw_verified_out)
+{
+  const uint8_t *p = (const uint8_t *)phys_comp;
+  const uint8_t *ent = p ? *(const uint8_t *const *)(p + 0x18) : NULL;
+  const uint8_t *sim = ent ? *(const uint8_t *const *)(ent + 0xc8) : NULL;
+  lua_State *L = sim ? *(lua_State *const *)(sim + 0xd8) : NULL;
+  SjFlushWakeBatch batch;
+  SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+  int saved_r28 = g_opt_empu_phase_a_r28;
+  int saved_ff = g_opt_flush_fast;
+  int saved_v2 = g_opt_empu_v2;
+  int rc;
+  memset(&batch, 0, sizeof(batch));
+  batch.L = (void *)L;
+  batch.pw_verified = pw_verified;
+  batch.pw_recheck = pw_recheck;
+  g_flush_wake_batch = in_batch ? &batch : NULL;
+  g_opt_empu_phase_a_r28 = 0;
+  g_opt_flush_fast = flush_fast;
+  g_opt_empu_v2 = empu_v2;
+  rc = sj_try_skip_on_physics_wake(phys_comp);
+  g_flush_wake_batch = saved_b;
+  g_opt_empu_phase_a_r28 = saved_r28;
+  g_opt_flush_fast = saved_ff;
+  g_opt_empu_v2 = saved_v2;
+  if (pw_verified_out)
+    *pw_verified_out = batch.pw_verified;
+  return rc;
+}
+#endif
 
 #ifndef STARVEJIT_OPT_UNIT_TEST
 static int install_opt_phys_wake_skip(void)

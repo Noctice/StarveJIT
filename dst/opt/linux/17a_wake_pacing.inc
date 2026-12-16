@@ -424,10 +424,12 @@ enum {
   SJ_WKK_ENTITYSCRIPT,
   SJ_WKK_NEWINDEX,
   SJ_WKK_METATABLE,
+  SJ_WKK_ENTS,
   SJ_WKK_COUNT
 };
 
 static lua_State    *g_wk_keys_L = NULL;
+static global_State *g_wk_keys_g = NULL;
 static int           g_wk_key_refs[SJ_WKK_COUNT];
 static const GCstr  *g_wk_key_gstrs[SJ_WKK_COUNT];
 static int           g_wk_keys_ready = 0;
@@ -440,23 +442,33 @@ static void sj_wk_keys_ensure(lua_State *L)
     "PushEvent", "PushEvent_Internal",
     "_EnableBrain_Internal", "_DisableBrain_Internal", "IsInLimbo",
     "event_listeners", "entitywake", "entitysleep",
-    "components", "__index", "_", "EntityScript", "__newindex", "__metatable"
+    "components", "__index", "_", "EntityScript", "__newindex", "__metatable",
+    "Ents"
   };
   int i;
-  if (L != g_wk_keys_L) {
+  if (L != g_wk_keys_L || G(L) != g_wk_keys_g) {
     g_wk_keys_L = L;
+    g_wk_keys_g = G(L);
     g_wk_keys_ready = 0;
     for (i = 0; i < SJ_WKK_COUNT; i++) {
       g_wk_key_refs[i] = LUA_NOREF;
       g_wk_key_gstrs[i] = NULL;
     }
   }
-  if (g_wk_keys_ready)
+  if (g_wk_keys_ready || !lua_checkstack(L, 4))
     return;
-  for (i = 0; i < SJ_WKK_COUNT; i++) {
-    lua_pushstring(L, k_names[i]);
-    g_wk_key_gstrs[i] = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
-    g_wk_key_refs[i] = luaL_ref(L, LUA_REGISTRYINDEX);
+  {
+    SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+    uint32_t seq0 = g_ew_es_lua_ran_seq + g_pw_lua_ran_seq;
+    g_flush_wake_batch = NULL;
+    for (i = 0; i < SJ_WKK_COUNT; i++) {
+      lua_pushstring(L, k_names[i]);
+      g_wk_key_gstrs[i] = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
+      g_wk_key_refs[i] = luaL_ref(L, LUA_REGISTRYINDEX);
+    }
+    g_flush_wake_batch = saved_b;
+    if ((g_ew_es_lua_ran_seq + g_pw_lua_ran_seq) != seq0)
+      sj_flush_batch_invalidate_lua();
   }
   g_wk_keys_ready = 1;
 }
@@ -700,9 +712,17 @@ static int sj_wk_check_components_table_gctab(const GCtab *comps,
 static const GCtab *sj_flush_get_ents_gctab(lua_State *L)
 {
   SjFlushWakeBatch *b = g_flush_wake_batch;
-  if (b && b->L == (void *)L && b->ents_verified == 1 &&
-      g_flush_ents_L == L && g_flush_ents_ptr != NULL) {
-    return (const GCtab *)g_flush_ents_ptr;
+  if (b && b->L == (void *)L && b->ents_verified != 0) {
+    if (b->ents_verified < 0)
+      return NULL;
+    if (g_flush_ents_L == L && g_flush_ents_ptr != NULL)
+      return (const GCtab *)g_flush_ents_ptr;
+  }
+  if (!b && g_wk_keys_ready && g_wk_keys_L == L &&
+      g_wk_key_gstrs[SJ_WKK_ENTS] != NULL) {
+    const GCtab *env = tabref(L->env);
+    cTValue *etv = env ? sj_lj_tab_getstr_fast(env, g_wk_key_gstrs[SJ_WKK_ENTS]) : NULL;
+    return (etv && tvistab(etv)) ? tabV(etv) : NULL;
   }
   if (!sj_flush_push_ents(L))
     return NULL;
@@ -746,13 +766,21 @@ static int sj_verify_stock_entity_sleep(lua_State *L)
     g_es_on_sleep_ref = LUA_NOREF;
   }
 
-  /* R3 P1-6 / P2-13: Use rawget on all global & class verification probes. */
-  lua_pushliteral(L, "OnEntitySleep");
-  lua_rawget(L, LUA_GLOBALSINDEX);
-  if (!sj_verify_fn_source(L, -1, "scripts/mainfunctions.lua", &g_es_stock_sleep_fn))
+  /* R4 P0-1: Pre-intern all verification keys FIRST (with g_flush_wake_batch
+     suspended) so all subsequent lookups use registry refs with 0 lj_gc_check. */
+  sj_wk_keys_ensure(L);
+  if (!g_wk_keys_ready || !lua_checkstack(L, 6))
     goto done;
 
-  lua_pushliteral(L, "EntityScript");
+  /* R3 P1-6 / P2-13 + R4 P1-3: Rawget + verify closure env == thread env. */
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_ON_SLEEP]);
+  lua_rawget(L, LUA_GLOBALSINDEX);
+  if (!lua_isfunction(L, -1) ||
+      tabref(funcV(L->top - 1)->c.env) != tabref(L->env) ||
+      !sj_verify_fn_source(L, -1, "scripts/mainfunctions.lua", &g_es_stock_sleep_fn))
+    goto done;
+
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_ENTITYSCRIPT]);
   lua_rawget(L, LUA_GLOBALSINDEX);
   if (!lua_istable(L, -1))
     goto done;
@@ -760,64 +788,63 @@ static int sj_verify_stock_entity_sleep(lua_State *L)
 
   /* R3 P1-7: Verify rawget(EntityScript, "__index") == EntityScript and no
      parent metatable __index so raw inst-field probes cannot miss overrides. */
-  lua_pushliteral(L, "__index");
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_INDEX]);
   lua_rawget(L, es_idx);
   if (!lua_rawequal(L, -1, es_idx))
     goto done;
   lua_pop(L, 1);
 
   if (lua_getmetatable(L, es_idx)) {
-    lua_pushliteral(L, "__index");
+    lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_INDEX]);
     lua_rawget(L, -2);
     if (!lua_isnil(L, -1))
       goto done;
     lua_pop(L, 2);
   }
 
-  /* Verify EntityScript has no __newindex so clearing sleepstatepending in C is exact. */
-  lua_pushliteral(L, "__newindex");
+  /* R4 P1-1: Reject non-nil EntityScript.__newindex completely (even when raw
+     inst.sleepstatepending is nil, Lua 5.1 invokes __newindex on `t.k = nil`). */
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_NEWINDEX]);
   lua_rawget(L, es_idx);
-  if (lua_isnil(L, -1))
-    g_es_stock_es_mt = lua_topointer(L, es_idx);
-  else
-    g_es_stock_es_mt = NULL;
+  if (!lua_isnil(L, -1))
+    goto done;
+  g_es_stock_es_mt = lua_topointer(L, es_idx);
   lua_pop(L, 1);
 
-  lua_pushliteral(L, "OnEntitySleep");
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_ON_SLEEP]);
   lua_rawget(L, es_idx);
   if (!lua_isnil(L, -1))
     goto done;
   lua_pop(L, 1);
 
-  lua_pushliteral(L, "PushEvent");
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_PUSH_EV]);
   lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_es_stock_push_ev_fn))
     goto done;
   lua_pop(L, 1);
 
-  lua_pushliteral(L, "PushEvent_Internal");
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_PUSH_EV_INT]);
   lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_es_stock_push_ev_int_fn))
     goto done;
   lua_pop(L, 1);
 
-  lua_pushliteral(L, "_DisableBrain_Internal");
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_DIS_BRAIN]);
   lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_es_stock_disable_brain_fn))
     goto done;
 
-  sj_wk_keys_ensure(L);
-  if (g_es_on_sleep_ref == LUA_NOREF) {
-    lua_pushliteral(L, "OnEntitySleep");
-    g_es_on_sleep_str = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
-    g_es_on_sleep_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-  }
+  g_es_on_sleep_str = g_wk_key_gstrs[SJ_WKK_ON_SLEEP];
+  g_es_on_sleep_ref = g_wk_key_refs[SJ_WKK_ON_SLEEP];
   g_es_g_tab = tabref(L->env);
   g_es_verified_ok = 1;
   ok = 1;
 done:
-  if (!ok)
+  if (!ok) {
+    g_es_stock_es_mt = NULL;
+    g_es_g_tab = NULL;
     g_es_verified_ok = -1;
+  }
   lua_settop(L, top);
   return ok;
 }
@@ -856,11 +883,13 @@ static int sj_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid)
        with zero Lua C-API calls or lua_getinfo. */
     if (g_es_verified_ok < 0)
       return 0;
-    if (g_es_g_tab && g_es_on_sleep_str && g_es_stock_sleep_fn &&
+    if (g_es_g_tab && g_es_g_tab == tabref(L->env) &&
+        g_es_on_sleep_str && g_es_stock_sleep_fn &&
         g_es_stock_es_mt && g_wk_keys_ready && g_wk_keys_L == L) {
       int fast_ok = 0;
       cTValue *fv = sj_lj_tab_getstr_fast(g_es_g_tab, g_es_on_sleep_str);
-      if (fv && tvisfunc(fv) && (const void *)funcV(fv) == g_es_stock_sleep_fn) {
+      if (fv && tvisfunc(fv) && (const void *)funcV(fv) == g_es_stock_sleep_fn &&
+          tabref(funcV(fv)->c.env) == g_es_g_tab) {
         cTValue *esv = sj_lj_tab_getstr_fast(g_es_g_tab, g_wk_key_gstrs[SJ_WKK_ENTITYSCRIPT]);
         if (esv && tvistab(esv) && (const void *)tabV(esv) == g_es_stock_es_mt) {
           const GCtab *es = tabV(esv);
@@ -941,26 +970,14 @@ static int sj_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid)
                 no_sleep = 1;
             } else if (tvistab(tv)) {
               const GCtab *comps = tabV(tv);
-              if (tabref(comps->metatable) == NULL && sj_lj_tab_is_empty_fast(comps)) {
+              if (tabref(comps->metatable) != NULL) {
+                no_sleep = 0;
+              } else if (sj_lj_tab_is_empty_fast(comps)) {
                 no_sleep = 1;
               } else {
-                if (L != g_pw_L) {
-                  g_pw_L = L;
-                  g_pw_stock_fn_ptr = NULL;
-                  g_pw_class_idx_found = 0;
-                  g_pw_class_idx_ref = LUA_NOREF;
-                  g_pw_class_idx_ptr = NULL;
-                  g_pw_str_onpw_ref = LUA_NOREF;
-                  g_pw_str_comps_ref = LUA_NOREF;
-                  g_pw_str_index_ref = LUA_NOREF;
-                  g_pw_str_under_ref = LUA_NOREF;
-                  g_pw_str_metatable_ref = LUA_NOREF;
-                  sj_pw_mt_cache_invalidate_global();
-                }
-                if (!g_pw_class_idx_found && sj_flush_push_ents(L)) {
-                  sj_pw_discover_class_index(L, lua_gettop(L), guid);
-                  lua_pop(L, 1);
-                }
+                sj_pw_ensure_state(L);
+                if (!g_pw_class_idx_found)
+                  sj_pw_discover_class_index_gctab(L, comps);
                 no_sleep = sj_wk_check_components_table_gctab(
                     comps, g_wk_key_gstrs[SJ_WKK_ON_SLEEP], g_pw_class_idx_ptr,
                     b ? g_es_r12_mt_ptrs : NULL,
@@ -978,48 +995,45 @@ static int sj_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid)
           }
           return 0;
         }
+        return 0;
       } else {
         return 0;
       }
     }
+    return 0;
   }
 
+  if (!g_es_stock_es_mt)
+    return 0;
   top = lua_gettop(L);
   if (sj_flush_push_ents(L)) {
     int ents_idx = lua_gettop(L);
-    int has_any = starvejit_table_has_any_nonzero_field(
-        L, ents_idx, guid, k_sleep_fields, 10);
-    if (has_any == 0) {
-      int has_ev = starvejit_table_nested_has_key(
-          L, ents_idx, guid, "event_listeners", "entitysleep");
-      if (has_ev == 0) {
-        int no_sleep;
-        if (L != g_pw_L) {
-          g_pw_L = L;
-          g_pw_stock_fn_ptr = NULL;
-          g_pw_class_idx_found = 0;
-          g_pw_class_idx_ref = LUA_NOREF;
-          g_pw_class_idx_ptr = NULL;
-          g_pw_str_onpw_ref = LUA_NOREF;
-          g_pw_str_comps_ref = LUA_NOREF;
-          g_pw_str_index_ref = LUA_NOREF;
-          g_pw_str_under_ref = LUA_NOREF;
-          g_pw_str_metatable_ref = LUA_NOREF;
-          sj_pw_mt_cache_invalidate_global();
+    const GCtab *ents_t = (const GCtab *)lua_topointer(L, ents_idx);
+    cTValue *itv = sj_lj_tab_getu32_fast(ents_t, guid);
+    if (itv && tvistab(itv) &&
+        (const void *)tabref(tabV(itv)->metatable) == g_es_stock_es_mt) {
+      int has_any = starvejit_table_has_any_nonzero_field(
+          L, ents_idx, guid, k_sleep_fields, 10);
+      if (has_any == 0) {
+        int has_ev = starvejit_table_nested_has_key(
+            L, ents_idx, guid, "event_listeners", "entitysleep");
+        if (has_ev == 0) {
+          int no_sleep;
+          sj_pw_ensure_state(L);
+          if (!g_pw_class_idx_found)
+            sj_pw_discover_class_index(L, ents_idx, guid);
+          if (b)
+            sj_r12_api_mt_sync_epoch(g_es_r12_mt_states, sizeof(g_es_r12_mt_states),
+                                     &g_es_r12_api_last_epoch);
+          no_sleep = starvejit_check_components_no_field(
+              L, ents_idx, guid, "OnEntitySleep", 13u,
+              g_pw_class_idx_ptr,
+              b ? g_es_r12_mt_ptrs : NULL,
+              b ? g_es_r12_mt_states : NULL,
+              SJ_PW_MT_CACHE_SIZE - 1u);
+          skip = sj_entity_sleep_skip_decide(1, has_any, has_ev,
+                                             (no_sleep == 1) ? 1 : 0);
         }
-        if (!g_pw_class_idx_found)
-          sj_pw_discover_class_index(L, ents_idx, guid);
-        if (b)
-          sj_r12_api_mt_sync_epoch(g_es_r12_mt_states, sizeof(g_es_r12_mt_states),
-                                   &g_es_r12_api_last_epoch);
-        no_sleep = starvejit_check_components_no_field(
-            L, ents_idx, guid, "OnEntitySleep", 13u,
-            g_pw_class_idx_ptr,
-            b ? g_es_r12_mt_ptrs : NULL,
-            b ? g_es_r12_mt_states : NULL,
-            SJ_PW_MT_CACHE_SIZE - 1u);
-        skip = sj_entity_sleep_skip_decide(1, has_any, has_ev,
-                                           (no_sleep == 1) ? 1 : 0);
       }
     }
   }
@@ -1063,13 +1077,14 @@ SJ_OPT_API int sj_entity_wake_skip_decide(int stock_ok, int has_any_field,
 #endif
 
 #if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
-static lua_State  *g_ew_stock_L = NULL;
-static const void *g_ew_stock_wake_fn = NULL;
-static const void *g_ew_stock_push_ev_fn = NULL;
-static const void *g_ew_stock_push_ev_int_fn = NULL;
-static const void *g_ew_stock_enable_brain_fn = NULL;
-static const void *g_ew_stock_is_in_limbo_fn = NULL;
-static const void *g_ew_stock_es_mt = NULL;
+static lua_State    *g_ew_stock_L = NULL;
+static global_State *g_ew_stock_g = NULL;
+static const void   *g_ew_stock_wake_fn = NULL;
+static const void   *g_ew_stock_push_ev_fn = NULL;
+static const void   *g_ew_stock_push_ev_int_fn = NULL;
+static const void   *g_ew_stock_enable_brain_fn = NULL;
+static const void   *g_ew_stock_is_in_limbo_fn = NULL;
+static const void   *g_ew_stock_es_mt = NULL;
 
 static int sj_verify_stock_entity_wake(lua_State *L)
 {
@@ -1077,8 +1092,9 @@ static int sj_verify_stock_entity_wake(lua_State *L)
   int es_idx;
   int ok = 0;
 
-  if (L != g_ew_stock_L) {
+  if (G(L) != g_ew_stock_g || L != g_ew_stock_L) {
     g_ew_stock_L = L;
+    g_ew_stock_g = G(L);
     g_ew_stock_wake_fn = NULL;
     g_ew_stock_push_ev_fn = NULL;
     g_ew_stock_push_ev_int_fn = NULL;
@@ -1087,13 +1103,21 @@ static int sj_verify_stock_entity_wake(lua_State *L)
     g_ew_stock_es_mt = NULL;
   }
 
-  /* R3 P1-6 / P2-13: Use rawget on all global & class verification probes. */
-  lua_pushliteral(L, "OnEntityWake");
-  lua_rawget(L, LUA_GLOBALSINDEX);
-  if (!sj_verify_fn_source(L, -1, "scripts/mainfunctions.lua", &g_ew_stock_wake_fn))
+  /* R4 P0-1: Pre-intern all verification keys FIRST (with g_flush_wake_batch
+     suspended) so all subsequent lookups use registry refs with 0 lj_gc_check. */
+  sj_wk_keys_ensure(L);
+  if (!g_wk_keys_ready || !lua_checkstack(L, 6))
     goto done;
 
-  lua_pushliteral(L, "EntityScript");
+  /* R3 P1-6 / P2-13 + R4 P1-3: Rawget + verify closure env == thread env. */
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_ON_WAKE]);
+  lua_rawget(L, LUA_GLOBALSINDEX);
+  if (!lua_isfunction(L, -1) ||
+      tabref(funcV(L->top - 1)->c.env) != tabref(L->env) ||
+      !sj_verify_fn_source(L, -1, "scripts/mainfunctions.lua", &g_ew_stock_wake_fn))
+    goto done;
+
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_ENTITYSCRIPT]);
   lua_rawget(L, LUA_GLOBALSINDEX);
   if (!lua_istable(L, -1))
     goto done;
@@ -1101,65 +1125,65 @@ static int sj_verify_stock_entity_wake(lua_State *L)
 
   /* R3 P1-7: Verify rawget(EntityScript, "__index") == EntityScript and no
      parent metatable __index so raw inst-field probes cannot miss overrides. */
-  lua_pushliteral(L, "__index");
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_INDEX]);
   lua_rawget(L, es_idx);
   if (!lua_rawequal(L, -1, es_idx))
     goto done;
   lua_pop(L, 1);
 
   if (lua_getmetatable(L, es_idx)) {
-    lua_pushliteral(L, "__index");
+    lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_INDEX]);
     lua_rawget(L, -2);
     if (!lua_isnil(L, -1))
       goto done;
     lua_pop(L, 2);
   }
 
-  /* Verify EntityScript has no __newindex so clearing sleepstatepending in C is exact. */
-  lua_pushliteral(L, "__newindex");
+  /* R4 P1-1: Reject non-nil EntityScript.__newindex completely. */
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_NEWINDEX]);
   lua_rawget(L, es_idx);
-  if (lua_isnil(L, -1))
-    g_ew_stock_es_mt = lua_topointer(L, es_idx);
-  else
-    g_ew_stock_es_mt = NULL;
+  if (!lua_isnil(L, -1))
+    goto done;
+  g_ew_stock_es_mt = lua_topointer(L, es_idx);
   lua_pop(L, 1);
 
   /* Verify EntityScript itself does not define a class-level OnEntityWake. */
-  lua_pushliteral(L, "OnEntityWake");
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_ON_WAKE]);
   lua_rawget(L, es_idx);
   if (!lua_isnil(L, -1))
     goto done;
   lua_pop(L, 1);
 
-  lua_pushliteral(L, "PushEvent");
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_PUSH_EV]);
   lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ew_stock_push_ev_fn))
     goto done;
   lua_pop(L, 1);
 
-  lua_pushliteral(L, "PushEvent_Internal");
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_PUSH_EV_INT]);
   lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ew_stock_push_ev_int_fn))
     goto done;
   lua_pop(L, 1);
 
-  lua_pushliteral(L, "_EnableBrain_Internal");
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_EN_BRAIN]);
   lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ew_stock_enable_brain_fn))
     goto done;
   lua_pop(L, 1);
 
-  lua_pushliteral(L, "IsInLimbo");
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_IN_LIMBO]);
   lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ew_stock_is_in_limbo_fn))
     goto done;
 
-  sj_wk_keys_ensure(L);
   g_ew_verified_ok = 1;
   ok = 1;
 done:
-  if (!ok)
+  if (!ok) {
+    g_ew_stock_es_mt = NULL;
     g_ew_verified_ok = -1;
+  }
   lua_settop(L, top);
   return ok;
 }
@@ -1209,7 +1233,7 @@ static int sj_try_skip_on_entity_wake(const uint8_t *sim, uint32_t guid)
   if (g_opt_empu_v4 && g_ew_stock_es_mt != NULL && g_wk_keys_ready &&
       g_wk_keys_L == L) {
     const GCtab *ents_tab = (g_opt_empu_v7 && b && b->L == (void *)L &&
-                             b->ents_verified && g_flush_ents_L == L &&
+                             b->ents_verified == 1 && g_flush_ents_L == L &&
                              g_flush_ents_ptr != NULL)
         ? (const GCtab *)g_flush_ents_ptr
         : sj_flush_get_ents_gctab(L);
@@ -1248,27 +1272,15 @@ static int sj_try_skip_on_entity_wake(const uint8_t *sim, uint32_t guid)
                 no_wake = 1;
             } else if (tvistab(tv)) {
               const GCtab *comps = tabV(tv);
-              if (tabref(comps->metatable) == NULL && sj_lj_tab_is_empty_fast(comps)) {
+              if (tabref(comps->metatable) != NULL) {
+                no_wake = 0;
+              } else if (sj_lj_tab_is_empty_fast(comps)) {
                 no_wake = 1;
               } else {
 #ifdef STARVEJIT_HAS_R12_TABLE_HELPERS
-                if (L != g_pw_L) {
-                  g_pw_L = L;
-                  g_pw_stock_fn_ptr = NULL;
-                  g_pw_class_idx_found = 0;
-                  g_pw_class_idx_ref = LUA_NOREF;
-                  g_pw_class_idx_ptr = NULL;
-                  g_pw_str_onpw_ref = LUA_NOREF;
-                  g_pw_str_comps_ref = LUA_NOREF;
-                  g_pw_str_index_ref = LUA_NOREF;
-                  g_pw_str_under_ref = LUA_NOREF;
-                  g_pw_str_metatable_ref = LUA_NOREF;
-                  sj_pw_mt_cache_invalidate_global();
-                }
-                if (!g_pw_class_idx_found && sj_flush_push_ents(L)) {
-                  sj_pw_discover_class_index(L, lua_gettop(L), guid);
-                  lua_pop(L, 1);
-                }
+                sj_pw_ensure_state(L);
+                if (!g_pw_class_idx_found)
+                  sj_pw_discover_class_index_gctab(L, comps);
                 no_wake = sj_wk_check_components_table_gctab(
                     comps, g_wk_key_gstrs[SJ_WKK_ON_WAKE], g_pw_class_idx_ptr,
                     b ? g_ew_r12_mt_ptrs : NULL,
@@ -1287,56 +1299,58 @@ static int sj_try_skip_on_entity_wake(const uint8_t *sim, uint32_t guid)
           }
           return 0;
         }
+        return 0;
       } else {
         return 0;
       }
     }
+    return 0;
   }
 
+  if (!g_ew_stock_es_mt)
+    return 0;
   top = lua_gettop(L);
   if (sj_flush_push_ents(L)) {
     int ents_idx = lua_gettop(L);
-    int has_any = starvejit_table_has_any_nonzero_field(
-        L, ents_idx, guid, k_wake_fields, 11);
-    if (has_any == 0) {
-      int has_ev = starvejit_table_nested_has_key(
-          L, ents_idx, guid, "event_listeners", "entitywake");
-      if (has_ev == 0) {
+    const GCtab *ents_t = (const GCtab *)lua_topointer(L, ents_idx);
+    cTValue *itv = sj_lj_tab_getu32_fast(ents_t, guid);
+    if (itv && tvistab(itv) &&
+        (const void *)tabref(tabV(itv)->metatable) == g_ew_stock_es_mt) {
+      int has_any = starvejit_table_has_any_nonzero_field(
+          L, ents_idx, guid, k_wake_fields, 11);
+      if (has_any == 0) {
+        int has_ev = starvejit_table_nested_has_key(
+            L, ents_idx, guid, "event_listeners", "entitywake");
+        if (has_ev == 0) {
 #ifdef STARVEJIT_HAS_R12_TABLE_HELPERS
-        if (g_opt_empu_v2) {
-          int no_wake;
-          if (L != g_pw_L) {
-            g_pw_L = L;
-            g_pw_stock_fn_ptr = NULL;
-            g_pw_class_idx_found = 0;
-            g_pw_class_idx_ref = LUA_NOREF;
-            g_pw_class_idx_ptr = NULL;
-            g_pw_str_onpw_ref = LUA_NOREF;
-            g_pw_str_comps_ref = LUA_NOREF;
-            g_pw_str_index_ref = LUA_NOREF;
-            g_pw_str_under_ref = LUA_NOREF;
-            g_pw_str_metatable_ref = LUA_NOREF;
-            sj_pw_mt_cache_invalidate_global();
-          }
-          if (!g_pw_class_idx_found)
-            sj_pw_discover_class_index(L, ents_idx, guid);
-          if (b)
-            sj_r12_api_mt_sync_epoch(g_ew_r12_mt_states, sizeof(g_ew_r12_mt_states),
-                                     &g_ew_r12_api_last_epoch);
-          no_wake = starvejit_check_components_no_field(
-              L, ents_idx, guid, "OnEntityWake", 12u,
-              g_pw_class_idx_ptr,
-              b ? g_ew_r12_mt_ptrs : NULL,
-              b ? g_ew_r12_mt_states : NULL,
-              SJ_PW_MT_CACHE_SIZE - 1u);
-          skip = sj_entity_wake_skip_decide(1, has_any, has_ev,
-                                            (no_wake == 1) ? 1 : 0);
-        } else
+          if (g_opt_empu_v2) {
+            int no_wake;
+            sj_pw_ensure_state(L);
+            if (!g_pw_class_idx_found)
+              sj_pw_discover_class_index(L, ents_idx, guid);
+            if (b)
+              sj_r12_api_mt_sync_epoch(g_ew_r12_mt_states, sizeof(g_ew_r12_mt_states),
+                                       &g_ew_r12_api_last_epoch);
+            no_wake = starvejit_check_components_no_field(
+                L, ents_idx, guid, "OnEntityWake", 12u,
+                g_pw_class_idx_ptr,
+                b ? g_ew_r12_mt_ptrs : NULL,
+                b ? g_ew_r12_mt_states : NULL,
+                SJ_PW_MT_CACHE_SIZE - 1u);
+            skip = sj_entity_wake_skip_decide(1, has_any, has_ev,
+                                              (no_wake == 1) ? 1 : 0);
+          } else
 #endif
-        {
-          int comps_empty = starvejit_table_subtable_empty(
-              L, ents_idx, guid, "components");
-          skip = sj_entity_wake_skip_decide(1, has_any, has_ev, comps_empty);
+          {
+            cTValue *ctv = (g_wk_keys_ready && g_wk_keys_L == L)
+                ? sj_lj_tab_getstr_fast(tabV(itv), g_wk_key_gstrs[SJ_WKK_COMPONENTS])
+                : NULL;
+            if (ctv && tvistab(ctv) && tabref(tabV(ctv)->metatable) == NULL) {
+              int comps_empty = starvejit_table_subtable_empty(
+                  L, ents_idx, guid, "components");
+              skip = sj_entity_wake_skip_decide(1, has_any, has_ev, comps_empty);
+            }
+          }
         }
       }
     }
@@ -1344,6 +1358,50 @@ static int sj_try_skip_on_entity_wake(const uint8_t *sim, uint32_t guid)
   lua_settop(L, top);
   return skip;
 }
+
+#if defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
+SJ_OPT_API int sj_opt_ut_try_skip_on_entity_mode(const uint8_t *sim, uint32_t guid,
+                                                 int is_sleep, int in_batch,
+                                                 int empu_v4, int empu_v2,
+                                                 int reset_pw_class_idx,
+                                                 int reset_wk_keys,
+                                                 int *out_pw_class_found)
+{
+  lua_State *L = sim ? *(lua_State *const *)(sim + 0xd8) : NULL;
+  SjFlushWakeBatch batch;
+  SjFlushWakeBatch *saved_b = g_flush_wake_batch;
+  int saved_v4 = g_opt_empu_v4;
+  int saved_v2 = g_opt_empu_v2;
+  int rc;
+  if (reset_pw_class_idx) {
+    if (L && L == g_pw_L && g_pw_class_idx_ref != LUA_NOREF)
+      luaL_unref(L, LUA_REGISTRYINDEX, g_pw_class_idx_ref);
+    g_pw_class_idx_ref = LUA_NOREF;
+    g_pw_class_idx_ptr = NULL;
+    g_pw_class_idx_found = 0;
+  }
+  if (reset_wk_keys) {
+    g_wk_keys_L = NULL;
+    g_wk_keys_g = NULL;
+    g_wk_keys_ready = 0;
+    g_es_verified_ok = 0;
+    g_ew_verified_ok = 0;
+  }
+  memset(&batch, 0, sizeof(batch));
+  batch.L = (void *)L;
+  g_flush_wake_batch = in_batch ? &batch : NULL;
+  g_opt_empu_v4 = empu_v4;
+  g_opt_empu_v2 = empu_v2;
+  rc = is_sleep ? sj_try_skip_on_entity_sleep(sim, guid)
+                : sj_try_skip_on_entity_wake(sim, guid);
+  g_flush_wake_batch = saved_b;
+  g_opt_empu_v4 = saved_v4;
+  g_opt_empu_v2 = saved_v2;
+  if (out_pw_class_found)
+    *out_pw_class_found = g_pw_class_idx_found;
+  return rc;
+}
+#endif
 #endif
 
 static int sj_on_entity_wake_intercept(void *ent)

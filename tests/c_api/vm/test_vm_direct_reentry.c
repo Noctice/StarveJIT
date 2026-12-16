@@ -1833,6 +1833,670 @@ static void test_r3_p01_hd1_unpatch_side_and_baseline_nil(void)
   printf("  [PASS] test_r3_p01_hd1_unpatch_side_and_baseline_nil (+ HD-4 SJ_DARG_INT32 u32)\n");
 }
 
+/* =========================================================================
+** Round-4 VM Core Regression Suite:
+**   1. [Carbon-R4 P0-1] lj_err_mem trace_exit_cp snap_unsink OOM with low
+**      L->top == inner_base - 1 + trace_state recording OOM + post-IR_RETF
+**      cpgrowstack OOM.
+**   2. [VM-R4-P1-1] Cross-coroutine (lua_cpcall/lua_pcall/lua_resume/lua_call)
+**      and lowered-top (lua_settop(cur_L, 0)) direct-reentry nil sweep in
+**      sj_ccall_reenter_end + overflow deferred stacks + protected cur_L prep OOM.
+**   3. [R4-DST P1-2] starvejit_has_child_field_ex & starvejit_check_components_no_field
+**      MM_metatable (__metatable) guard on Class(props) metatables.
+** ========================================================================= */
+
+typedef struct R4OomAlloc {
+  int fail_countdown; /* >0: decrement on alloc >= min_sz, fail when reaching 0; -1: fail all >= min_sz */
+  size_t min_sz;
+  int failed_cnt;
+} R4OomAlloc;
+
+static void *r4_oom_allocf(void *ud, void *ptr, size_t osize, size_t nsize)
+{
+  R4OomAlloc *st = (R4OomAlloc *)ud;
+  if (nsize == 0) {
+    free(ptr);
+    return NULL;
+  }
+  if (nsize > osize && nsize >= st->min_sz) {
+    if (st->fail_countdown < 0) {
+      st->failed_cnt++;
+      return NULL;
+    } else if (st->fail_countdown > 0) {
+      st->fail_countdown--;
+      if (st->fail_countdown == 0) {
+        st->fail_countdown = -1; /* keep failing until cleared */
+        st->failed_cnt++;
+        return NULL;
+      }
+    }
+  }
+  return realloc(ptr, nsize);
+}
+
+static R4OomAlloc *g_r4_oom = NULL;
+
+static int32_t nat_r4_arm_oom(int32_t cur_i, int32_t trig)
+{
+  if (g_r4_oom && cur_i == trig) {
+    g_r4_oom->min_sz = 1;
+    g_r4_oom->fail_countdown = -1;
+  }
+  return 0;
+}
+
+static int l_r4_arm_oom(lua_State *L)
+{
+  (void)nat_r4_arm_oom((int32_t)luaL_checknumber(L, 1),
+                       (int32_t)luaL_checknumber(L, 2));
+  return 0;
+}
+
+static int32_t nat_r4_retf_cpgrow_oom(int32_t iter)
+{
+  lua_State *L = g_L;
+  int cp_ran = 0;
+  if (iter != 220 || !g_r4_oom)
+    return 0;
+  g_r4_oom->min_sz = 256;
+  g_r4_oom->fail_countdown = -1;
+  assert(lua_checkstack(L, 4096) == 0);
+  int st = lua_cpcall(L, l_r3_cpcall_ok, &cp_ran);
+  g_r4_oom->fail_countdown = 0;
+  if (st != 0) {
+    assert(st == LUA_ERRMEM);
+    lua_pop(L, 1);
+    assert(cp_ran == 0);
+  }
+  return 0;
+}
+
+static int l_r4_retf_cpgrow_oom(lua_State *L)
+{
+  (void)nat_r4_retf_cpgrow_oom((int32_t)luaL_checknumber(L, 1));
+  return 0;
+}
+
+static void test_r4_p01_snap_unsink_and_cpcall_oom(void)
+{
+  R4OomAlloc oom = { 0, 1, 0 };
+  lua_State *L = lua_newstate(r4_oom_allocf, &oom);
+  SJDirectCFuncDesc d1, d2;
+  assert(L != NULL);
+  luaL_openlibs(L);
+  g_L = L;
+  g_r4_oom = &oom;
+
+  lua_pushcfunction(L, l_r4_arm_oom);
+  lua_setglobal(L, "r4_arm_oom");
+  memset(&d1, 0, sizeof(d1));
+  d1.lua_cfunc = l_r4_arm_oom;
+  d1.native_fn = (void *)nat_r4_arm_oom;
+  d1.nlua_args = 2;
+  d1.nnative_args = 2;
+  d1.arg_kinds[0] = SJ_DARG_INT32;
+  d1.arg_kinds[1] = SJ_DARG_INT32;
+  d1.ret_kind = SJ_DRET_VOID;
+  assert(starvejit_register_direct_cfunc(L, &d1) == 0);
+
+  lua_pushcfunction(L, l_r4_retf_cpgrow_oom);
+  lua_setglobal(L, "r4_retf_cpgrow_oom");
+  memset(&d2, 0, sizeof(d2));
+  d2.lua_cfunc = l_r4_retf_cpgrow_oom;
+  d2.native_fn = (void *)nat_r4_retf_cpgrow_oom;
+  d2.nlua_args = 1;
+  d2.nnative_args = 1;
+  d2.arg_kinds[0] = SJ_DARG_INT32;
+  d2.ret_kind = SJ_DRET_VOID;
+  assert(starvejit_register_direct_cfunc(L, &d2) == 0);
+
+  /* Part A: trace_exit_cp snap_unsink OOM when stale L->top == inner_base - 1
+  ** (5 args passed to 4-param entry calling inner at slot 4 -> inner_base = entry_base + 6,
+  ** while L->top == entry_base + 5 == inner_base - 1 == FRAME_LUA return-PC slot!),
+  ** plus 6 args (L->top == inner_base) and 7 args (L->top == inner_base + 1). */
+  const char *unsink_script =
+    "local src = 'local function inner(n, trig)\\n' ..\n"
+    "  '  local acc = 0\\n' ..\n"
+    "  '  for i = 1, n do\\n' ..\n"
+    "  '    local t = { i, i + 1, ' .. string.rep('0,', 210) .. ' i + 2 }\\n' ..\n"
+    "  '    local s = t[1] + t[2]\\n' ..\n"
+    "  '    r4_arm_oom(i, trig)\\n' ..\n"
+    "  '    if i == trig then return acc + s + t[213], t end\\n' ..\n"
+    "  '    acc = acc + s\\n' ..\n"
+    "  '  end\\n' ..\n"
+    "  '  return acc\\n' ..\n"
+    "  'end\\n' ..\n"
+    "  'function r4_entry(n, trig, a2, a3)\\n' ..\n"
+    "  '  local r = inner(n, trig)\\n' ..\n"
+    "  '  return r + a2 + a3\\n' ..\n"
+    "  'end\\n'\n"
+    "assert(loadstring(src))()\n";
+  assert(luaL_dostring(L, unsink_script) == 0);
+
+  /* Warm inner's BC_FORL loop so Tier-2 JIT compiles with SUNK table t on the i == trig exit
+  ** under BOTH STARVEJIT_MJIT=1 and STARVEJIT_MJIT=0! */
+  lua_getglobal(L, "r4_entry");
+  lua_pushinteger(L, 300);
+  lua_pushinteger(L, 9999);
+  lua_pushinteger(L, 10);
+  lua_pushinteger(L, 20);
+  lua_pushinteger(L, 999);
+  assert(lua_pcall(L, 5, 1, 0) == 0);
+  assert(lua_tonumber(L, -1) == (double)(300 * 301 + 300 + 30));
+  lua_pop(L, 1);
+
+  /* Trigger snap_unsink OOM across nargs = 5 (L->top == inner_base - 1),
+  ** nargs = 6 (L->top == inner_base), and nargs = 7 (L->top == inner_base + 1). */
+  for (int extra = 1; extra <= 3; extra++) {
+    oom.failed_cnt = 0;
+    oom.fail_countdown = 0;
+    lua_getglobal(L, "r4_entry");
+    lua_pushinteger(L, 20);
+    lua_pushinteger(L, 5);
+    lua_pushinteger(L, 10);
+    lua_pushinteger(L, 20);
+    for (int e = 0; e < extra; e++)
+      lua_pushinteger(L, 900 + e);
+    int st = lua_pcall(L, 4 + extra, 1, 0);
+    oom.fail_countdown = 0;
+    assert(st == LUA_ERRMEM);
+    assert(oom.failed_cnt >= 1);
+    assert(lua_isstring(L, -1));
+    lua_pop(L, 1);
+  }
+
+  /* Verify VM & frame links remain 100% healthy after snap_unsink OOM unwinds! */
+  lua_getglobal(L, "r4_entry");
+  lua_pushinteger(L, 20);
+  lua_pushinteger(L, 5); /* healthy allocator: unsinks cleanly! */
+  lua_pushinteger(L, 10);
+  lua_pushinteger(L, 20);
+  lua_pushinteger(L, 999);
+  g_r4_oom = NULL;
+  assert(lua_pcall(L, 5, 1, 0) == 0);
+  /* i=1..4: sum(2*i+1) = 3+5+7+9 = 24; i=5: + (5+6+7) = 42; + 10 + 20 = 72 */
+  assert(lua_tonumber(L, -1) == 72.0);
+  lua_pop(L, 1);
+  g_r4_oom = &oom;
+
+  /* Part B: OOM inside interpreter trace_state recording with live locals in frame
+  ** must abort recording cleanly without corrupting any live Lua local slot! */
+  const char *rec_oom_script =
+    "function r4_rec_oom_test()\n"
+    "  local k1, k2, k3, k4, k5 = 'alpha', 'beta', 'gamma', 'delta', 'eps'\n"
+    "  local s = 0\n"
+    "  for i = 1, 160 do\n"
+    "    s = s + i\n"
+    "  end\n"
+    "  assert(k1 == 'alpha' and k2 == 'beta' and k3 == 'gamma' and k4 == 'delta' and k5 == 'eps')\n"
+    "  return s\n"
+    "end\n";
+  assert(luaL_dostring(L, rec_oom_script) == 0);
+  for (int cd = 1; cd <= 6; cd++) {
+    lua_getglobal(L, "r4_rec_oom_test");
+    oom.min_sz = 1;
+    oom.fail_countdown = cd;
+    int st = lua_pcall(L, 0, 1, 0);
+    oom.fail_countdown = 0;
+    if (st == 0) {
+      assert(lua_tonumber(L, -1) == 12880.0);
+    } else {
+      assert(st == LUA_ERRMEM);
+    }
+    lua_pop(L, 1);
+  }
+
+  g_r4_oom = NULL;
+  lua_close(L);
+
+  /* Part C: Fresh state (initial stacksize=55) post-IR_RETF trace where outer
+  ** overwrites inner's old frame slots with non-GC numbers and triggers
+  ** cpgrowstack OOM (safe_top >= maxstack) inside Direct-Bridge leaf! */
+  {
+    R4OomAlloc oom2 = { 0, 256, 0 };
+    lua_State *L2 = lua_newstate(r4_oom_allocf, &oom2);
+    assert(L2 != NULL);
+    luaL_openlibs(L2);
+    g_L = L2;
+    g_r4_oom = &oom2;
+    lua_pushcfunction(L2, l_r4_retf_cpgrow_oom);
+    lua_setglobal(L2, "r4_retf_cpgrow_oom");
+    assert(starvejit_register_direct_cfunc(L2, &d2) == 0);
+    const char *retf_oom_script =
+      "local function retf_inner(i)\n"
+      "  return i + 0.5, i + 1.5\n"
+      "end\n"
+      "local function retf_outer(i)\n"
+      "  local l01,l02,l03,l04,l05,l06,l07,l08,l09,l10 = 1,2,3,4,5,6,7,8,9,10\n"
+      "  local l11,l12,l13,l14,l15,l16,l17,l18,l19,l20 = 11,12,13,14,15,16,17,18,19,20\n"
+      "  local l21,l22,l23,l24,l25,l26,l27,l28,l29,l30 = 21,22,23,24,25,26,27,28,29,30\n"
+      "  local l31,l32,l33,l34,l35,l36 = 31,32,33,34,35,36\n"
+      "  local x, y = retf_inner(i)\n"
+      "  local z1, z2, z3, z4 = x * 1.25, y * 1.75, 3.14159, 2.71828\n"
+      "  r4_retf_cpgrow_oom(i)\n"
+      "  return l01 + l36 + x + y + z1 + z2 + z3 + z4\n"
+      "end\n"
+      "local acc = 0\n"
+      "for i = 1, 240 do acc = acc + retf_outer(i) end\n"
+      "assert(acc > 100000)\n";
+    assert(luaL_dostring(L2, retf_oom_script) == 0);
+    assert(oom2.failed_cnt >= 2);
+    g_r4_oom = NULL;
+    lua_close(L2);
+  }
+  printf("  [PASS] test_r4_p01_snap_unsink_and_cpcall_oom\n");
+}
+
+/* [VM-R4-P1-1] Cross-coroutine & lowered-top direct-reentry nil sweep +
+** overflow deferred stacks + protected cur_L preparation OOM on foreign thread. */
+static lua_State *g_r4_co_cp = NULL;
+static lua_State *g_r4_co_pc = NULL;
+static lua_State *g_r4_co_res = NULL;
+static lua_State *g_r4_co_call = NULL;
+static int g_r4_xco_events = 0;
+
+static int l_r4_co_grow_cp(lua_State *co)
+{
+  int *mode = (int *)lua_touserdata(co, 1);
+  assert(lua_checkstack(co, 512) == 1);
+  for (int i = 0; i < 200; i++)
+    lua_pushinteger(co, 1000 + i);
+  lua_pop(co, 200);
+  if (mode && *mode == 2) {
+    /* Also lower cur_L->top while jit_base == NULL inside cross-coroutine cpcall! */
+    lua_settop(g_L, 0);
+  } else if (mode && *mode == 3) {
+    /* Overflow deferred stacks (> 8 growths -> 10 entries) owned solely by foreign coroutines! */
+    static const int steps[5] = { 80, 220, 600, 1500, 3500 };
+    for (int s = 0; s < 5; s++) {
+      assert(lua_checkstack(co, steps[s]) == 1);
+      assert(lua_checkstack(g_r4_co_call, steps[s]) == 1);
+    }
+  } else if (mode && *mode == 4) {
+    /* Overflow deferred stacks (> 8 growths on foreign coroutines) + 11th growth on cur_L + lowered top! */
+    static const int steps[5] = { 90, 250, 650, 1600, 3800 };
+    lua_State *tmp1 = lua_newthread(co);
+    lua_State *tmp2 = lua_newthread(co);
+    for (int s = 0; s < 5; s++) {
+      assert(lua_checkstack(tmp1, steps[s]) == 1);
+      assert(lua_checkstack(tmp2, steps[s]) == 1);
+    }
+    lua_settop(g_L, 0);
+    assert(lua_checkstack(g_L, 1200) == 1);
+    lua_settop(g_L, 0);
+  }
+  return 0;
+}
+
+static int32_t nat_r4_xco_itern_leaf(int32_t step)
+{
+  if (step == 160) {
+    /* 1. Cross-coroutine lua_cpcall growing co->stack ONLY (repros dbf7b13 SIGBUS!). */
+    int m = 1;
+    assert(lua_cpcall(g_r4_co_cp, l_r4_co_grow_cp, &m) == 0);
+    g_r4_xco_events |= 1;
+  } else if (step == 161) {
+    /* 2. Cross-coroutine lua_pcall growing co->stack ONLY. */
+    lua_getglobal(g_r4_co_pc, "__r4_co_deep");
+    lua_pushinteger(g_r4_co_pc, 35);
+    assert(lua_pcall(g_r4_co_pc, 1, 1, 0) == 0);
+    assert(lua_tointeger(g_r4_co_pc, -1) == 630);
+    lua_pop(g_r4_co_pc, 1);
+    g_r4_xco_events |= 2;
+  } else if (step == 162) {
+    /* 3. Cross-coroutine lua_resume growing co->stack, yielding, and resuming to completion. */
+    lua_getglobal(g_r4_co_res, "__r4_co_yield_deep");
+    lua_pushinteger(g_r4_co_res, 30);
+    assert(lua_resume(g_r4_co_res, 1) == LUA_YIELD);
+    assert(lua_tointeger(g_r4_co_res, -1) == 30);
+    lua_pop(g_r4_co_res, 1);
+    lua_pushinteger(g_r4_co_res, 7);
+    assert(lua_resume(g_r4_co_res, 1) == 0);
+    assert(lua_tointeger(g_r4_co_res, -1) == 472);
+    lua_pop(g_r4_co_res, 1);
+    g_r4_xco_events |= 4;
+  } else if (step == 163) {
+    /* 4. Cross-coroutine unprotected lua_call growing co->stack. */
+    lua_getglobal(g_r4_co_call, "__r4_co_deep");
+    lua_pushinteger(g_r4_co_call, 28);
+    lua_call(g_r4_co_call, 1, 1);
+    assert(lua_tointeger(g_r4_co_call, -1) == 406);
+    lua_pop(g_r4_co_call, 1);
+    g_r4_xco_events |= 8;
+  } else if (step == 164) {
+    /* 5. Same-thread deferred growth + lua_settop(cur_L, 0) before & inside cross-co cpcall
+    ** + non-suspended lua_resume(cur_L, 0) guard! */
+    int m = 2;
+    assert(lua_checkstack(g_L, 256) == 1);
+    lua_settop(g_L, 0);
+    assert(lua_cpcall(g_r4_co_cp, l_r4_co_grow_cp, &m) == 0);
+    assert(lua_resume(g_L, 0) == LUA_ERRRUN);
+    lua_pop(g_L, 1);
+    g_r4_xco_events |= 16;
+  } else if (step == 165) {
+    /* 6. Overflow deferred list (> 8 stack growths) owned solely by co. */
+    int m = 3;
+    assert(lua_cpcall(g_r4_co_pc, l_r4_co_grow_cp, &m) == 0);
+    g_r4_xco_events |= 32;
+  } else if (step == 166) {
+    /* 7. Overflow deferred list (> 8 stack growths on co) + 10th growth on cur_L + lowered top! */
+    int m = 4;
+    assert(lua_cpcall(g_r4_co_call, l_r4_co_grow_cp, &m) == 0);
+    g_r4_xco_events |= 64;
+  }
+  return 0;
+}
+
+static int l_r4_xco_itern_leaf(lua_State *L)
+{
+  (void)nat_r4_xco_itern_leaf((int32_t)luaL_checknumber(L, 1));
+  return 0;
+}
+
+static int32_t nat_r4_foreign_prep_oom_leaf(int32_t iter, int32_t trig)
+{
+  int ran = 0;
+  if (iter != trig || trig <= 0 || !g_r4_oom)
+    return 0;
+
+  /* 1. Foreign-thread lua_cpcall(co, ...) when cur_L guard growth hits OOM:
+  ** must push error on co (top +1), leave cur_L intact, return LUA_ERRMEM. */
+  int top0 = lua_gettop(g_r4_co_cp);
+  g_r4_oom->min_sz = 256;
+  g_r4_oom->fail_countdown = -1;
+  int st1 = lua_cpcall(g_r4_co_cp, l_r3_cpcall_ok, &ran);
+  g_r4_oom->fail_countdown = 0;
+  assert(st1 == LUA_ERRMEM);
+  assert(ran == 0);
+  assert(lua_gettop(g_r4_co_cp) == top0 + 1);
+  assert(lua_isstring(g_r4_co_cp, -1));
+  lua_pop(g_r4_co_cp, 1);
+
+  /* 2. Foreign-thread lua_pcall(co, 2, 1, 0) with sentinel at slot 1 and
+  ** [fn, arg1, arg2] at slots 2..4: must replace slots 2..4 with error at slot 2! */
+  lua_settop(g_r4_co_pc, 0);
+  lua_pushliteral(g_r4_co_pc, "keep_below");
+  lua_getglobal(g_r4_co_pc, "__r4_co_deep");
+  lua_pushinteger(g_r4_co_pc, 1);
+  lua_pushinteger(g_r4_co_pc, 2);
+  assert(lua_gettop(g_r4_co_pc) == 4);
+  g_r4_oom->fail_countdown = -1;
+  int st2 = lua_pcall(g_r4_co_pc, 2, 1, 0);
+  g_r4_oom->fail_countdown = 0;
+  assert(st2 == LUA_ERRMEM);
+  assert(lua_gettop(g_r4_co_pc) == 2);
+  assert(strcmp(lua_tostring(g_r4_co_pc, 1), "keep_below") == 0);
+  assert(lua_isstring(g_r4_co_pc, 2));
+  lua_settop(g_r4_co_pc, 0);
+
+  /* 3. Foreign-thread lua_resume(co, 1) when cur_L guard growth hits OOM:
+  ** must mark co->status = LUA_ERRMEM, push error on co, return LUA_ERRMEM! */
+  lua_settop(g_r4_co_res, 0);
+  lua_getglobal(g_r4_co_res, "__r4_co_deep");
+  lua_pushinteger(g_r4_co_res, 3);
+  int rtop0 = lua_gettop(g_r4_co_res);
+  g_r4_oom->fail_countdown = -1;
+  int st3 = lua_resume(g_r4_co_res, 1);
+  g_r4_oom->fail_countdown = 0;
+  assert(st3 == LUA_ERRMEM);
+  assert(lua_status(g_r4_co_res) == LUA_ERRMEM);
+  assert(lua_gettop(g_r4_co_res) == rtop0 + 1);
+  assert(lua_isstring(g_r4_co_res, -1));
+
+  g_r4_xco_events |= 128;
+  return 0;
+}
+
+static int l_r4_foreign_prep_oom_leaf(lua_State *L)
+{
+  (void)nat_r4_foreign_prep_oom_leaf((int32_t)luaL_checknumber(L, 1),
+                                     (int32_t)luaL_checknumber(L, 2));
+  return 0;
+}
+
+static void test_r4_p11_cross_coroutine_and_lowered_top_reentry(void)
+{
+  /* Part A & B: BC_JFUNCF root trace with BC_ITERN entered via lua_pcall(L, 2, 2, 0)
+  ** so cur_L->top == cur_L->base + 2 (< live BC_ITERN slots at BASE[3..4]). */
+  {
+    lua_State *L = make_vm();
+    SJDirectCFuncDesc d;
+    g_L = L;
+    g_r4_xco_events = 0;
+
+    g_r4_co_cp = lua_newthread(L);
+    g_r4_co_pc = lua_newthread(L);
+    g_r4_co_res = lua_newthread(L);
+    g_r4_co_call = lua_newthread(L);
+    /* Root all 4 coroutines in registry so GC never collects them. */
+    int ref_call = luaL_ref(L, LUA_REGISTRYINDEX);
+    int ref_res = luaL_ref(L, LUA_REGISTRYINDEX);
+    int ref_pc = luaL_ref(L, LUA_REGISTRYINDEX);
+    int ref_cp = luaL_ref(L, LUA_REGISTRYINDEX);
+    (void)ref_call; (void)ref_res; (void)ref_pc; (void)ref_cp;
+
+    lua_pushcfunction(L, l_r4_xco_itern_leaf);
+    lua_setglobal(L, "r4_xco_itern_leaf");
+    memset(&d, 0, sizeof(d));
+    d.lua_cfunc = l_r4_xco_itern_leaf;
+    d.native_fn = (void *)nat_r4_xco_itern_leaf;
+    d.nlua_args = 1;
+    d.nnative_args = 1;
+    d.arg_kinds[0] = SJ_DARG_INT32;
+    d.ret_kind = SJ_DRET_VOID;
+    assert(starvejit_register_direct_cfunc(L, &d) == 0);
+
+    const char *script =
+      "function __r4_co_deep(n)\n"
+      "  if n <= 0 then return 0 end\n"
+      "  local a,b,c,d,e,f = 1,2,3,4,5,6\n"
+      "  return n + (a - 1) + (f - 6) + __r4_co_deep(n - 1)\n"
+      "end\n"
+      "function __r4_co_yield_deep(n)\n"
+      "  local s = __r4_co_deep(n)\n"
+      "  local bonus = coroutine.yield(n)\n"
+      "  return s + bonus\n"
+      "end\n"
+      "local self_obj = { items = { a = 10, b = 20, c = 30, d = 40, e = 50, f = 60 } }\n"
+      "local function on_update(self, dt)\n"
+      "  local sum = 0\n"
+      "  for k, v in pairs(self.items) do\n"
+      "    r4_xco_itern_leaf(dt)\n"
+      "    sum = sum + v\n"
+      "  end\n"
+      "  return sum, dt\n"
+      "end\n"
+      "return on_update, self_obj\n";
+    assert(luaL_dostring(L, script) == 0);
+    int self_idx = lua_gettop(L);
+    int fn_idx = self_idx - 1;
+
+    for (int step = 1; step <= 180; step++) {
+      /* Reset yielded/finished g_r4_co_res if dead before step 162 */
+      lua_pushvalue(L, fn_idx);
+      lua_pushvalue(L, self_idx);
+      lua_pushinteger(L, step);
+      assert(lua_pcall(L, 2, 2, 0) == 0);
+      assert(lua_tonumber(L, -2) == 210.0);
+      assert(lua_tonumber(L, -1) == (double)step);
+      lua_pop(L, 2);
+    }
+    assert(g_r4_xco_events == (1 | 2 | 4 | 8 | 16 | 32 | 64));
+    lua_close(L);
+  }
+
+  /* Part C: Protected cur_L preparation OOM failure when api_L == co != cur_L! */
+  {
+    R4OomAlloc oom = { 0, 256, 0 };
+    lua_State *L = lua_newstate(r4_oom_allocf, &oom);
+    SJDirectCFuncDesc d;
+    assert(L != NULL);
+    luaL_openlibs(L);
+    g_L = L;
+    g_r4_oom = &oom;
+    g_r4_xco_events = 0;
+
+    g_r4_co_cp = lua_newthread(L);
+    g_r4_co_pc = lua_newthread(L);
+    g_r4_co_res = lua_newthread(L);
+    int r1 = luaL_ref(L, LUA_REGISTRYINDEX);
+    int r2 = luaL_ref(L, LUA_REGISTRYINDEX);
+    int r3 = luaL_ref(L, LUA_REGISTRYINDEX);
+    (void)r1; (void)r2; (void)r3;
+
+    lua_pushcfunction(L, l_r4_foreign_prep_oom_leaf);
+    lua_setglobal(L, "r4_foreign_prep_oom_leaf");
+    memset(&d, 0, sizeof(d));
+    d.lua_cfunc = l_r4_foreign_prep_oom_leaf;
+    d.native_fn = (void *)nat_r4_foreign_prep_oom_leaf;
+    d.nlua_args = 2;
+    d.nnative_args = 2;
+    d.arg_kinds[0] = SJ_DARG_INT32;
+    d.arg_kinds[1] = SJ_DARG_INT32;
+    d.ret_kind = SJ_DRET_VOID;
+    assert(starvejit_register_direct_cfunc(L, &d) == 0);
+
+    const char *script =
+      "function __r4_co_deep(n) return n * 2 end\n"
+      "local function big_frame_loop(n, trig)\n"
+      "  local keep1, keep2 = 111, 222\n"
+      "  local sum = 0\n"
+      "  for i = 1, n do\n"
+      "    r4_foreign_prep_oom_leaf(i, trig)\n"
+      "    sum = sum + i + keep1\n"
+      "    if i < 0 then\n"
+      "      local l01,l02,l03,l04,l05,l06,l07,l08,l09,l10 = 1,2,3,4,5,6,7,8,9,10\n"
+      "      local l11,l12,l13,l14,l15,l16,l17,l18,l19,l20 = 11,12,13,14,15,16,17,18,19,20\n"
+      "      local l21,l22,l23,l24,l25,l26,l27,l28,l29,l30 = 21,22,23,24,25,26,27,28,29,30\n"
+      "      sum = sum + l01 + l30\n"
+      "    end\n"
+      "  end\n"
+      "  assert(keep1 == 111 and keep2 == 222)\n"
+      "  return sum\n"
+      "end\n"
+      "assert(big_frame_loop(200, 0) == 20100 + 200 * 111)\n"
+      "return big_frame_loop\n";
+    assert(luaL_dostring(L, script) == 0);
+    /* Warmup compiled BC_JFORL at low base without growing L->stack (maxstack=96).
+    ** Now push 48 nils so base=53: 53+framesize(40)=93 < 96, while safe_top=97 >= 96! */
+    for (int pad = 0; pad < 48; pad++)
+      lua_pushnil(L);
+    lua_pushvalue(L, 1);
+    lua_pushinteger(L, 10);
+    lua_pushinteger(L, 5);
+    assert(lua_pcall(L, 2, 1, 0) == 0);
+    assert(lua_tonumber(L, -1) == 55.0 + 10.0 * 111.0);
+    assert(g_r4_xco_events == 128);
+    assert(oom.failed_cnt >= 3);
+    g_r4_oom = NULL;
+    lua_close(L);
+  }
+  printf("  [PASS] test_r4_p11_cross_coroutine_and_lowered_top_reentry\n");
+}
+
+/* [R4-DST P1-2] Verify starvejit_has_child_field_ex and
+** starvejit_check_components_no_field guard MM_metatable (__metatable)
+** on Class(props) component & entity metatables. */
+static void test_r4_dst_p12_class_props_metatable_guard(void)
+{
+  lua_State *L = make_vm();
+  const void *mt_ptrs[64];
+  uint8_t mt_states[64];
+  const char *setup =
+    "function r4_class_prop_index(t, k)\n"
+    "  local p = rawget(t, '_')[k]\n"
+    "  if p then return p[1] end\n"
+    "  return getmetatable(t)[k]\n"
+    "end\n"
+    "mt_clean = { __index = r4_class_prop_index }\n"
+    "mt_redir = {\n"
+    "  __index = r4_class_prop_index,\n"
+    "  __metatable = {\n"
+    "    OnPhysicsWake = function() return 'pw' end,\n"
+    "    OnEntityWake = function() return 'ew' end,\n"
+    "    OnEntitySleep = function() return 'es' end,\n"
+    "  }\n"
+    "}\n"
+    "mt_locked = {\n"
+    "  __index = r4_class_prop_index,\n"
+    "  __metatable = false,\n"
+    "}\n"
+    "local c_clean = setmetatable({ _ = {} }, mt_clean)\n"
+    "local c_redir = setmetatable({ _ = {} }, mt_redir)\n"
+    "local c_locked = setmetatable({ _ = {} }, mt_locked)\n"
+    "assert(c_clean.OnPhysicsWake == nil and c_clean.OnEntityWake == nil)\n"
+    "assert(type(c_redir.OnPhysicsWake) == 'function')\n"
+    "assert(type(c_redir.OnEntityWake) == 'function')\n"
+    "local ok_lock = pcall(function() return c_locked.OnEntityWake end)\n"
+    "assert(not ok_lock)\n"
+    "local comps_hash_redir = { [1] = c_clean, custom = c_redir }\n"
+    "Ents = {\n"
+    "  [101] = { components = { clean = c_clean } },\n"
+    "  [102] = { components = { clean = c_clean, redir = c_redir } },\n"
+    "  [103] = { components = { locked = c_locked } },\n"
+    "  [104] = setmetatable({ _ = {}, components = { clean = c_clean } }, mt_redir),\n"
+    "  [105] = { components = comps_hash_redir },\n"
+    "}\n";
+  assert(luaL_dostring(L, setup) == 0);
+
+  lua_getglobal(L, "Ents");
+  int ents_idx = lua_gettop(L);
+  lua_getglobal(L, "r4_class_prop_index");
+  int fn_idx = lua_gettop(L);
+  const void *class_idx_fn = lua_topointer(L, fn_idx);
+  assert(class_idx_fn != NULL);
+
+  /* 1. starvejit_has_child_field_ex */
+  assert(starvejit_has_child_field_ex(L, ents_idx, 101, "OnPhysicsWake",
+                                      "components", fn_idx, "_") == 0);
+  assert(starvejit_has_child_field_ex(L, ents_idx, 102, "OnPhysicsWake",
+                                      "components", fn_idx, "_") == 1);
+  assert(starvejit_has_child_field_ex(L, ents_idx, 103, "OnPhysicsWake",
+                                      "components", fn_idx, "_") == 1);
+  assert(starvejit_has_child_field_ex(L, ents_idx, 104, "OnPhysicsWake",
+                                      "components", fn_idx, "_") == 1);
+  assert(starvejit_has_child_field_ex(L, ents_idx, 105, "OnPhysicsWake",
+                                      "components", fn_idx, "_") == 1);
+
+  /* 2. starvejit_check_components_no_field (uncached + cached) */
+  memset(mt_ptrs, 0, sizeof(mt_ptrs));
+  memset(mt_states, 0, sizeof(mt_states));
+  assert(starvejit_check_components_no_field(L, ents_idx, 101, "OnEntityWake", 12,
+                                             class_idx_fn, mt_ptrs, mt_states, 63u) == 1);
+  assert(starvejit_check_components_no_field(L, ents_idx, 101, "OnEntityWake", 12,
+                                             class_idx_fn, mt_ptrs, mt_states, 63u) == 1);
+  assert(starvejit_check_components_no_field(L, ents_idx, 102, "OnEntityWake", 12,
+                                             class_idx_fn, mt_ptrs, mt_states, 63u) == 0);
+  assert(starvejit_check_components_no_field(L, ents_idx, 103, "OnEntityWake", 12,
+                                             class_idx_fn, mt_ptrs, mt_states, 63u) == 0);
+  assert(starvejit_check_components_no_field(L, ents_idx, 105, "OnEntityWake", 12,
+                                             class_idx_fn, mt_ptrs, mt_states, 63u) == 0);
+  assert(starvejit_check_components_no_field(L, ents_idx, 102, "OnEntityWake", 12,
+                                             class_idx_fn, NULL, NULL, 0u) == 0);
+  assert(starvejit_check_components_no_field(L, ents_idx, 103, "OnEntityWake", 12,
+                                             class_idx_fn, NULL, NULL, 0u) == 0);
+
+  /* Verify mt_clean cached as SJ_COMP_MT_PROP (3) while mt_redir & mt_locked cached as SJ_COMP_MT_UNSAFE (2). */
+  lua_getglobal(L, "mt_clean");
+  const void *p_clean = lua_topointer(L, -1);
+  lua_getglobal(L, "mt_redir");
+  const void *p_redir = lua_topointer(L, -1);
+  lua_getglobal(L, "mt_locked");
+  const void *p_locked = lua_topointer(L, -1);
+  uint32_t s_clean = (uint32_t)((((uintptr_t)p_clean >> 4) ^ ((uintptr_t)p_clean >> 12)) & 63u);
+  uint32_t s_redir = (uint32_t)((((uintptr_t)p_redir >> 4) ^ ((uintptr_t)p_redir >> 12)) & 63u);
+  uint32_t s_locked = (uint32_t)((((uintptr_t)p_locked >> 4) ^ ((uintptr_t)p_locked >> 12)) & 63u);
+  if (mt_ptrs[s_clean] == p_clean)
+    assert(mt_states[s_clean] == SJ_COMP_MT_PROP);
+  if (mt_ptrs[s_redir] == p_redir)
+    assert(mt_states[s_redir] == SJ_COMP_MT_UNSAFE);
+  if (mt_ptrs[s_locked] == p_locked)
+    assert(mt_states[s_locked] == SJ_COMP_MT_UNSAFE);
+
+  lua_close(L);
+  printf("  [PASS] test_r4_dst_p12_class_props_metatable_guard\n");
+}
+
 int main(void)
 {
   printf("Running StarveJIT VM Direct-Reentry & luaSJ_in_jit tests...\n");
@@ -1852,6 +2516,9 @@ int main(void)
   test_r3_p11_cross_coroutine_resizestack();
   test_r3_p15_protected_checkstack_and_cpcall();
   test_r3_p01_hd1_unpatch_side_and_baseline_nil();
+  test_r4_p01_snap_unsink_and_cpcall_oom();
+  test_r4_p11_cross_coroutine_and_lowered_top_reentry();
+  test_r4_dst_p12_class_props_metatable_guard();
   printf("VM_DIRECT_REENTRY_OK\n");
   return 0;
 }

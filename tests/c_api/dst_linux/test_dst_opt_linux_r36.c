@@ -125,6 +125,16 @@ extern int      sj_opt_ut_call_ent_intercept_in_batch(void *ent, int is_sleep,
                                                       int *saw_batch_in_lua);
 extern int      sj_opt_ut_flush_push_ents(lua_State *L);
 extern int      sj_opt_ut_pw_discover_class_index(lua_State *L, int ents_idx, uint32_t guid);
+extern int      sj_opt_ut_try_skip_pw_capi_only(void *phys_comp, int in_batch,
+                                                int pw_verified, int pw_recheck,
+                                                int flush_fast, int empu_v2,
+                                                int *pw_verified_out);
+extern int      sj_opt_ut_try_skip_on_entity_mode(const uint8_t *sim, uint32_t guid,
+                                                  int is_sleep, int in_batch,
+                                                  int empu_v4, int empu_v2,
+                                                  int reset_pw_class_idx,
+                                                  int reset_wk_keys,
+                                                  int *out_pw_class_found);
 
 static int g_fail = 0;
 
@@ -1739,6 +1749,468 @@ static void test_round3_dst_engine_linux(void)
   }
 }
 
+/* =========================================================================
+** Round-4 Codex Convergence Regression Tests (Linux DST):
+**   - P0-1: Cold Class(props) discovery (and Ents lookup) in entity wake/sleep
+**           and physics wake runs with ZERO lj_gc_check(L) while raw GCtab*
+**           pointers (inst, comps) or g_flush_wake_batch are active; cold
+**           sj_wk_keys_ensure suspends g_flush_wake_batch == NULL across GC.
+**   - P1-1: Custom inst metatable, nil inst metatable, and non-nil
+**           EntityScript.__newindex rejected on BOTH V4 and !V4 fallbacks.
+**   - P1-2: VM Class(props) helpers (starvejit_check_components_no_field &
+**           starvejit_has_child_field_ex) reject raw mt.__metatable != nil.
+**   - P1-3: Out-of-batch OnEntitySleep cache (g_es_g_tab) and C-API wake/sleep
+**           verifiers enforce L->env & func->c.env (setfenv + freed g_es_g_tab).
+** ========================================================================= */
+static int      g_r4_gc_ran = 0;
+static int      g_r4_gc_saw_batch = -1;
+static uint32_t g_r4_gc_target_guid = 0u;
+
+static int r4_gc_finalizer_c(lua_State *L)
+{
+  g_r4_gc_ran++;
+  g_r4_gc_saw_batch = sj_opt_ut_batch_is_active();
+  if (g_r4_gc_target_guid != 0u) {
+    lua_getglobal(L, "Ents");
+    if (lua_istable(L, -1)) {
+      lua_pushnil(L);
+      lua_rawseti(L, -2, (int)g_r4_gc_target_guid);
+    }
+    lua_pop(L, 1);
+  }
+  return 0;
+}
+
+static void r4_arm_hair_trigger_gc(lua_State *L, uint32_t target_guid)
+{
+  g_r4_gc_ran = 0;
+  g_r4_gc_saw_batch = -1;
+  g_r4_gc_target_guid = target_guid;
+  lua_pushcfunction(L, r4_gc_finalizer_c);
+  lua_setglobal(L, "R4_GC_FIN");
+  CHECK(luaL_dostring(L,
+      "do\n"
+      "  local u = newproxy(true)\n"
+      "  getmetatable(u).__gc = R4_GC_FIN\n"
+      "end\n") == 0,
+      "R4: create unreachable newproxy(true) with __gc");
+  G(L)->gc.stepmul = 0u;   /* lim = LJ_MAX_MEM: 1 step completes cycle & runs __gc */
+  G(L)->gc.threshold = 0u; /* force G(L)->gc.total >= G(L)->gc.threshold */
+}
+
+static void r4_disarm_gc(lua_State *L)
+{
+  G(L)->gc.stepmul = 200u;
+  lua_gc(L, LUA_GCCOLLECT, 0);
+  g_r4_gc_target_guid = 0u;
+}
+
+static int g_r4_newindex_calls = 0;
+
+static int r4_es_newindex_c(lua_State *L)
+{
+  (void)L;
+  g_r4_newindex_calls++;
+  return 0;
+}
+
+static void test_round4_dst_engine_linux(void)
+{
+  lua_State *L = luaL_newstate();
+  CHECK(L != NULL, "luaL_newstate for Round-4 Linux DST tests");
+  if (!L)
+    return;
+  luaL_openlibs(L);
+
+  CHECK(r2_load_chunk_named(L,
+      "Ents = {}\n"
+      "function OnPhysicsWake(guid) end\n"
+      "function OnPhysicsSleep(guid) end\n"
+      "function OnEntityWake(guid) end\n"
+      "function OnEntitySleep(guid) end\n",
+      "@scripts/mainfunctions.lua"),
+      "R4: load stock mainfunctions.lua");
+  CHECK(r2_load_chunk_named(L,
+      "EntityScript = {}\n"
+      "EntityScript.__index = EntityScript\n"
+      "setmetatable(EntityScript, { __call = function() end })\n"
+      "function EntityScript:PushEvent(ev, data) end\n"
+      "function EntityScript:PushEvent_Internal(ev, data) end\n"
+      "function EntityScript:_EnableBrain_Internal() end\n"
+      "function EntityScript:_DisableBrain_Internal() end\n"
+      "function EntityScript:IsInLimbo() return false end\n",
+      "@scripts/entityscript.lua"),
+      "R4: load stock entityscript.lua");
+  /* Stock scripts/class.lua Class(props) __index closure at exact line 28. */
+  CHECK(r2_load_chunk_named(L,
+      "\n\n\n\n\n\n\n\n\n\n"
+      "\n\n\n\n\n\n\n\n\n\n"
+      "\n\n\n\n\n\n\n"
+      "function R4StockClassIndex(t, k)\n"
+      "  local p = rawget(t, '_')[k]\n"
+      "  if p ~= nil then return p[1] end\n"
+      "  return getmetatable(t)[k]\n"
+      "end\n",
+      "@scripts/class.lua"),
+      "R4: load stock scripts/class.lua line-28 __index");
+  CHECK(luaL_dostring(L,
+      "assert(debug.getinfo(R4StockClassIndex, 'S').linedefined == 28)\n") == 0,
+      "R4: verify R4StockClassIndex is at exact line 28");
+
+  {
+    uint8_t sim[0x100], ent_p[0x240], comp_p[0x100];
+    int found = 0, rc;
+
+    memset(sim, 0, sizeof(sim));
+    memset(ent_p, 0, sizeof(ent_p));
+    memset(comp_p, 0, sizeof(comp_p));
+    *(lua_State **)(sim + 0xd8) = L;
+    *(void **)(ent_p + 0xc8) = sim;
+    *(void **)(comp_p + 0x18) = ent_p;
+
+    /* =====================================================================
+    ** [R4-DST P0-1] Cold Class(props) discovery & cold key interning GC safety
+    ** ===================================================================== */
+    CHECK(luaL_dostring(L,
+        "MT_R4_PLAIN = {}; MT_R4_PLAIN.__index = MT_R4_PLAIN\n"
+        "MT_R4_PROP_SAFE = { __index = R4StockClassIndex }\n"
+        "MT_R4_PROP_UNSAFE = { __index = R4StockClassIndex, OnEntityWake = function() end, OnEntitySleep = function() end }\n"
+        "Ents[4001] = setmetatable({ sleepstatepending = true, components = { c = setmetatable({}, MT_R4_PLAIN) } }, EntityScript)\n"
+        "Ents[4002] = setmetatable({ sleepstatepending = true, components = { p = setmetatable({ _ = {} }, MT_R4_PROP_SAFE) } }, EntityScript)\n"
+        "Ents[4003] = setmetatable({ sleepstatepending = true, components = { p = setmetatable({ _ = {} }, MT_R4_PROP_UNSAFE) } }, EntityScript)\n"
+        "Ents[4004] = setmetatable({ sleepstatepending = true, components = { p = setmetatable({ _ = { OnEntityWake = { true }, OnEntitySleep = { true } } }, MT_R4_PROP_SAFE) } }, EntityScript)\n") == 0,
+        "R4 P0-1: setup entities for cold Class(props) discovery");
+
+    /* (a) Cold reset_wk_keys=1 in-batch with hair-trigger __gc: sj_wk_keys_ensure
+           MUST suspend g_flush_wake_batch == NULL if lua_pushstring steps GC! */
+    r4_arm_hair_trigger_gc(L, 0u);
+    rc = sj_opt_ut_try_skip_on_entity_mode(sim, 4001u, 0, 1, 1, 1, 1, 1, &found);
+    CHECK(g_r4_gc_ran == 1 && g_r4_gc_saw_batch == 0,
+          "R4 P0-1(a): cold sj_wk_keys_ensure suspends g_flush_wake_batch (NULL) across GC finalizer");
+    CHECK(rc == 1 && found == 0,
+          "R4 P0-1(a): world with NO Class(props) components yet still skips cleanly");
+    r4_disarm_gc(L);
+
+    /* (b) Warm wk_keys, cold Class(props) discovery (g_pw_class_idx_found == 0) on
+           OnEntityWake with hair-trigger __gc aimed at Ents[4002]: ZERO lj_gc_check! */
+    CHECK(luaL_dostring(L, "Ents[4002].sleepstatepending = true") == 0, "re-arm 4002 pending");
+    r4_arm_hair_trigger_gc(L, 4002u);
+    rc = sj_opt_ut_try_skip_on_entity_mode(sim, 4002u, 0, 1, 1, 1, 1, 0, &found);
+    CHECK(g_r4_gc_ran == 0,
+          "R4 P0-1(b): V4 OnEntityWake cold Class(props) discovery executes ZERO lj_gc_check");
+    CHECK(rc == 1 && found == 1,
+          "R4 P0-1(b): V4 OnEntityWake discovers line-28 Class(props) and skips safe entity");
+    /* Prove the hair-trigger __gc really WAS armed and fires on the next lua_pushliteral! */
+    lua_pushliteral(L, "r4_trigger_proof_wake");
+    lua_pop(L, 1);
+    CHECK(g_r4_gc_ran == 1,
+          "R4 P0-1(b): hair-trigger __gc fires immediately on control lua_pushliteral");
+    r4_disarm_gc(L);
+    /* Restore Ents[4002] wiped by control finalizer and check sleepstatepending clear on Sleep! */
+    CHECK(luaL_dostring(L,
+        "Ents[4002] = setmetatable({ sleepstatepending = true, components = { p = setmetatable({ _ = {} }, MT_R4_PROP_SAFE) } }, EntityScript)\n") == 0,
+        "R4 P0-1(c): recreate Ents[4002]");
+
+    /* (c) Cold Class(props) discovery on OnEntitySleep with hair-trigger __gc: ZERO lj_gc_check! */
+    r4_arm_hair_trigger_gc(L, 4002u);
+    rc = sj_opt_ut_try_skip_on_entity_mode(sim, 4002u, 1, 1, 1, 1, 1, 0, &found);
+    CHECK(g_r4_gc_ran == 0 && rc == 1 && found == 1,
+          "R4 P0-1(c): V4 OnEntitySleep cold Class(props) discovery executes ZERO lj_gc_check and skips");
+    lua_getglobal(L, "Ents");
+    lua_rawgeti(L, -1, 4002);
+    lua_getfield(L, -1, "sleepstatepending");
+    CHECK(lua_isnil(L, -1), "R4 P0-1(c): V4 OnEntitySleep cleared sleepstatepending on live inst");
+    lua_pop(L, 3);
+    lua_pushliteral(L, "r4_trigger_proof_sleep");
+    lua_pop(L, 1);
+    CHECK(g_r4_gc_ran == 1,
+          "R4 P0-1(c): hair-trigger __gc fires immediately on control lua_pushliteral");
+    r4_disarm_gc(L);
+    CHECK(luaL_dostring(L,
+        "Ents[4002] = setmetatable({ components = { p = setmetatable({ _ = {} }, MT_R4_PROP_SAFE) } }, EntityScript)\n") == 0,
+        "R4 P0-1: restore Ents[4002]");
+
+    /* Unsafe Class(props) components (method on mt or in comp._) MUST NOT skip */
+    CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, 4003u, 0, 1, 1, 1, 0, 0, NULL) == 0 &&
+          sj_opt_ut_try_skip_on_entity_mode(sim, 4003u, 1, 1, 1, 1, 0, 0, NULL) == 0,
+          "R4 P0-1: discovered Class(props) rejects method on class metatable");
+    CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, 4004u, 0, 1, 1, 1, 0, 0, NULL) == 0 &&
+          sj_opt_ut_try_skip_on_entity_mode(sim, 4004u, 1, 1, 1, 1, 0, 0, NULL) == 0,
+          "R4 P0-1: discovered Class(props) rejects property entry in comp._");
+
+    /* (d) sj_flush_push_ents & sj_pw_discover_class_index also execute ZERO lj_gc_check */
+    {
+      int ents_idx;
+      r4_arm_hair_trigger_gc(L, 0u);
+      CHECK(sj_opt_ut_flush_push_ents(L) == 1 && g_r4_gc_ran == 0,
+            "R4 P0-1(d): sj_flush_push_ents executes ZERO lj_gc_check");
+      r4_disarm_gc(L);
+
+      lua_getglobal(L, "Ents");
+      ents_idx = lua_gettop(L);
+      r4_arm_hair_trigger_gc(L, 0u);
+      CHECK(sj_opt_ut_pw_discover_class_index(L, ents_idx, 4002u) == 1 && g_r4_gc_ran == 0,
+            "R4 P0-1(d): sj_pw_discover_class_index executes ZERO lj_gc_check");
+      r4_disarm_gc(L);
+      lua_pop(L, 1);
+    }
+
+    /* =====================================================================
+    ** [R4-DST P1-1] Custom inst metatable, nil inst metatable, & EntityScript.__newindex
+    ** ===================================================================== */
+    CHECK(luaL_dostring(L,
+        "MT_CUSTOM_ENT = setmetatable({\n"
+        "  OnEntityWake = function(self) end,\n"
+        "  OnEntitySleep = function(self) end,\n"
+        "}, { __index = EntityScript })\n"
+        "MT_CUSTOM_ENT.__index = MT_CUSTOM_ENT\n"
+        "MT_CUSTOM_SG = { __index = function(t, k)\n"
+        "  if k == 'sg' then return { GoToState = function() end } end\n"
+        "  return EntityScript[k]\n"
+        "end }\n"
+        "Ents[4010] = setmetatable({ components = {} }, MT_CUSTOM_ENT)\n"
+        "Ents[4011] = setmetatable({ components = {} }, MT_CUSTOM_SG)\n"
+        "Ents[4012] = { components = {} }\n" /* plain table: metatable == NULL */
+        "Ents[4013] = setmetatable({ components = {} }, EntityScript)\n") == 0,
+        "R4 P1-1: setup custom-MT, nil-MT, and stock-MT entities");
+
+    /* Baseline stock EntityScript skips on both V4 and !V4 */
+    sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+    CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 0, 1, 1, 1, 0, 0, NULL) == 1 &&
+          sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 1, 1, 1, 1, 0, 0, NULL) == 1 &&
+          sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 0, 1, 0, 1, 0, 0, NULL) == 1 &&
+          sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 0, 1, 0, 0, 0, 0, NULL) == 1 &&
+          sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 1, 1, 0, 1, 0, 0, NULL) == 1,
+          "R4 P1-1: stock EntityScript entity skips on V4 and !V4");
+
+    /* (a) Custom subclass & function-__index entity metatables MUST return 0 on V4 and !V4 */
+    {
+      uint32_t g;
+      for (g = 4010u; g <= 4012u; g++) {
+        CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, g, 0, 1, 1, 1, 0, 0, NULL) == 0 &&
+              sj_opt_ut_try_skip_on_entity_mode(sim, g, 1, 1, 1, 1, 0, 0, NULL) == 0 &&
+              sj_opt_ut_try_skip_on_entity_mode(sim, g, 1, 0, 1, 1, 0, 0, NULL) == 0 &&
+              sj_opt_ut_try_skip_on_entity_mode(sim, g, 0, 1, 0, 1, 0, 0, NULL) == 0 &&
+              sj_opt_ut_try_skip_on_entity_mode(sim, g, 0, 1, 0, 0, 0, 0, NULL) == 0 &&
+              sj_opt_ut_try_skip_on_entity_mode(sim, g, 1, 1, 0, 1, 0, 0, NULL) == 0,
+              "R4 P1-1(a/b): non-EntityScript or nil-metatable inst NEVER skips on V4 or !V4");
+      }
+    }
+
+    /* (b) EntityScript.__newindex ~= nil MUST reject verification (ok = 0) on ALL paths */
+    lua_pushcfunction(L, r4_es_newindex_c);
+    lua_setglobal(L, "R4_ES_NEWINDEX");
+    /* Warm out-of-batch sleep cache before installing EntityScript.__newindex */
+    CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 4013u, 0, NULL, NULL) == 1,
+          "R4 P1-1(c): warm out-of-batch sleep before __newindex");
+    CHECK(luaL_dostring(L, "EntityScript.__newindex = R4_ES_NEWINDEX") == 0,
+          "R4 P1-1(c): install EntityScript.__newindex");
+    /* Out-of-batch fast sleep check MUST immediately reject without prior invalidation */
+    CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 4013u, 0, NULL, NULL) == 0,
+          "R4 P1-1(c): out-of-batch sleep immediately rejects EntityScript.__newindex");
+    sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+    CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 0, 1, 1, 1, 0, 0, NULL) == 0 &&
+          sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 1, 1, 1, 1, 0, 0, NULL) == 0 &&
+          sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 0, 1, 0, 1, 0, 0, NULL) == 0 &&
+          sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 0, 1, 0, 0, 0, 0, NULL) == 0 &&
+          sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 1, 1, 0, 1, 0, 0, NULL) == 0,
+          "R4 P1-1(c): EntityScript.__newindex rejected on V4 and !V4 wake/sleep");
+    CHECK(luaL_dostring(L, "EntityScript.__newindex = nil") == 0,
+          "R4 P1-1(c): remove EntityScript.__newindex");
+    sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+    CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 0, 1, 1, 1, 0, 0, NULL) == 1 &&
+          sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 1, 1, 0, 1, 0, 0, NULL) == 1,
+          "R4 P1-1(c): skipping recovers after EntityScript.__newindex cleared");
+
+    /* =====================================================================
+    ** [R4-DST P1-2] VM Class(props) helpers (__metatable guard in lj_api.c)
+    ** ===================================================================== */
+    CHECK(luaL_dostring(L,
+        "MT_R4_P12_TAB = {\n"
+        "  __index = R4StockClassIndex,\n"
+        "  __metatable = {\n"
+        "    OnPhysicsWake = function() end,\n"
+        "    OnEntityWake = function() end,\n"
+        "    OnEntitySleep = function() end,\n"
+        "  },\n"
+        "}\n"
+        "MT_R4_P12_FALSE = { __index = R4StockClassIndex, __metatable = false }\n"
+        "Ents[4020] = setmetatable({ components = { h = setmetatable({ _ = {} }, MT_R4_P12_TAB) } }, EntityScript)\n"
+        "Ents[4021] = setmetatable({ components = { h = setmetatable({ _ = {} }, MT_R4_P12_FALSE) } }, EntityScript)\n") == 0,
+        "R4 P1-2: setup Class(props) components with __metatable table and false");
+    sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+    {
+      int ents_idx, cidx_idx, pw_v = 0;
+      lua_getglobal(L, "Ents");              ents_idx = lua_gettop(L);
+      lua_getglobal(L, "R4StockClassIndex"); cidx_idx = lua_gettop(L);
+
+      /* Ensure g_pw_class_idx_ptr is discovered from Ents[4002] */
+      CHECK(sj_opt_ut_pw_discover_class_index(L, ents_idx, 4002u) == 1,
+            "R4 P1-2: discover R4StockClassIndex");
+
+      /* 1. starvejit_check_components_no_field via sj_pw_check_components_cached (empu_v2=1) */
+      CHECK(sj_opt_ut_pw_check_components_cached(L, ents_idx, 4002u, cidx_idx, 1, 1) == 1,
+            "R4 P1-2: clean Class(props) accepted by starvejit_check_components_no_field");
+      CHECK(sj_opt_ut_pw_check_components_cached(L, ents_idx, 4020u, cidx_idx, 1, 1) == 0 &&
+            sj_opt_ut_pw_check_components_cached(L, ents_idx, 4021u, cidx_idx, 1, 1) == 0,
+            "R4 P1-2: starvejit_check_components_no_field rejects Class(props) with __metatable");
+      lua_pop(L, 2);
+
+      /* 2. starvejit_has_child_field_ex via sj_try_skip_on_physics_wake C-API (flush_fast=0) */
+      *(uint32_t *)(ent_p + 0x08) = 4002u;
+      CHECK(sj_opt_ut_try_skip_pw_capi_only(comp_p, 1, 0, 0, 0, 1, &pw_v) == 1,
+            "R4 P1-2: clean Class(props) accepted by starvejit_has_child_field_ex");
+      *(uint32_t *)(ent_p + 0x08) = 4020u;
+      CHECK(sj_opt_ut_try_skip_pw_capi_only(comp_p, 1, 1, 0, 0, 1, &pw_v) == 0,
+            "R4 P1-2: starvejit_has_child_field_ex rejects Class(props) with __metatable table");
+      *(uint32_t *)(ent_p + 0x08) = 4021u;
+      CHECK(sj_opt_ut_try_skip_pw_capi_only(comp_p, 1, 1, 0, 0, 1, &pw_v) == 0,
+            "R4 P1-2: starvejit_has_child_field_ex rejects Class(props) with __metatable=false");
+
+      /* 3. !g_opt_empu_v4 entity wake & sleep fallbacks (starvejit_check_components_no_field) */
+      CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, 4002u, 0, 1, 0, 1, 0, 0, NULL) == 1 &&
+            sj_opt_ut_try_skip_on_entity_mode(sim, 4002u, 1, 1, 0, 1, 0, 0, NULL) == 1,
+            "R4 P1-2: !V4 entity wake/sleep accepts clean Class(props)");
+      CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, 4020u, 0, 1, 0, 1, 0, 0, NULL) == 0 &&
+            sj_opt_ut_try_skip_on_entity_mode(sim, 4020u, 1, 1, 0, 1, 0, 0, NULL) == 0 &&
+            sj_opt_ut_try_skip_on_entity_mode(sim, 4021u, 0, 1, 0, 1, 0, 0, NULL) == 0 &&
+            sj_opt_ut_try_skip_on_entity_mode(sim, 4021u, 1, 1, 0, 1, 0, 0, NULL) == 0,
+            "R4 P1-2: !V4 entity wake/sleep rejects Class(props) with __metatable");
+    }
+
+    /* =====================================================================
+    ** [R4-DST P1-3] L->env & func->c.env (setfenv) + freed g_es_g_tab UAF guard
+    ** ===================================================================== */
+    sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+    CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 4013u, 0, NULL, NULL) == 1,
+          "R4 P1-3: warm out-of-batch OnEntitySleep cache in _G");
+
+    /* (a) setfenv(OnEntitySleep, custom_env) while L->env stays _G */
+    {
+      int orig_g_ref;
+      lua_pushvalue(L, LUA_GLOBALSINDEX);
+      orig_g_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+
+      CHECK(luaL_dostring(L,
+          "R4_ORIG_G = _G\n"
+          "setfenv(OnEntitySleep, { Ents = {} })\n") == 0,
+          "R4 P1-3(a): rebind OnEntitySleep closure env");
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 4013u, 0, NULL, NULL) == 0,
+            "R4 P1-3(a): out-of-batch sleep catches setfenv(OnEntitySleep, custom_env) without invalidation");
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+      CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 1, 1, 1, 1, 0, 0, NULL) == 0,
+            "R4 P1-3(a): in-batch sleep verifier rejects setfenv(OnEntitySleep, custom_env)");
+      CHECK(luaL_dostring(L, "setfenv(OnEntitySleep, R4_ORIG_G)") == 0,
+            "R4 P1-3(a): restore OnEntitySleep env");
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 4013u, 0, NULL, NULL) == 1,
+            "R4 P1-3(a): out-of-batch sleep recovers after OnEntitySleep env restored");
+
+      /* (b) setfenv(0, rep_custom) with custom OnEntitySleep */
+      CHECK(luaL_dostring(L,
+          "local rep_custom = {\n"
+          "  Ents = Ents, EntityScript = EntityScript,\n"
+          "  OnEntitySleep = function(guid) end,\n"
+          "}\n"
+          "setfenv(0, rep_custom)\n") == 0,
+          "R4 P1-3(b): setfenv(0, rep_custom)");
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 4013u, 0, NULL, NULL) == 0,
+            "R4 P1-3(b): out-of-batch sleep catches setfenv(0, rep_custom) without invalidation");
+      lua_rawgeti(L, LUA_REGISTRYINDEX, orig_g_ref);
+      lua_replace(L, LUA_GLOBALSINDEX);
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 4013u, 0, NULL, NULL) == 1,
+            "R4 P1-3(b): re-warm out-of-batch sleep in _G");
+
+      /* (c) Stock OnEntitySleep/OnEntityWake copied into new thread env while bound to R4_ORIG_G */
+      CHECK(luaL_dostring(L,
+          "local rep_mis = {\n"
+          "  Ents = { [4013] = setmetatable({ components = {} }, EntityScript) },\n"
+          "  EntityScript = EntityScript,\n"
+          "  OnEntitySleep = OnEntitySleep,\n"
+          "  OnEntityWake = OnEntityWake,\n"
+          "  OnPhysicsWake = OnPhysicsWake,\n"
+          "}\n"
+          "setfenv(0, rep_mis)\n") == 0,
+          "R4 P1-3(c): setfenv(0, rep_mis) with stock closures bound to R4_ORIG_G");
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 4013u, 0, NULL, NULL) == 0,
+            "R4 P1-3(c): out-of-batch sleep rejects stock OnEntitySleep when func->c.env != L->env");
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+      CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 0, 1, 1, 1, 0, 0, NULL) == 0 &&
+            sj_opt_ut_try_skip_on_entity_mode(sim, 4013u, 1, 1, 1, 1, 0, 0, NULL) == 0,
+            "R4 P1-3(c): cold wake/sleep verifiers reject stock closures when func->c.env != L->env");
+      *(uint32_t *)(ent_p + 0x08) = 4013u;
+      {
+        int pw_v = 0;
+        CHECK(sj_opt_ut_try_skip_pw_capi_only(comp_p, 1, 0, 0, 1, 1, &pw_v) == 0 && pw_v == -1,
+              "R4 P1-3(c): C-API OnPhysicsWake rejects stock closure when func->c.env != L->env");
+      }
+      lua_rawgeti(L, LUA_REGISTRYINDEX, orig_g_ref);
+      lua_replace(L, LUA_GLOBALSINDEX);
+
+      /* (d) Freed/collected g_es_g_tab UAF test: warm g_es_g_tab on temp_env, restore _G,
+             GC-collect temp_env, then call out-of-batch sleep WITHOUT invalidation! */
+      CHECK(luaL_dostring(L,
+          "do\n"
+          "  local temp_env = {\n"
+          "    Ents = Ents, EntityScript = EntityScript,\n"
+          "    OnEntitySleep = OnEntitySleep,\n"
+          "  }\n"
+          "  setfenv(OnEntitySleep, temp_env)\n"
+          "  setfenv(0, temp_env)\n"
+          "end\n") == 0,
+          "R4 P1-3(d): switch thread & OnEntitySleep to temp_env");
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 4013u, 0, NULL, NULL) == 1,
+            "R4 P1-3(d): warm g_es_g_tab = temp_env");
+      lua_rawgeti(L, LUA_REGISTRYINDEX, orig_g_ref);
+      lua_pushvalue(L, -1);
+      lua_replace(L, LUA_GLOBALSINDEX);
+      lua_getfield(L, -1, "OnEntitySleep");
+      lua_pushvalue(L, -2);
+      CHECK(lua_setfenv(L, -2) == 1, "R4 P1-3(d): restore OnEntitySleep env to R4_ORIG_G");
+      lua_pop(L, 2); /* OnEntitySleep, R4_ORIG_G */
+      luaL_unref(L, LUA_REGISTRYINDEX, orig_g_ref);
+      /* Collect temp_env completely (2 full GC cycles) WITHOUT calling batch invalidation! */
+      lua_gc(L, LUA_GCCOLLECT, 0);
+      lua_gc(L, LUA_GCCOLLECT, 0);
+      CHECK(sj_opt_ut_try_skip_on_entity_sleep(sim, 4013u, 0, NULL, NULL) == 1,
+            "R4 P1-3(d): out-of-batch sleep checks g_es_g_tab == tabref(L->env) BEFORE deref and re-verifies _G");
+    }
+
+    /* (e) OnEntityWake & C-API OnPhysicsWake setfenv(fn, custom_env) checks (cold + recheck) */
+    {
+      int ew_v = 1, ew_rc = 1, pw_v = 0;
+      CHECK(luaL_dostring(L,
+          "setfenv(OnEntityWake, { Ents = {} })\n"
+          "setfenv(OnPhysicsWake, { Ents = {} })\n") == 0,
+          "R4 P1-3(e): rebind OnEntityWake & OnPhysicsWake envs");
+      CHECK(sj_opt_ut_try_skip_on_entity_wake(sim, 4013u, 1, &ew_v, &ew_rc) == 0 && ew_v == -1,
+            "R4 P1-3(e): OnEntityWake recheck rejects setfenv(OnEntityWake, custom_env)");
+      *(uint32_t *)(ent_p + 0x08) = 4013u;
+      CHECK(sj_opt_ut_try_skip_pw_capi_only(comp_p, 1, 0, 0, 1, 1, &pw_v) == 0 && pw_v == -1,
+            "R4 P1-3(e): C-API OnPhysicsWake cold check rejects setfenv(OnPhysicsWake, custom_env)");
+      CHECK(sj_opt_ut_try_skip_pw_capi_only(comp_p, 1, 1, 1, 1, 1, &pw_v) == 0 && pw_v == -1,
+            "R4 P1-3(e): C-API OnPhysicsWake pw_recheck rejects setfenv(OnPhysicsWake, custom_env)");
+
+      CHECK(luaL_dostring(L,
+          "setfenv(OnEntityWake, _G)\n"
+          "setfenv(OnPhysicsWake, _G)\n"
+          "R4_ORIG_G = nil\n") == 0,
+          "R4 P1-3(e): restore OnEntityWake & OnPhysicsWake envs");
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+      ew_v = 0; ew_rc = 0;
+      CHECK(sj_opt_ut_try_skip_on_entity_wake(sim, 4013u, 1, &ew_v, &ew_rc) == 1 && ew_v == 1 &&
+            sj_opt_ut_try_skip_pw_capi_only(comp_p, 1, 0, 0, 1, 1, &pw_v) == 1 && pw_v == 1,
+            "R4 P1-3(e): OnEntityWake & C-API OnPhysicsWake recover after env restored");
+    }
+  }
+
+  sj_opt_ut_pw_ro_setup(NULL, NULL, NULL, NULL);
+  sj_dst_opt_on_lua_close(L);
+  lua_close(L);
+}
+
 int main(void)
 {
   test_retire_phys_waker_linux();
@@ -1751,6 +2223,7 @@ int main(void)
   test_wave15_p0_and_soundness_linux();
   test_round2_track2a_linux();
   test_round3_dst_engine_linux();
+  test_round4_dst_engine_linux();
   if (g_fail) {
     fprintf(stderr, "FAILED: %d assertion(s)\n", g_fail);
     return 1;
