@@ -205,6 +205,10 @@ cp -f "$LINUX_BIN" "$T_DIR/bin/starvejit"
 cp -f "$ROOT_DIR/tools/starvejit-prof" "$T_DIR/bin/starvejit-prof"
 chmod +x "$T_DIR/bin/starvejit" "$T_DIR/bin/starvejit-prof"
 cp -f "$ROOT_DIR/tools/sjprof.py" "$T_DIR/tools/sjprof.py"
+chmod +x "$T_DIR/tools/sjprof.py"
+cp -R "$ROOT_DIR/tools/sjprof_lib" "$T_DIR/tools/sjprof_lib"
+find "$T_DIR/tools/sjprof_lib" -type d -name '__pycache__' -prune -exec rm -rf {} +
+find "$T_DIR/tools/sjprof_lib" -type f -name '*.py[co]' -delete
 cp -f "$LINUX_VM_SO" "$T_DIR/lib/libstarvejit.so"
 cp -f "$ROOT_DIR/LICENSE" "$T_DIR/LICENSE"
 tar -C "$STAGE_DIR" -czf "$OUT_DIR/${T_NAME}.tar.gz" "$T_NAME"
