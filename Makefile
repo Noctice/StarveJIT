@@ -156,30 +156,30 @@ verify-vm: verify-vm-build
 	@bash -euo pipefail -c ' \
 		export STARVEJIT_REPORTS=0 SJ_MCODE_VERIFY=1 SJ_GC_VERIFY=1 SJ_IR_VERIFY=1 SJ_BC_VERIFY=1 SJ_FORCE_HIGH_VA=1; \
 		cnt1=0; \
-		for f in "$(ROOT)"/tests/conformance/*.lua; do \
+		while IFS= read -r f; do \
 			STARVEJIT_MJIT=1 "$(VERIFIER_BIN)" "$$f" >/dev/null; \
 			cnt1=$$((cnt1+1)); \
-		done; \
+		done < <(find "$(ROOT)/tests/conformance" -name 'test_*.lua' | sort); \
 		cnt0=0; \
-		for f in "$(ROOT)"/tests/conformance/*.lua; do \
+		while IFS= read -r f; do \
 			case "$$(basename "$$f")" in test_mjit_rearm.lua) continue ;; esac; \
 			STARVEJIT_MJIT=0 "$(VERIFIER_BIN)" "$$f" >/dev/null; \
 			cnt0=$$((cnt0+1)); \
-		done; \
+		done < <(find "$(ROOT)/tests/conformance" -name 'test_*.lua' | sort); \
 		echo "[OK] verify-vm conformance: MJIT=1 ($$cnt1/$$cnt1) + MJIT=0 ($$cnt0/$$cnt0) passed (MCode+GC+IR+BC verifiers ON)"; \
 		python3 "$(ROOT)/tests/fuzz/test_malformed_bc.py" --sj "$(VERIFIER_BIN)"; \
 		td=$$(mktemp -d "$${TMPDIR:-/tmp}/sj_ver_capi_XXXXXX"); \
 		trap "rm -rf \"$$td\"" EXIT; \
 		gcc -O2 -g -Wall -Wextra -Werror -DSTARVEJIT=1 -DSJ_VERIFIER=1 -I"$(VERIFIER_DIR)/vm/src" -I"$(VM_DIR)" \
-			"$(ROOT)/tests/c_api/test_verifiers_c.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_verifiers_c"; \
+			"$(ROOT)/tests/c_api/vm/test_verifiers_c.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_verifiers_c"; \
 		"$$td/test_verifiers_c" >/dev/null; \
 		echo "[OK] verify-vm test_verifiers_c (Verifiers #5/#6/#7 0%-FP + 100%-recall self-test) passed"; \
-		gcc -O2 -g -I"$(VERIFIER_DIR)/vm/src" -I"$(VM_DIR)" "$(ROOT)/tests/c_api/test_vm_direct_reentry.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_vm_direct_reentry"; \
+		gcc -O2 -g -I"$(VERIFIER_DIR)/vm/src" -I"$(VM_DIR)" "$(ROOT)/tests/c_api/vm/test_vm_direct_reentry.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_vm_direct_reentry"; \
 		STARVEJIT_MJIT=1 "$$td/test_vm_direct_reentry" >/dev/null; \
 		STARVEJIT_MJIT=0 "$$td/test_vm_direct_reentry" >/dev/null; \
 		echo "[OK] verify-vm test_vm_direct_reentry (MJIT=1,0) passed"; \
 		gcc -O2 -g -DSTARVEJIT=1 -I"$(VERIFIER_DIR)/vm/src" -I"$(VM_DIR)" -I"$(DST_DIR)/plugins" \
-			"$(DST_DIR)/plugins/sj_dst_plugins.c" "$(ROOT)/tests/c_api/test_dst_plugins.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_dst_plugins"; \
+			"$(DST_DIR)/plugins/sj_dst_plugins.c" "$(ROOT)/tests/c_api/plugins/test_dst_plugins.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_dst_plugins"; \
 		STARVEJIT_MJIT=1 "$$td/test_dst_plugins" >/dev/null; \
 		STARVEJIT_MJIT=0 "$$td/test_dst_plugins" >/dev/null; \
 		echo "[OK] verify-vm test_dst_plugins (MJIT=1,0) passed"; \
@@ -226,9 +226,9 @@ verify-san: verify-san-build
 		export ASAN_OPTIONS="$${ASAN_OPTIONS:-detect_leaks=1:abort_on_error=1:quarantine_size_mb=2}"; \
 		export UBSAN_OPTIONS="$${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}"; \
 		cnt=0; \
-		for f in test_edge_cases.lua test_encrypted_mod_quirks.lua test_lua51_core.lua \
-		         test_dst_quirks.lua test_dst_engine_quirks.lua test_gc_track_a.lua \
-		         test_gc_generational.lua test_r34_vm_opt.lua; do \
+		for f in core/test_edge_cases.lua core/test_encrypted_mod_quirks.lua core/test_lua51_core.lua \
+		         core/test_dst_quirks.lua core/test_dst_engine_quirks.lua gc/test_gc_track_a.lua \
+		         gc/test_gc_generational.lua rounds/test_r34_vm_opt.lua; do \
 			"$(SAN_BIN)" -joff "$(ROOT)/tests/conformance/$$f" >/dev/null; \
 			cnt=$$((cnt+1)); \
 		done; \
@@ -237,19 +237,19 @@ verify-san: verify-san-build
 		td=$$(mktemp -d "$${TMPDIR:-/tmp}/sj_san_capi_XXXXXX"); \
 		trap "rm -rf \"$$td\"" EXIT; \
 		gcc $(SAN_C_CFLAGS) -Wall -Wextra -DSTARVEJIT=1 -I"$(SAN_DIR)/vm/src" -I"$(VM_DIR)" -I"$(DST_DIR)/plugins" \
-			"$(DST_DIR)/plugins/sj_dst_plugins.c" "$(ROOT)/tests/c_api/test_dst_plugins.c" "$(SAN_A)" -lm -ldl -o "$$td/test_dst_plugins"; \
+			"$(DST_DIR)/plugins/sj_dst_plugins.c" "$(ROOT)/tests/c_api/plugins/test_dst_plugins.c" "$(SAN_A)" -lm -ldl -o "$$td/test_dst_plugins"; \
 		STARVEJIT_MJIT=1 "$$td/test_dst_plugins" >/dev/null; \
 		STARVEJIT_MJIT=0 "$$td/test_dst_plugins" >/dev/null; \
 		echo "[OK] verify-san test_dst_plugins (MJIT=1,0; strict ASan+UBSan+LSan) passed"; \
 		printf "local s=0; for i=1,10 do s=s+i end; return s\n" > "$$td/sum10.lua"; \
 		luac5.1 -o "$$td/sum10.luac" "$$td/sum10.lua"; \
 		gcc $(SAN_C_CFLAGS) -I"$(SAN_DIR)/vm/src" -I"$(VM_DIR)" \
-			"$(ROOT)/tests/c_api/test_embed.c" "$(SAN_A)" -lm -ldl -o "$$td/test_embed"; \
+			"$(ROOT)/tests/c_api/vm/test_embed.c" "$(SAN_A)" -lm -ldl -o "$$td/test_embed"; \
 		"$$td/test_embed" "$$td/sum10.luac" >/dev/null; \
 		c_cnt=1; \
 		for ctest in test_gc_track_a_c test_r1_vm_c test_r13_core_fast_c test_vm_direct_reentry test_r28_bridge_c test_r32_vm_c; do \
 			gcc $(SAN_C_CFLAGS) -DSTARVEJIT=1 -I"$(SAN_DIR)/vm/src" -I"$(VM_DIR)" \
-				"$(ROOT)/tests/c_api/$$ctest.c" "$(SAN_A)" -lm -ldl -o "$$td/$$ctest"; \
+				"$(ROOT)/tests/c_api/vm/$$ctest.c" "$(SAN_A)" -lm -ldl -o "$$td/$$ctest"; \
 			"$$td/$$ctest" >/dev/null; \
 			c_cnt=$$((c_cnt+1)); \
 		done; \
@@ -274,10 +274,10 @@ test-dst-opt: vm
 		trap "rm -rf \"$$td\"" EXIT; \
 		gcc -O2 -fno-strict-aliasing -DSTARVEJIT=1 -DSTARVEJIT_OPT_UNIT_TEST=1 \
 			-I"$(VM_DIR)" -I"$(DST_DIR)/opt" -I"$(DST_DIR)/inject" -c "$(DST_DIR)/opt/sj_dst_opt_linux.c" -o "$$td/opt_linux.o"; \
-		gcc -O2 -I"$(VM_DIR)" -I"$(DST_DIR)/opt" -I"$(DST_DIR)/inject" "$(ROOT)/tests/c_api/test_dst_opt_win64_r12.c" -lm -o "$$td/test_win64_r12"; \
+		gcc -O2 -I"$(VM_DIR)" -I"$(DST_DIR)/opt" -I"$(DST_DIR)/inject" "$(ROOT)/tests/c_api/dst_win64/test_dst_opt_win64_r12.c" -lm -o "$$td/test_win64_r12"; \
 		STARVEJIT_REPORTS=0 "$$td/test_win64_r12"; \
 		cnt=1; \
-		for src in "$(ROOT)"/tests/c_api/test_dst_opt_linux_r*.c; do \
+		for src in "$(ROOT)"/tests/c_api/dst_linux/test_dst_opt_linux_r*.c; do \
 			base=$$(basename "$$src" .c); \
 			gcc -O2 -fno-strict-aliasing -DSTARVEJIT=1 -DSTARVEJIT_OPT_UNIT_TEST=1 \
 				-I"$(VM_DIR)" -I"$(DST_DIR)/opt" -I"$(DST_DIR)/inject" "$$src" "$$td/opt_linux.o" "$(STARVEJIT_A)" -lm -ldl -o "$$td/$$base"; \

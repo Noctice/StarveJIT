@@ -12,7 +12,7 @@
 #include "lauxlib.h"
 #include "lualib.h"
 #include "luajit.h"
-#include "../../dst/telemetry/sj_telemetry.h"
+#include "../../../dst/telemetry/sj_telemetry.h"
 
 static SJSharedTelemetry telemetry;
 

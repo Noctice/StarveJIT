@@ -66,19 +66,19 @@ jobs:
 
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -fno-strict-aliasing \
             -DSTARVEJIT=1 -Ivm/src \
-            tests/c_api/test_win64_seh_av.c lib/libstarvejit_win64.a \
+            tests/c_api/dst_win64/test_win64_seh_av.c lib/libstarvejit_win64.a \
             -static -static-libgcc -lm -o build/ci-win64/test_win64_seh_av.exe
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -fno-strict-aliasing \
             -DSTARVEJIT=1 -Ivm/src -Idst/opt -Idst/inject \
-            tests/c_api/test_dst_opt_win64_client.c lib/libstarvejit_win64.a \
+            tests/c_api/dst_win64/test_dst_opt_win64_client.c lib/libstarvejit_win64.a \
             -static -static-libgcc -lm -o build/ci-win64/test_dst_opt_win64_client.exe
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -fno-strict-aliasing \
             -DSTARVEJIT=1 -DSTARVEJIT_WIN64_SRV_UNIT_TEST=1 \
-            -Ivm/src -Idst/opt -Idst/inject dst/opt/sj_dst_opt_win64_server.c tests/c_api/test_dst_opt_win64_server.c \
+            -Ivm/src -Idst/opt -Idst/inject dst/opt/sj_dst_opt_win64_server.c tests/c_api/dst_win64/test_dst_opt_win64_server.c \
             lib/libstarvejit_win64.a -static -static-libgcc -lm \
             -o build/ci-win64/test_dst_opt_win64_server.exe
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror \
-            -DSTARVEJIT=1 -Ivm/src -Idst/plugins dst/plugins/sj_dst_plugins.c tests/c_api/test_dst_plugins.c \
+            -DSTARVEJIT=1 -Ivm/src -Idst/plugins dst/plugins/sj_dst_plugins.c tests/c_api/plugins/test_dst_plugins.c \
             lib/libstarvejit_win64.a -static -static-libgcc -lm \
             -o build/ci-win64/test_dst_plugins.exe
 

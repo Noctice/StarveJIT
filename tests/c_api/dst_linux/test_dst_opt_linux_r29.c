@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../dst/opt/sj_dst_opt_linux.h"
+#include "sj_dst_opt_linux.h"
 
 /* =========================================================================
 ** 72A-1: Zero-work worker-pool wake gate for Opt 70A-2 fused dispatch

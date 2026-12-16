@@ -1,10 +1,16 @@
 """Offline checks for the acceptance metrics. Run with python3 test_analysis.py."""
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+_STRESS_DIR = Path(__file__).resolve().parent
+for _p in (str(_STRESS_DIR), str(_STRESS_DIR / "analysis")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from analyze_visible import summarize
 import compare_sustained

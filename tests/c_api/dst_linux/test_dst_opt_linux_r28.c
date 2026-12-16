@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../dst/opt/sj_dst_opt_linux.h"
+#include "sj_dst_opt_linux.h"
 
 /* =========================================================================
 ** 71B: Hoisted ServerSleepPred::operator() (0x2747c0) client snapshot eval

@@ -34,15 +34,15 @@ For positive per-frame travel distances d, the effective step count is (sum d)²
 
 The optional network observer snapshots transforms at entry and exit of cNetworkManager::Update. The RM3 zone counts dispatches of frame packets. A dispatch can carry many entities and movement can be applied later. Neither dispatches nor immediate transform writes measure fresh position samples per entity. No distance cutoff is used.
 
-Use `python3 run.py 1060 /tmp/impacts --profile --events` for a separate diagnostic capture and analyze it with processing.py. Server markers identify the synchronous spawn, creation of splash_snow_fx in the snowball hit callback, and freeze and unfreeze events after listener registration. The analysis counts each affected Update once per category and includes all other work in that Update. These durations can overlap. Check the impact count against the server snowball count.
+Use `python3 run.py 1060 /tmp/impacts --profile --events` for a separate diagnostic capture and analyze it with `analysis/processing.py`. Server markers identify the synchronous spawn, creation of splash_snow_fx in the snowball hit callback, and freeze and unfreeze events after listener registration. The analysis counts each affected Update once per category and includes all other work in that Update. These durations can overlap. Check the impact count against the server snowball count.
 
-Run `python3 audit.py /tmp/sustained-1 /tmp/burst-1` to check endpoints and count observed misses. Review every exclusion before aggregating results. Keep diagnostics separate and inspect the game and server logs as well as images. For a smaller matched cohort use `--pigs` with 1504, then run motion.py on the folder. This samples server tick callbacks and client WallUpdate independently. No timestamp alignment is assumed.
+Run `python3 analysis/audit.py /tmp/sustained-1 /tmp/burst-1` to check endpoints and count observed misses. Review every exclusion before aggregating results. Keep diagnostics separate and inspect the game and server logs as well as images. For a smaller matched cohort use `--pigs` with 1504, then run `analysis/motion.py` on the folder. This samples server tick callbacks and client WallUpdate independently. No timestamp alignment is assumed.
 
 With `STARVEJIT_JIT_FRAME_BUDGET_US` enabled, the profiler stop result includes `compile_budget` when at least one complete interval between host resets was measured. The runner saves this as `budget` in the side's profile JSON. It contains `intervals`, `limit_ns`, `total_ns`, `max_ns` and `overruns` for method and trace work together. Reaching the limit stops admission. A charge strictly above the limit counts as a budget overrun. The independent 30 ms test still counts equality as a miss. The binary SJProf trace time remains separate.
 
-For an additional comparison run `python3 progress.py /tmp/vanilla-1 /tmp/sustained-1` with all retained directories. It reports summed server dt through the largest tick offset that appears in every capture. Repeated ticks count at their first observation, and a catch-up update can skip offsets. This compares elapsed time for equal tick progress. Checking identical work inside those ticks still requires matched callbacks and game state.
+For an additional comparison run `python3 analysis/progress.py /tmp/vanilla-1 /tmp/sustained-1` with all retained directories. It reports summed server dt through the largest tick offset that appears in every capture. Repeated ticks count at their first observation, and a catch-up update can skip offsets. This compares elapsed time for equal tick progress. Checking identical work inside those ticks still requires matched callbacks and game state.
 
-Run `python3 test_analysis.py` and `lua test_probe.lua` from this directory for offline checks. The Lua fixture covers a stationary tail and an interval out of view.
+Run `python3 test_analysis.py` and `lua scripts/test_probe.lua` from this directory for offline checks. The Lua fixture covers a stationary tail and an interval out of view.
 
 ### Diagnose entity loss
 
@@ -55,8 +55,8 @@ On build 765779, the observer identifies `AutoRemoveTarget` only when the same b
 From this directory, run the following in a disposable joined server between captures. This temporarily rebinds `Ents` within each protected call, restores it before cleanup and removes each test entity. Run again after warming up the scene. The command exits with an error unless all 64 transforms reach the current script objects and no stale copy appears in the old table.
 
 ```sh
-python3 -c 'from run import ROOT, call
-result = call("s", (ROOT / "check_bindings.lua").read_text())
+python3 -c 'from run import SCRIPTS, call
+result = call("s", (SCRIPTS / "check_bindings.lua").read_text())
 print(result)
 raise SystemExit(0 if result["passed"] else 1)'
 ```
@@ -74,11 +74,11 @@ If the window is moved, covered or otherwise disturbed during a capture, keep th
 After inspecting screenshots and checking hardware, network and launch settings, compare three distinct valid profiler-off trials on each revision.
 
 ```sh
-python3 compare_sustained.py --before old1 old2 old3 --after new1 new2 new3
+python3 analysis/compare_sustained.py --before old1 old2 old3 --after new1 new2 new3
 ```
 
 This checks workload audits, native log checks, mod lists and execution modes. It reports the median change relative to the starting revision, including time to the largest tick offset observed in every run. A negative elapsed-time change is faster. This check cannot establish equal work or identical outcomes. The tool expects captures from the current runner, including its native log checks.
 
-For an untimed Linux dense search check, evaluate dense.lua on the server with the 1,504 scene active in a separate trial. It compares two consecutive searches in one callback and counts the original entities in the results. Check that both counts exceed 1,024, all 1,504 spawned entities are present, and there are no duplicates or mismatches. This is a repeatability test. Comparing against an independent reference still requires a separate run or a native fixture.
+For an untimed Linux dense search check, evaluate `scripts/dense.lua` on the server with the 1,504 scene active in a separate trial. It compares two consecutive searches in one callback and counts the original entities in the results. Check that both counts exceed 1,024, all 1,504 spawned entities are present, and there are no duplicates or mismatches. This is a repeatability test. Comparing against an independent reference still requires a separate run or a native fixture.
 
-Use `python3 breakdown.py /tmp/sustained-profile /tmp/impacts` to write breakdown.json in each run directory. This analysis assumes the runner’s 500 µs zone cutoff. It accounts for the complete main-thread Update once, sums repeated direct children and separates the scheduler, components, state graphs and brains inside Lua simulation. Filtered and uninstrumented time stays in the appropriate remainder. A marker selects the entire containing Update, so marker groups can overlap. The peak index is zero-based in the corresponding frame export.
+Use `python3 analysis/breakdown.py /tmp/sustained-profile /tmp/impacts` to write breakdown.json in each run directory. This analysis assumes the runner’s 500 µs zone cutoff. It accounts for the complete main-thread Update once, sums repeated direct children and separates the scheduler, components, state graphs and brains inside Lua simulation. Filtered and uninstrumented time stays in the appropriate remainder. A marker selects the entire containing Update, so marker groups can overlap. The peak index is zero-based in the corresponding frame export.

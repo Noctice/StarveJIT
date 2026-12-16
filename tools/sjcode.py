@@ -58,8 +58,14 @@ def bytecode(pc, ins):
 
 
 def stub_names():
-    defs = (ROOT / "lj_mjit.c").read_text().split("STUB_TGETS = 0", 1)[1].split("STUB__MAX", 1)[0]
-    return ["TGETS"] + re.findall(r"\bSTUB_([A-Z0-9_]+)", defs)
+    for rel in ("mjit/01_arena_unwind.inc", "lj_mjit.c"):
+        p = ROOT / rel
+        if p.is_file():
+            text = p.read_text()
+            if "STUB_TGETS = 0" in text:
+                defs = text.split("STUB_TGETS = 0", 1)[1].split("STUB__MAX", 1)[0]
+                return ["TGETS"] + re.findall(r"\bSTUB_([A-Z0-9_]+)", defs)
+    raise RuntimeError("Could not locate STUB_TGETS enum in vm/src/mjit/ or vm/src/lj_mjit.c")
 
 
 @dataclass

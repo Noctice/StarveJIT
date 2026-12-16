@@ -200,7 +200,7 @@ else
     "$SRC_WORK/benchmarks/bench_r25_spawn_snow.lua"
     "$SRC_WORK/benchmarks/bench_ecs_polymorphic.lua"
     "$SRC_WORK/benchmarks/bench_gc_generational.lua"
-    "$SRC_WORK/tests/conformance/test_lua51_core.lua"
+    "$SRC_WORK/tests/conformance/core/test_lua51_core.lua"
   )
   if [[ -n "${STARVEJIT_PGO_EXTRA_LUA:-}" && -f "${STARVEJIT_PGO_EXTRA_LUA}" ]]; then
     LUA_WORKLOADS+=("${STARVEJIT_PGO_EXTRA_LUA}")

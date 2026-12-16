@@ -2,6 +2,8 @@
 """StarveJIT Standalone Conformance & Regression Test Runner (VER-1)."""
 
 import os
+from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -25,29 +27,51 @@ def run(cmd, env=None, timeout=30):
     return res.stdout
 
 
-def test_lua_file(path, expected_marker, also_luac=True):
+def discover_conformance_tests():
+    conf_dir = Path(ROOT) / "tests" / "conformance"
+    found = []
+    for path in sorted(conf_dir.rglob("test_*.lua")):
+        rel = path.relative_to(conf_dir).as_posix()
+        markers = re.findall(r'print\(["\']([A-Z0-9_]+_OK)["\']\)', path.read_text())
+        assert markers, f"Conformance test missing *_OK marker: {rel}"
+        found.append((rel, str(path), markers[-1]))
+    return found
+
+
+def test_lua_file(path, expected_marker, also_luac=True, also_mjit0=True):
+    conf_dir = os.path.join(ROOT, "tests", "conformance")
+    rel = os.path.relpath(path, conf_dir) if path.startswith(conf_dir) else os.path.basename(path)
     name = os.path.basename(path)
     # 1. Source with JIT ON
     out = run([SJ, path])
-    assert expected_marker in out, f"{name} (JIT): missing {expected_marker}"
+    assert expected_marker in out, f"{rel} (JIT): missing {expected_marker}"
     # 2. Source with JIT OFF (-joff)
     out = run([SJ, "-joff", path])
-    assert expected_marker in out, f"{name} (-joff): missing {expected_marker}"
+    assert expected_marker in out, f"{rel} (-joff): missing {expected_marker}"
     if also_luac:
         with tempfile.TemporaryDirectory() as td:
             bc = os.path.join(td, name + ".luac")
             run([LUAC51, "-o", bc, path])
             # 3. Precompiled .luac with JIT ON
             out = run([SJ, bc])
-            assert expected_marker in out, f"{name} (.luac JIT): missing {expected_marker}"
+            assert expected_marker in out, f"{rel} (.luac JIT): missing {expected_marker}"
             # 4. Precompiled .luac with JIT OFF
             out = run([SJ, "-joff", bc])
-            assert expected_marker in out, f"{name} (.luac -joff): missing {expected_marker}"
-    print(f"  [PASS] {name} (source JIT/interp + .luac JIT/interp)")
+            assert expected_marker in out, f"{rel} (.luac -joff): missing {expected_marker}"
+    if also_mjit0:
+        env_m0 = dict(os.environ, STARVEJIT_MJIT="0")
+        out = run([SJ, path], env=env_m0, timeout=60)
+        assert expected_marker in out, f"{rel} (MJIT=0): missing {expected_marker}"
+    modes = "source JIT/interp"
+    if also_luac:
+        modes += " + .luac JIT/interp"
+    if also_mjit0:
+        modes += " + MJIT=0"
+    print(f"  [PASS] {rel} ({modes})")
 
 
 def test_c_api_embed():
-    src = os.path.join(ROOT, "tests", "c_api", "test_embed.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_embed.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     lib_dir = os.path.join(ROOT, "lib")
@@ -73,7 +97,7 @@ def test_c_api_embed():
 
 
 def test_recff_c():
-    src = os.path.join(ROOT, "tests", "c_api", "test_recff_c.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_recff_c.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     with tempfile.TemporaryDirectory() as td:
@@ -85,7 +109,7 @@ def test_recff_c():
 
 
 def test_opt_trace_ir_c():
-    src = os.path.join(ROOT, "tests", "c_api", "test_opt_trace_ir_c.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_opt_trace_ir_c.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     lib_dir = os.path.join(ROOT, "lib")
@@ -109,7 +133,7 @@ def test_opt_trace_ir_c():
 
 
 def test_r3_direct_bridge_c():
-    src = os.path.join(ROOT, "tests", "c_api", "test_r3_direct_bridge_c.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_r3_direct_bridge_c.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     lib_dir = os.path.join(ROOT, "lib")
@@ -129,7 +153,7 @@ def test_r3_direct_bridge_c():
 
 
 def test_r12_vm_c():
-    src = os.path.join(ROOT, "tests", "c_api", "test_r12_vm_c.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_r12_vm_c.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     lib_dir = os.path.join(ROOT, "lib")
@@ -149,7 +173,7 @@ def test_r12_vm_c():
 
 
 def test_direct_tab_capi_c():
-    src = os.path.join(ROOT, "tests", "c_api", "test_direct_tab_capi.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_direct_tab_capi.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     lib_dir = os.path.join(ROOT, "lib")
@@ -173,7 +197,7 @@ def test_direct_tab_capi_c():
 
 
 def test_r28_bridge_c():
-    src = os.path.join(ROOT, "tests", "c_api", "test_r28_bridge_c.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_r28_bridge_c.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     lib_dir = os.path.join(ROOT, "lib")
@@ -197,7 +221,7 @@ def test_r28_bridge_c():
 
 
 def test_vm_direct_reentry_c():
-    src = os.path.join(ROOT, "tests", "c_api", "test_vm_direct_reentry.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_vm_direct_reentry.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     lib_dir = os.path.join(ROOT, "lib")
@@ -223,10 +247,10 @@ def test_vm_direct_reentry_c():
 def test_vm_table_paths():
     lib = os.path.join(ROOT, "lib", "libstarvejit.a")
     with tempfile.TemporaryDirectory() as td:
-        for name, marker in (("test_guid_lookup", "GUID_LOOKUP_OK"),
-                             ("test_reserved_growth", "RESERVED_GROWTH_OK"),
-                             ("test_debug_framepc", "DEBUG_FRAMEPC_OK")):
-            src = os.path.join(ROOT, "tests", "c_api", name + ".c")
+        for subdir, name, marker in (("plugins", "test_guid_lookup", "GUID_LOOKUP_OK"),
+                                     ("vm", "test_reserved_growth", "RESERVED_GROWTH_OK"),
+                                     ("vm", "test_debug_framepc", "DEBUG_FRAMEPC_OK")):
+            src = os.path.join(ROOT, "tests", "c_api", subdir, name + ".c")
             exe = os.path.join(td, name)
             run(["gcc", "-O2", "-DSTARVEJIT=1",
                  "-I" + os.path.join(ROOT, "vm", "src"), "-I" + os.path.join(ROOT, "dst", "inject"),
@@ -236,7 +260,7 @@ def test_vm_table_paths():
 
 
 def test_mjit_budget():
-    src = os.path.join(ROOT, "tests", "c_api", "test_mjit_budget.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_mjit_budget.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib = os.path.join(ROOT, "lib", "libstarvejit.a")
     with tempfile.TemporaryDirectory() as td:
@@ -250,7 +274,7 @@ def test_mjit_budget():
 
 
 def test_r32_vm_c():
-    src = os.path.join(ROOT, "tests", "c_api", "test_r32_vm_c.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_r32_vm_c.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     lib_dir = os.path.join(ROOT, "lib")
@@ -274,7 +298,7 @@ def test_r32_vm_c():
 
 
 def test_r13_core_fast_c():
-    src = os.path.join(ROOT, "tests", "c_api", "test_r13_core_fast_c.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_r13_core_fast_c.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     lib_dir = os.path.join(ROOT, "lib")
@@ -295,17 +319,16 @@ def test_r13_core_fast_c():
 
 def test_r1_vm_opt():
     """Verify R1 VM optimizations: slab allocator, TNEW presize (ON/OFF), udmt cache, lj_vm_next."""
-    lua_test = os.path.join(ROOT, "tests", "conformance", "test_r1_vm_opt.lua")
-    test_lua_file(lua_test, "CONFORMANCE_R1_VM_OPT_OK")
+    lua_test = os.path.join(ROOT, "tests", "conformance", "rounds", "test_r1_vm_opt.lua")
     env_on = os.environ.copy()
     env_on["STARVEJIT_TNEW_PRESIZE"] = "1"
     out_jit = run([SJ, lua_test], env=env_on, timeout=60)
     assert "CONFORMANCE_R1_VM_OPT_OK" in out_jit
     out_int = run([SJ, "-joff", lua_test], env=env_on, timeout=60)
     assert "CONFORMANCE_R1_VM_OPT_OK" in out_int
-    print("  [PASS] test_r1_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
+    print("  [PASS] rounds/test_r1_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
 
-    src = os.path.join(ROOT, "tests", "c_api", "test_r1_vm_c.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_r1_vm_c.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     lib_dir = os.path.join(ROOT, "lib")
@@ -360,11 +383,9 @@ def test_translated_constants_and_dumps():
 
 def test_r3_tnew():
     """Verify Round 3A: inline IR_TNEW slab bump, SJProtoTpl cloning, kill switch & PR-6 pairs() parity."""
-    lua_test = os.path.join(ROOT, "tests", "conformance", "test_r3_tnew.lua")
-    # 1. Default standalone mode (sj_tnew_presize == 0): source + .luac, JIT + interp
-    test_lua_file(lua_test, "CONFORMANCE_R3_TNEW_OK")
+    lua_test = os.path.join(ROOT, "tests", "conformance", "rounds", "test_r3_tnew.lua")
 
-    # 2. Train physical capacity at repeatedly executed constructors.
+    # 1. Train physical capacity at repeatedly executed constructors.
     env_on = os.environ.copy()
     env_on["STARVEJIT_TNEW_PRESIZE"] = "1"
     out_jit = run([SJ, lua_test], env=env_on, timeout=60)
@@ -425,7 +446,7 @@ end
 
 
 def test_gc_track_a_c():
-    src = os.path.join(ROOT, "tests", "c_api", "test_gc_track_a_c.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_gc_track_a_c.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     with tempfile.TemporaryDirectory() as td:
@@ -510,7 +531,7 @@ prof.stop({prof_pos!r})
 
 
 def test_profiler_mt():
-    src = os.path.join(ROOT, "tests", "c_api", "test_profiler_mt.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_profiler_mt.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     with tempfile.TemporaryDirectory() as td:
@@ -627,7 +648,7 @@ def test_reporter_launcher():
 
 
 def test_dst_plugins_c():
-    src = os.path.join(ROOT, "tests", "c_api", "test_dst_plugins.c")
+    src = os.path.join(ROOT, "tests", "c_api", "plugins", "test_dst_plugins.c")
     plugin_src = os.path.join(ROOT, "dst", "plugins", "sj_dst_plugins.c")
     vm_inc = os.path.join(ROOT, "vm", "src")
     dst_inc = os.path.join(ROOT, "dst", "plugins")
@@ -855,17 +876,16 @@ def test_large_static_dump():
 
 def test_r8_vm_opt():
     """Verify Round 8A: SJ_TAB_SELFIDX_BIT, 3-shape HREFK, maxrec=2000, 64-bit asm_href, TNEW & GC budget."""
-    lua_test = os.path.join(ROOT, "tests", "conformance", "test_r8_vm_opt.lua")
-    test_lua_file(lua_test, "CONFORMANCE_R8_VM_OPT_OK")
+    lua_test = os.path.join(ROOT, "tests", "conformance", "rounds", "test_r8_vm_opt.lua")
     env_on = os.environ.copy()
     env_on["STARVEJIT_TNEW_PRESIZE"] = "1"
     out_jit = run([SJ, lua_test], env=env_on, timeout=60)
     assert "CONFORMANCE_R8_VM_OPT_OK" in out_jit
     out_int = run([SJ, "-joff", lua_test], env=env_on, timeout=60)
     assert "CONFORMANCE_R8_VM_OPT_OK" in out_int
-    print("  [PASS] test_r8_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
+    print("  [PASS] rounds/test_r8_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
 
-    src = os.path.join(ROOT, "tests", "c_api", "test_r8_vm_c.c")
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_r8_vm_c.c")
     inc = os.path.join(ROOT, "vm", "src")
     lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
     lib_dir = os.path.join(ROOT, "lib")
@@ -892,162 +912,97 @@ def has_jit_compiled():
 def main():
     jit_compiled = has_jit_compiled()
     dst_lib = os.path.join(ROOT, "lib", "libstarvejit_dst_bindings.a")
+    is_linux_x64 = sys.platform.startswith("linux") and os.uname().machine == "x86_64"
     print("=== StarveJIT Standalone Conformance Suite (VER-1) ===")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_lua51_core.lua"),
-                  "CONFORMANCE_LUA51_CORE_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_dst_quirks.lua"),
-                  "CONFORMANCE_DST_QUIRKS_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_edge_cases.lua"),
-                  "CONFORMANCE_EDGE_CASES_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_dst_engine_quirks.lua"),
-                  "CONFORMANCE_DST_ENGINE_QUIRKS_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_encrypted_mod_quirks.lua"),
-                  "CONFORMANCE_ENCRYPTED_MOD_QUIRKS_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_trace_eviction.lua"),
-                  "CONFORMANCE_TRACE_EVICTION_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_polymorphic_pic.lua"),
-                  "CONFORMANCE_POLYMORPHIC_PIC_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_trackb_jit.lua"),
-                  "CONFORMANCE_TRACKB_JIT_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_gc_generational.lua"),
-                  "CONFORMANCE_GC_GENERATIONAL_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_gc_track_a.lua"),
-                  "CONFORMANCE_GC_TRACK_A_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_profiler.lua"),
-                  "CONFORMANCE_PROFILER_OK")
+
+    conformance_tests = discover_conformance_tests()
+    assert len(conformance_tests) >= 42, f"Expected >=42 conformance tests, found {len(conformance_tests)}"
+    conformance_ran = 0
+    for rel, path, marker in conformance_tests:
+        base = os.path.basename(path)
+        if base == "test_mjit_rearm.lua":
+            if is_linux_x64:
+                env = dict(os.environ, STARVEJIT_MJIT="1", STARVEJIT_MJIT_HOTFUNC="4")
+                with tempfile.TemporaryDirectory() as td:
+                    bc = os.path.join(td, "rearm.luac")
+                    run([LUAC51, "-o", bc, path])
+                    for case in (path, bc):
+                        assert marker in run([SJ, case], env=env)
+                print(f"  [PASS] {rel} (MJIT off / on / flush, source + .luac)")
+            else:
+                print(f"  [SKIP] {rel} (requires Linux x86_64 MJIT)")
+            conformance_ran += 1
+        elif base == "test_mjit_tree.lua":
+            env = dict(os.environ, STARVEJIT_MJIT="1", STARVEJIT_MJIT_HOTFUNC="4")
+            with tempfile.TemporaryDirectory() as td:
+                bytecode = os.path.join(td, "tree.luac")
+                stripped = os.path.join(td, "tree-stripped.luac")
+                run([LUAC51, "-o", bytecode, path])
+                run([LUAC51, "-s", "-o", stripped, path])
+                for case in (path, bytecode, stripped):
+                    for enabled in ("0", "1"):
+                        opts = dict(env, STARVEJIT_MJIT=enabled, EXPECT_TREE="0")
+                        assert marker in run([SJ, case], env=opts)
+                    assert marker in run([SJ, "-joff", case])
+            print(f"  [PASS] {rel} (source, .luac, stripped .luac; MJIT=0/1 + -joff)")
+            conformance_ran += 1
+        else:
+            test_lua_file(path, marker, also_luac=True, also_mjit0=True)
+            conformance_ran += 1
+    print(f"  [OK] Conformance discovery: {conformance_ran}/{len(conformance_tests)} tests passed")
+
+    # Round/feature-specific extra flag matrices (TNEW_PRESIZE, SHAPE, SLAB_RESERVE, C-API pairings)
     test_r1_vm_opt()
     test_translated_constants_and_dumps()
     test_r3_tnew()
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_r7_vm_opt.lua"),
-                  "CONFORMANCE_R7_VM_OPT_OK")
     test_r8_vm_opt()
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_r8_trace_gc_safety.lua"),
-                  "CONFORMANCE_R8_TRACE_GC_SAFETY_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_r9_vm_opt.lua"),
-                  "CONFORMANCE_R9_VM_OPT_OK")
-    r10_path = os.path.join(ROOT, "tests", "conformance", "test_r10_vm_opt.lua")
-    test_lua_file(r10_path, "CONFORMANCE_R10_VM_OPT_OK")
-    env_r10 = os.environ.copy()
-    env_r10["STARVEJIT_TNEW_PRESIZE"] = "1"
-    assert "CONFORMANCE_R10_VM_OPT_OK" in run([SJ, r10_path], env=env_r10, timeout=60)
-    assert "CONFORMANCE_R10_VM_OPT_OK" in run([SJ, "-joff", r10_path], env=env_r10, timeout=60)
-    print("  [PASS] test_r10_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
-    r11_path = os.path.join(ROOT, "tests", "conformance", "test_r11_vm_opt.lua")
-    test_lua_file(r11_path, "CONFORMANCE_R11_VM_OPT_OK")
-    assert "CONFORMANCE_R11_VM_OPT_OK" in run([SJ, r11_path], env=env_r10, timeout=60)
-    assert "CONFORMANCE_R11_VM_OPT_OK" in run([SJ, "-joff", r11_path], env=env_r10, timeout=60)
-    print("  [PASS] test_r11_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
-    r12_path = os.path.join(ROOT, "tests", "conformance", "test_r12_vm_opt.lua")
-    test_lua_file(r12_path, "CONFORMANCE_R12_VM_OPT_OK")
-    assert "CONFORMANCE_R12_VM_OPT_OK" in run([SJ, r12_path], env=env_r10, timeout=60)
-    assert "CONFORMANCE_R12_VM_OPT_OK" in run([SJ, "-joff", r12_path], env=env_r10, timeout=60)
-    print("  [PASS] test_r12_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
-    r25_path = os.path.join(ROOT, "tests", "conformance", "test_r25_vm_opt.lua")
-    test_lua_file(r25_path, "R25_VM_OPT_OK")
-    assert "R25_VM_OPT_OK" in run([SJ, r25_path], env=env_r10, timeout=60)
-    assert "R25_VM_OPT_OK" in run([SJ, "-joff", r25_path], env=env_r10, timeout=60)
-    env_r25_m0 = dict(env_r10, STARVEJIT_MJIT="0")
-    assert "R25_VM_OPT_OK" in run([SJ, r25_path], env=env_r25_m0, timeout=60)
-    print("  [PASS] test_r25_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp + MJIT=0)")
-    r26_path = os.path.join(ROOT, "tests", "conformance", "test_r26_vm_opt.lua")
-    test_lua_file(r26_path, "R26_VM_OPT_OK")
-    assert "R26_VM_OPT_OK" in run([SJ, r26_path], env=env_r10, timeout=60)
-    assert "R26_VM_OPT_OK" in run([SJ, "-joff", r26_path], env=env_r10, timeout=60)
-    assert "R26_VM_OPT_OK" in run([SJ, r26_path], env=env_r25_m0, timeout=60)
-    print("  [PASS] test_r26_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp + MJIT=0)")
-    r27_path = os.path.join(ROOT, "tests", "conformance", "test_r27_vm_opt.lua")
-    test_lua_file(r27_path, "R27_VM_OPT_OK")
-    assert "R27_VM_OPT_OK" in run([SJ, r27_path], env=env_r10, timeout=60)
-    assert "R27_VM_OPT_OK" in run([SJ, "-joff", r27_path], env=env_r10, timeout=60)
-    assert "R27_VM_OPT_OK" in run([SJ, r27_path], env=env_r25_m0, timeout=60)
-    print("  [PASS] test_r27_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp + MJIT=0)")
-    r28_path = os.path.join(ROOT, "tests", "conformance", "test_r28_vm_opt.lua")
-    test_lua_file(r28_path, "R28_VM_OPT_OK")
-    assert "R28_VM_OPT_OK" in run([SJ, r28_path], env=env_r10, timeout=60)
-    assert "R28_VM_OPT_OK" in run([SJ, "-joff", r28_path], env=env_r10, timeout=60)
-    assert "R28_VM_OPT_OK" in run([SJ, r28_path], env=env_r25_m0, timeout=60)
-    print("  [PASS] test_r28_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp + MJIT=0)")
-    r29_path = os.path.join(ROOT, "tests", "conformance", "test_r29_vm_opt.lua")
-    test_lua_file(r29_path, "R29_VM_OPT_OK")
-    assert "R29_VM_OPT_OK" in run([SJ, r29_path], env=env_r10, timeout=60)
-    assert "R29_VM_OPT_OK" in run([SJ, "-joff", r29_path], env=env_r10, timeout=60)
-    assert "R29_VM_OPT_OK" in run([SJ, r29_path], env=env_r25_m0, timeout=60)
-    print("  [PASS] test_r29_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp + MJIT=0)")
-    r30_path = os.path.join(ROOT, "tests", "conformance", "test_r30_vm_opt.lua")
-    test_lua_file(r30_path, "R30_VM_OPT_OK")
-    assert "R30_VM_OPT_OK" in run([SJ, r30_path], env=env_r10, timeout=60)
-    assert "R30_VM_OPT_OK" in run([SJ, "-joff", r30_path], env=env_r10, timeout=60)
-    assert "R30_VM_OPT_OK" in run([SJ, r30_path], env=env_r25_m0, timeout=60)
-    print("  [PASS] test_r30_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp + MJIT=0)")
-    r31_path = os.path.join(ROOT, "tests", "conformance", "test_r31_vm_opt.lua")
-    test_lua_file(r31_path, "R31_VM_OPT_OK")
-    assert "R31_VM_OPT_OK" in run([SJ, r31_path], env=env_r10, timeout=60)
-    assert "R31_VM_OPT_OK" in run([SJ, "-joff", r31_path], env=env_r10, timeout=60)
-    assert "R31_VM_OPT_OK" in run([SJ, r31_path], env=env_r25_m0, timeout=60)
-    print("  [PASS] test_r31_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp + MJIT=0)")
-    r32_path = os.path.join(ROOT, "tests", "conformance", "test_r32_vm_opt.lua")
-    test_lua_file(r32_path, "R32_VM_OPT_OK")
-    assert "R32_VM_OPT_OK" in run([SJ, r32_path], env=env_r10, timeout=60)
-    assert "R32_VM_OPT_OK" in run([SJ, "-joff", r32_path], env=env_r10, timeout=60)
-    assert "R32_VM_OPT_OK" in run([SJ, r32_path], env=env_r25_m0, timeout=60)
-    print("  [PASS] test_r32_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp + MJIT=0)")
-    r33_path = os.path.join(ROOT, "tests", "conformance", "test_r33_vm_opt.lua")
-    test_lua_file(r33_path, "R33_VM_OPT_OK")
-    assert "R33_VM_OPT_OK" in run([SJ, r33_path], env=env_r10, timeout=60)
-    assert "R33_VM_OPT_OK" in run([SJ, "-joff", r33_path], env=env_r10, timeout=60)
-    assert "R33_VM_OPT_OK" in run([SJ, r33_path], env=env_r25_m0, timeout=60)
+
+    rounds_dir = os.path.join(ROOT, "tests", "conformance", "rounds")
+    env_presize = dict(os.environ, STARVEJIT_TNEW_PRESIZE="1")
+    env_presize_m0 = dict(env_presize, STARVEJIT_MJIT="0")
+    for fname, marker in (
+        ("test_r10_vm_opt.lua", "CONFORMANCE_R10_VM_OPT_OK"),
+        ("test_r11_vm_opt.lua", "CONFORMANCE_R11_VM_OPT_OK"),
+        ("test_r12_vm_opt.lua", "CONFORMANCE_R12_VM_OPT_OK"),
+    ):
+        p = os.path.join(rounds_dir, fname)
+        assert marker in run([SJ, p], env=env_presize, timeout=60)
+        assert marker in run([SJ, "-joff", p], env=env_presize, timeout=60)
+        print(f"  [PASS] rounds/{fname} (STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
+
+    for rnum in range(25, 33):
+        fname = f"test_r{rnum}_vm_opt.lua"
+        marker = f"R{rnum}_VM_OPT_OK"
+        p = os.path.join(rounds_dir, fname)
+        assert marker in run([SJ, p], env=env_presize, timeout=60)
+        assert marker in run([SJ, "-joff", p], env=env_presize, timeout=60)
+        assert marker in run([SJ, p], env=env_presize_m0, timeout=60)
+        print(f"  [PASS] rounds/{fname} (STARVEJIT_TNEW_PRESIZE=1 JIT/interp + MJIT=0)")
+
+    r33_path = os.path.join(rounds_dir, "test_r33_vm_opt.lua")
+    assert "R33_VM_OPT_OK" in run([SJ, r33_path], env=env_presize, timeout=60)
+    assert "R33_VM_OPT_OK" in run([SJ, "-joff", r33_path], env=env_presize, timeout=60)
+    assert "R33_VM_OPT_OK" in run([SJ, r33_path], env=env_presize_m0, timeout=60)
     env_r33_nosh = dict(os.environ, STARVEJIT_TNEW_PRESIZE="1", STARVEJIT_NO_SHAPE="1")
     env_r33_sh = dict(os.environ, STARVEJIT_TNEW_PRESIZE="1", STARVEJIT_SHAPE="1")
     assert "R33_VM_OPT_OK" in run([SJ, r33_path], env=env_r33_nosh, timeout=60)
     assert "R33_VM_OPT_OK" in run([SJ, r33_path], env=env_r33_sh, timeout=60)
-    print("  [PASS] test_r33_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp + MJIT=0 + SHAPE=0/1)")
-    r34_path = os.path.join(ROOT, "tests", "conformance", "test_r34_vm_opt.lua")
-    test_lua_file(r34_path, "CONFORMANCE_R34_VM_OPT_OK")
-    trace_capi_path = os.path.join(ROOT, "tests", "conformance", "test_trace_capi_opt.lua")
-    test_lua_file(trace_capi_path, "TRACE_CAPI_OPT_OK")
-    assert "TRACE_CAPI_OPT_OK" in run([SJ, trace_capi_path], env=env_r25_m0, timeout=60)
-    print("  [PASS] test_trace_capi_opt.lua (Items #7a/#7b/#7c JIT/interp + .luac + MJIT=0)")
+    print("  [PASS] rounds/test_r33_vm_opt.lua (STARVEJIT_TNEW_PRESIZE=1 JIT/interp + MJIT=0 + SHAPE=0/1)")
+
+    r34_path = os.path.join(rounds_dir, "test_r34_vm_opt.lua")
     env_r34_sh = dict(os.environ, STARVEJIT_TNEW_PRESIZE="1", STARVEJIT_SHAPE="1", STARVEJIT_SLAB_RESERVE_MB="4")
     env_r34_sh_m0 = dict(os.environ, STARVEJIT_TNEW_PRESIZE="1", STARVEJIT_SHAPE="1", STARVEJIT_MJIT="0")
-    assert "CONFORMANCE_R34_VM_OPT_OK" in run([SJ, r34_path], env=env_r10, timeout=60)
-    assert "CONFORMANCE_R34_VM_OPT_OK" in run([SJ, "-joff", r34_path], env=env_r10, timeout=60)
-    assert "CONFORMANCE_R34_VM_OPT_OK" in run([SJ, r34_path], env=env_r25_m0, timeout=60)
+    assert "CONFORMANCE_R34_VM_OPT_OK" in run([SJ, r34_path], env=env_presize, timeout=60)
+    assert "CONFORMANCE_R34_VM_OPT_OK" in run([SJ, "-joff", r34_path], env=env_presize, timeout=60)
+    assert "CONFORMANCE_R34_VM_OPT_OK" in run([SJ, r34_path], env=env_presize_m0, timeout=60)
     assert "CONFORMANCE_R34_VM_OPT_OK" in run([SJ, r34_path], env=env_r34_sh, timeout=60)
     assert "CONFORMANCE_R34_VM_OPT_OK" in run([SJ, "-joff", r34_path], env=env_r34_sh, timeout=60)
     assert "CONFORMANCE_R34_VM_OPT_OK" in run([SJ, r34_path], env=env_r34_sh_m0, timeout=60)
-    print("  [PASS] test_r34_vm_opt.lua (PRESIZE=1 + SHAPE=0/1 + MJIT=0/1 + SLAB_RESERVE_MB=4)")
-    opt_trace_ir_path = os.path.join(ROOT, "tests", "conformance", "test_opt_trace_ir.lua")
-    test_lua_file(opt_trace_ir_path, "CONFORMANCE_OPT_TRACE_IR_OK")
-    assert "CONFORMANCE_OPT_TRACE_IR_OK" in run([SJ, opt_trace_ir_path], env=env_r25_m0, timeout=60)
-    print("  [PASS] test_opt_trace_ir.lua (VM Opt #4 Slim OOP dispatch, JIT/interp/.luac/MJIT=0)")
-    mjit_path = os.path.join(ROOT, "tests", "conformance", "test_mjit.lua")
-    test_lua_file(mjit_path, "CONFORMANCE_MJIT_OK")
-    if sys.platform.startswith("linux") and os.uname().machine == "x86_64":
+    print("  [PASS] rounds/test_r34_vm_opt.lua (PRESIZE=1 + SHAPE=0/1 + MJIT=0/1 + SLAB_RESERVE_MB=4)")
+
+    if is_linux_x64:
         test_vm_table_paths()
         test_mjit_budget()
-        path = os.path.join(ROOT, "tests", "conformance", "test_mjit_rearm.lua")
-        env = dict(os.environ, STARVEJIT_MJIT="1", STARVEJIT_MJIT_HOTFUNC="4")
-        with tempfile.TemporaryDirectory() as td:
-            bc = os.path.join(td, "rearm.luac")
-            run([LUAC51, "-o", bc, path])
-            for case in (path, bc):
-                assert "MJIT_REARM_OK" in run([SJ, case], env=env)
-        print("  [PASS] MJIT off / on / flush (source + bytecode)")
-        tree = os.path.join(ROOT, "tests", "conformance", "test_mjit_tree.lua")
-        with tempfile.TemporaryDirectory() as td:
-            bytecode = os.path.join(td, "tree.luac")
-            stripped = os.path.join(td, "tree-stripped.luac")
-            run([LUAC51, "-o", bytecode, tree])
-            run([LUAC51, "-s", "-o", stripped, tree])
-            for case in (tree, bytecode, stripped):
-                for enabled in ("0", "1"):
-                    opts = dict(env, STARVEJIT_MJIT=enabled, EXPECT_TREE="0")
-                    assert "MJIT_TREE_OK" in run([SJ, case], env=opts)
-                assert "MJIT_TREE_OK" in run([SJ, "-joff", case])
-        print("  [PASS] Recursive Lua callbacks and overrides (source, bytecode, stripped)")
-    env_mjit0 = dict(os.environ, STARVEJIT_MJIT="0")
-    assert "CONFORMANCE_MJIT_OK" in run([SJ, mjit_path], env=env_mjit0, timeout=60)
-    print("  [PASS] test_mjit.lua (STARVEJIT_MJIT=0 kill-switch)")
     test_hostile_luac_fuzz()
     test_cross_vm_tsetm_dump()
     test_large_static_dump()

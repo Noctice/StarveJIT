@@ -31,7 +31,7 @@
 
 #define STARVEJIT_WIN64_CLI_UNIT_TEST 1
 
-#include "../../dst/opt/sj_dst_opt_win64.c"
+#include "../../../dst/opt/sj_dst_opt_win64.c"
 #include "lauxlib.h"
 #include "lualib.h"
 

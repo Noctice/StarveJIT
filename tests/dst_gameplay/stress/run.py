@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(ROOT.parent))
 from run_gameplay_suite import (
     DEFAULT_DSTD_DIR, capture_game_window, load_dstd_modules, native_log_errors, native_log_offsets
@@ -97,7 +98,7 @@ def watch_loss(spawn):
     setup, marker, result = spawn.rpartition("\nreturn ")
     if not marker:
         raise ValueError("Missing final spawn result")
-    observer = (ROOT / "watch_loss.lua").read_text()
+    observer = (SCRIPTS / "watch_loss.lua").read_text()
     return setup + "\nlocal function observe(...)\n" + observer + "\nend\nobserve(spawned)" + marker + result
 
 
@@ -113,7 +114,7 @@ def run(size, out, pigs=False, profile=False, network=False, visible=False, even
     recording = set()
 
     def script(name):
-        return (ROOT / f"{name}{size}.lua").read_text()
+        return (SCRIPTS / f"{name}{size}.lua").read_text()
 
     _, rig = load_dstd_modules(DEFAULT_DSTD_DIR)
     offsets = native_log_offsets(rig.config, False)
@@ -125,10 +126,10 @@ def run(size, out, pigs=False, profile=False, network=False, visible=False, even
 
     def start():
         if visible:
-            if call("c", (ROOT / "visible.lua").read_text()) is not True:
+            if call("c", (SCRIPTS / "visible.lua").read_text()) is not True:
                 raise RuntimeError("Cannot start visibility probe")
         if network:
-            if call("c", (ROOT / "network.lua").read_text()) is not True:
+            if call("c", (SCRIPTS / "network.lua").read_text()) is not True:
                 raise RuntimeError("Cannot start network observer")
             recording.add("c")
         if profile:
@@ -170,7 +171,7 @@ def run(size, out, pigs=False, profile=False, network=False, visible=False, even
 
     with capture_status(out, size, finish):
         for side in sides:
-            record(side + "-runtime", call(side, (ROOT / "probe.lua").read_text()))
+            record(side + "-runtime", call(side, (SCRIPTS / "probe.lua").read_text()))
         call("c", "TheCamera:SetDistance(38) return TheCamera:GetDistance()")
         call("s", script("clear"))
         time.sleep(2)
@@ -187,7 +188,7 @@ def run(size, out, pigs=False, profile=False, network=False, visible=False, even
             1,
         )
         if events:
-            if call("s", (ROOT / "events.lua").read_text()) is not True:
+            if call("s", (SCRIPTS / "events.lua").read_text()) is not True:
                 raise RuntimeError("Cannot start impact observer")
             spawn = 'starvejit.profiler.mark("stress.spawn")\n' + spawn
         if diagnose_loss:
@@ -202,7 +203,7 @@ def run(size, out, pigs=False, profile=False, network=False, visible=False, even
             time.sleep(10)
             record("start", call("s", script("check")))
             if pigs:
-                code = (ROOT / "pig.lua").read_text()
+                code = (SCRIPTS / "pig.lua").read_text()
                 ids["c"] = call("c", code.replace("__MATCH__", "{}"))
                 match = (
                     "{" + ",".join('["' + str(i) + '"]=true' for i in ids["c"]) + "}"

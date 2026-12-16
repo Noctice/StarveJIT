@@ -7,6 +7,8 @@ string.dump() -> native lua5.1, 260k constants, and JIT speedup.
 """
 
 import os
+from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -100,20 +102,36 @@ def run_sj(args, timeout=60, extra_env=None):
     return run([WINE, SJ_EXE] + args, env=env, timeout=timeout)
 
 
-def test_lua_file(path, expected_marker):
+def discover_conformance_tests():
+    conf_dir = Path(ROOT) / "tests" / "conformance"
+    found = []
+    for path in sorted(conf_dir.rglob("test_*.lua")):
+        rel = path.relative_to(conf_dir).as_posix()
+        markers = re.findall(r'print\(["\']([A-Z0-9_]+_OK)["\']\)', path.read_text())
+        assert markers, f"Conformance test missing *_OK marker: {rel}"
+        found.append((rel, str(path), markers[-1]))
+    return found
+
+
+def test_lua_file(path, expected_marker, also_mjit0=True):
+    conf_dir = os.path.join(ROOT, "tests", "conformance")
+    rel = os.path.relpath(path, conf_dir) if path.startswith(conf_dir) else os.path.basename(path)
     name = os.path.basename(path)
     out = run_sj([path])
-    assert expected_marker in out, f"{name} (Win64 JIT): missing {expected_marker}"
+    assert expected_marker in out, f"{rel} (Win64 JIT): missing {expected_marker}"
     out = run_sj(["-joff", path])
-    assert expected_marker in out, f"{name} (Win64 -joff): missing {expected_marker}"
+    assert expected_marker in out, f"{rel} (Win64 -joff): missing {expected_marker}"
     with tempfile.TemporaryDirectory() as td:
         bc = os.path.join(td, name + ".luac")
         run([LUAC51, "-o", bc, path])
         out = run_sj([bc])
-        assert expected_marker in out, f"{name} (Win64 .luac JIT): missing {expected_marker}"
+        assert expected_marker in out, f"{rel} (Win64 .luac JIT): missing {expected_marker}"
         out = run_sj(["-joff", bc])
-        assert expected_marker in out, f"{name} (Win64 .luac -joff): missing {expected_marker}"
-    print(f"  [PASS] {name} (Win64 source JIT/interp + .luac JIT/interp)")
+        assert expected_marker in out, f"{rel} (Win64 .luac -joff): missing {expected_marker}"
+    if also_mjit0:
+        out = run_sj([path], extra_env={"STARVEJIT_MJIT": "0"})
+        assert expected_marker in out, f"{rel} (Win64 MJIT=0): missing {expected_marker}"
+    print(f"  [PASS] {rel} (Win64 source JIT/interp + .luac JIT/interp" + (" + MJIT=0" if also_mjit0 else "") + ")")
 
 
 def test_hostile_luac():
@@ -201,15 +219,15 @@ def test_jit_speedup():
 
 def test_win64_gather():
     with tempfile.TemporaryDirectory() as td:
-        for name, marker in (("test_win64_gather", "WIN_GATHER_OK"),
-                             ("test_guid_lookup", "GUID_LOOKUP_OK"),
-                             ("test_r13_core_fast_c", "R13_CORE_FAST_C_OK")):
+        for subdir, name, marker in (("dst_win64", "test_win64_gather", "WIN_GATHER_OK"),
+                                     ("plugins", "test_guid_lookup", "GUID_LOOKUP_OK"),
+                                     ("vm", "test_r13_core_fast_c", "R13_CORE_FAST_C_OK")):
             exe = os.path.join(td, name + ".exe")
             run([WIN64_CC, "-O2", "-fno-strict-aliasing", "-DSTARVEJIT=1",
                  "-I" + os.path.join(ROOT, "vm", "src"),
                  "-I" + os.path.join(ROOT, "dst", "opt"),
                  "-I" + os.path.join(ROOT, "dst", "inject"),
-                 os.path.join(ROOT, "tests", "c_api", name + ".c"),
+                 os.path.join(ROOT, "tests", "c_api", subdir, name + ".c"),
                  os.path.join(ROOT, "lib", "libstarvejit_win64.a"),
                  "-static-libgcc", "-lm", "-o", exe])
             assert marker in run([WINE, exe], env=wine_env())
@@ -381,52 +399,43 @@ def main():
     ver = run_sj(["-e", "assert(_VERSION == 'Lua 5.1' and _G.jit == nil and starvejit and starvejit.status()); print('OK')"]).strip()
     assert ver == "OK", f"Unexpected version/stealth check: {ver!r}"
     print("  [PASS] Win64 version & stealth (_VERSION=='Lua 5.1', _G.jit==nil, starvejit.status()==true)")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_lua51_core.lua"),
-                  "CONFORMANCE_LUA51_CORE_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_dst_quirks.lua"),
-                  "CONFORMANCE_DST_QUIRKS_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_edge_cases.lua"),
-                  "CONFORMANCE_EDGE_CASES_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_dst_engine_quirks.lua"),
-                  "CONFORMANCE_DST_ENGINE_QUIRKS_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_encrypted_mod_quirks.lua"),
-                  "CONFORMANCE_ENCRYPTED_MOD_QUIRKS_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_trace_eviction.lua"),
-                  "CONFORMANCE_TRACE_EVICTION_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_polymorphic_pic.lua"),
-                  "CONFORMANCE_POLYMORPHIC_PIC_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_gc_generational.lua"),
-                  "CONFORMANCE_GC_GENERATIONAL_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_profiler.lua"),
-                  "CONFORMANCE_PROFILER_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_r1_vm_opt.lua"),
-                  "CONFORMANCE_R1_VM_OPT_OK")
-    r3_tnew_path = os.path.join(ROOT, "tests", "conformance", "test_r3_tnew.lua")
-    test_lua_file(r3_tnew_path, "CONFORMANCE_R3_TNEW_OK")
-    out_r3_jit = run_sj([r3_tnew_path], extra_env={"STARVEJIT_TNEW_PRESIZE": "1"})
-    assert "CONFORMANCE_R3_TNEW_OK" in out_r3_jit, "test_r3_tnew.lua (Win64 PRESIZE=1 JIT) failed"
-    out_r3_int = run_sj(["-joff", r3_tnew_path], extra_env={"STARVEJIT_TNEW_PRESIZE": "1"})
-    assert "CONFORMANCE_R3_TNEW_OK" in out_r3_int, "test_r3_tnew.lua (Win64 PRESIZE=1 interp) failed"
-    print("  [PASS] test_r3_tnew.lua (Win64 STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_r8_trace_gc_safety.lua"),
-                  "CONFORMANCE_R8_TRACE_GC_SAFETY_OK")
-    test_lua_file(os.path.join(ROOT, "tests", "conformance", "test_r9_vm_opt.lua"),
-                  "CONFORMANCE_R9_VM_OPT_OK")
-    r10_path = os.path.join(ROOT, "tests", "conformance", "test_r10_vm_opt.lua")
-    test_lua_file(r10_path, "CONFORMANCE_R10_VM_OPT_OK")
-    assert "CONFORMANCE_R10_VM_OPT_OK" in run_sj([r10_path], extra_env={"STARVEJIT_TNEW_PRESIZE": "1"})
-    assert "CONFORMANCE_R10_VM_OPT_OK" in run_sj(["-joff", r10_path], extra_env={"STARVEJIT_TNEW_PRESIZE": "1"})
-    print("  [PASS] test_r10_vm_opt.lua (Win64 STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
-    r11_path = os.path.join(ROOT, "tests", "conformance", "test_r11_vm_opt.lua")
-    test_lua_file(r11_path, "CONFORMANCE_R11_VM_OPT_OK")
-    assert "CONFORMANCE_R11_VM_OPT_OK" in run_sj([r11_path], extra_env={"STARVEJIT_TNEW_PRESIZE": "1"})
-    assert "CONFORMANCE_R11_VM_OPT_OK" in run_sj(["-joff", r11_path], extra_env={"STARVEJIT_TNEW_PRESIZE": "1"})
-    print("  [PASS] test_r11_vm_opt.lua (Win64 STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
-    r12_path = os.path.join(ROOT, "tests", "conformance", "test_r12_vm_opt.lua")
-    test_lua_file(r12_path, "CONFORMANCE_R12_VM_OPT_OK")
-    assert "CONFORMANCE_R12_VM_OPT_OK" in run_sj([r12_path], extra_env={"STARVEJIT_TNEW_PRESIZE": "1"})
-    assert "CONFORMANCE_R12_VM_OPT_OK" in run_sj(["-joff", r12_path], extra_env={"STARVEJIT_TNEW_PRESIZE": "1"})
-    print("  [PASS] test_r12_vm_opt.lua (Win64 STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
+    conformance_tests = discover_conformance_tests()
+    assert len(conformance_tests) >= 42, f"Expected >=42 conformance tests, found {len(conformance_tests)}"
+    for rel, path, marker in conformance_tests:
+        base = os.path.basename(path)
+        if base == "test_mjit_rearm.lua":
+            with tempfile.TemporaryDirectory() as td:
+                bc = os.path.join(td, "rearm.luac")
+                run([LUAC51, "-o", bc, path])
+                for case in (path, bc):
+                    assert marker in run_sj([case], extra_env={"STARVEJIT_MJIT": "1", "STARVEJIT_MJIT_HOTFUNC": "4"})
+            print(f"  [PASS] {rel} (Win64 MJIT off / on / flush, source + .luac)")
+        elif base == "test_mjit_tree.lua":
+            with tempfile.TemporaryDirectory() as td:
+                bytecode = os.path.join(td, "tree.luac")
+                stripped = os.path.join(td, "tree-stripped.luac")
+                run([LUAC51, "-o", bytecode, path])
+                run([LUAC51, "-s", "-o", stripped, path])
+                for case in (path, bytecode, stripped):
+                    for enabled in ("0", "1"):
+                        assert marker in run_sj([case], extra_env={"STARVEJIT_MJIT": enabled, "STARVEJIT_MJIT_HOTFUNC": "4", "EXPECT_TREE": "0"})
+                    assert marker in run_sj(["-joff", case])
+            print(f"  [PASS] {rel} (Win64 source, .luac, stripped .luac; MJIT=0/1 + -joff)")
+        else:
+            test_lua_file(path, marker, also_mjit0=True)
+    print(f"  [OK] Win64 conformance discovery: {len(conformance_tests)}/{len(conformance_tests)} tests passed")
+
+    rounds_dir = os.path.join(ROOT, "tests", "conformance", "rounds")
+    for fname, marker in (
+        ("test_r3_tnew.lua", "CONFORMANCE_R3_TNEW_OK"),
+        ("test_r10_vm_opt.lua", "CONFORMANCE_R10_VM_OPT_OK"),
+        ("test_r11_vm_opt.lua", "CONFORMANCE_R11_VM_OPT_OK"),
+        ("test_r12_vm_opt.lua", "CONFORMANCE_R12_VM_OPT_OK"),
+    ):
+        p = os.path.join(rounds_dir, fname)
+        assert marker in run_sj([p], extra_env={"STARVEJIT_TNEW_PRESIZE": "1"}), f"{fname} (Win64 PRESIZE=1 JIT) failed"
+        assert marker in run_sj(["-joff", p], extra_env={"STARVEJIT_TNEW_PRESIZE": "1"}), f"{fname} (Win64 PRESIZE=1 interp) failed"
+        print(f"  [PASS] rounds/{fname} (Win64 STARVEJIT_TNEW_PRESIZE=1 JIT/interp)")
     test_hostile_luac()
     test_cross_vm_dump_and_260k()
     test_jit_speedup()

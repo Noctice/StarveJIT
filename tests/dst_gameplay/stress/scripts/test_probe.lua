@@ -1,5 +1,6 @@
--- Run from this directory under Lua 5.1 or StarveJIT. Mock only the client
--- interfaces used by probe.lua and visible.lua.
+-- Run under Lua 5.1 or StarveJIT. Mock only the client interfaces used by
+-- scripts/probe.lua and scripts/visible.lua.
+local SCRIPT_DIR = debug.getinfo(1, "S").source:match("^@(.*/)") or ""
 local ms, x, visible = 0, 0, true
 starvejit = {profiler={clock_ns=function() return ms*1e6 end},status=function() return true end}
 ModManager = {GetEnabledModNames=function() return {} end}
@@ -15,8 +16,8 @@ local ball = {
 local spawn = function() return ball end
 Prefabs,Ents,WallUpdatingEnts = {snowball={fn=spawn}},{ball},{}
 function GetTick() return 1 end
-dofile("probe.lua")
-dofile("visible.lua")
+dofile(SCRIPT_DIR .. "probe.lua")
+dofile(SCRIPT_DIR .. "visible.lua")
 local p = _sj_measure
 local cmp = next(next(WallUpdatingEnts).wallupdatecomponents)
 p.start(true)
@@ -57,7 +58,7 @@ function TheWorld:DoPeriodicTask(dt, fn)
 end
 for _,profile in ipairs({false,true}) do
     cancelled=false
-    dofile("probe.lua")
+    dofile(SCRIPT_DIR .. "probe.lua")
     _sj_measure.start(false,profile)
     callback()
     callback()
@@ -88,8 +89,8 @@ end
 local a,b,c = butterfly(1),butterfly(2),butterfly(3)
 dbg={player=function() return a end}
 a.Transform.GetWorldPosition=function() return 0,0,0 end
-dofile("probe.lua")
-local watch = assert(loadfile("watch_loss.lua"))
+dofile(SCRIPT_DIR .. "probe.lua")
+local watch = assert(loadfile(SCRIPT_DIR .. "watch_loss.lua"))
 local remove = assert(loadstring(string.rep("\n",102).."local e=... e.events.onremove(e)",
                                  "@scripts/components/butterflyspawner.lua"))
 local cat = butterfly(4)
