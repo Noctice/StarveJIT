@@ -2900,20 +2900,33 @@ static uintptr_t sj_draw_anim_frame_hook(
     saved->skip = 0;
   }
   if (g_mesh_enabled && a26) sj_mesh_maintain(a1);
+  if (g_mesh_enabled && g_mesh_skip_transparent && (uint32_t)a22 == 2 &&
+      (uint32_t)a21 == 6 && a26 && !a13 && !a14 && !a24 &&
+      !(uint8_t)a18 && !(uint8_t)a19 && !(uint8_t)a20 &&
+      sj_mesh_empty_colour_pass(a1, (const float *)a3, (void *)a16,
+                                (const void *)a6, (const void *)a7)) {
+    ++g_mesh.skipped_colour_passes;
+    return 0;
+  }
+  int pass = SJ_MESH_NORMAL;
+  if (g_mesh_enabled && g_mesh_set_stencil && (uint32_t)a22 == 2 && a26 && !(uint8_t)a18 &&
+      frame && sj_mesh_fade_frame(sj_mesh_u32(frame, 0x20))) {
+    if ((uint32_t)a21 == 7 && g_mesh_stencil) pass = SJ_MESH_STENCIL;
+    if ((uint32_t)a21 == 6 && g_mesh_composite) pass = SJ_MESH_COMPOSITE;
+  }
   if (g_mesh_enabled && !a24 && !(uint8_t)a19 && !(uint8_t)a20 &&
-      (uint32_t)a22 == 1 && a5 && a1 &&
+      ((uint32_t)a22 == 1 || pass != SJ_MESH_NORMAL) && a5 && a1 &&
       ((a26 && !a13 && !a14 && !sj_mesh_u32((const void *)(a5-0xb8), 0)) ||
        (!a26 && g_mesh_children && g_mesh_depth && g_mesh_depth < 8 &&
         a13 && a14 && a15 && (uint32_t)a25 == UINT32_MAX))) {
-    SjMeshArgs args = { a11, a12, a13, a14, a15, a18, a21, a25, a26 };
-    ++g_mesh_depth;
-    scope = 1;
+    SjMeshArgs args = { a11, a12, a13, a14, a15, a18, a21, a25, a26, pass };
+    if (pass == SJ_MESH_NORMAL) { ++g_mesh_depth; scope = 1; }
     uint32_t consumed = sj_mesh_draw(a1, frame, (const void *)a3, (const uint32_t *)a4,
                                     (const uint8_t *)a5, (const void *)a6, (const void *)a7,
                                     (void *)a8, (void **)a9, (const void *)a10, (void *)a16,
                                     (uint8_t)a17, (uint32_t *)a23, &args);
     if (consumed) {
-      --g_mesh_depth;
+      if (scope) --g_mesh_depth;
       return (consumed-1)*SJ_MESH_CHILD_BYTES;
     }
   }

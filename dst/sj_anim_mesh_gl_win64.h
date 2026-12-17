@@ -157,29 +157,71 @@ static int sj_mesh_uniforms(SjMeshProgram *v, unsigned program)
   return 1;
 }
 
+static char *sj_mesh_read_fragment(unsigned program, unsigned *vertex)
+{
+  SjMeshGL *gl = &g_mesh_gl;
+  unsigned shaders[2], fragment = 0;
+  int i, n = 0, type, len = 0;
+  char *src;
+  *vertex = 0;
+  gl->GetAttachedShaders(program, 2, &n, shaders);
+  for (i = 0; i < n; ++i) {
+    type = 0;
+    gl->GetShaderiv(shaders[i], 0x8b4f, &type); /* SHADER_TYPE */
+    if (type == 0x8b31) *vertex = shaders[i];
+    if (type == 0x8b30) fragment = shaders[i];
+  }
+  if (!*vertex || !fragment) return NULL;
+  gl->GetShaderiv(fragment, 0x8b88, &len); /* SHADER_SOURCE_LENGTH */
+  if (len <= 1 || len > 65536 || !(src = calloc(1, len))) return NULL;
+  gl->GetShaderSource(fragment, len, NULL, src);
+  return src;
+}
+
+/* A mod may replace anim.ksh in place. Only a known world fragment shader
+** has the zero-output property used by the transparent colour pass. */
+static int sj_mesh_stock_world(void *r)
+{
+  void *manager = (void *)sj_mesh_ptr(r, 0x1b8);
+  void *shader;
+  unsigned program;
+  LONG generation;
+  if (!manager || !g_mesh_api.can_upload()) return 0;
+  shader = g_mesh_api.resource(manager, *g_mesh_api.shader);
+  if (!shader || !(program = sj_mesh_u32(shader, 0xec))) return 0;
+  generation = InterlockedCompareExchange(&g_mesh_generation, 0, 0);
+  if (program != g_mesh.checked_program || generation != g_mesh.checked_generation) {
+    unsigned vertex;
+    char *src = sj_mesh_gl_load() ? sj_mesh_read_fragment(program, &vertex) : NULL;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    size_t i;
+    g_mesh.checked_program = program;
+    g_mesh.checked_generation = generation;
+    g_mesh.stock_world = 0;
+    if (!src) return 0;
+    for (i = 0; src[i]; ++i)
+      hash = (hash ^ (unsigned char)src[i]) * UINT64_C(1099511628211);
+    /* FNV-1a over the Build 765779 anim.ksh fragment, including CRLF. */
+    g_mesh.stock_world = i == 7686 && hash == UINT64_C(0x53b15095d35774d3);
+    free(src);
+  }
+  return g_mesh.stock_world;
+}
+
 static const char *sj_mesh_link(SjMeshProgram *v)
 {
   SjMeshGL *gl = &g_mesh_gl;
-  unsigned shaders[2], vertex = 0, fragment = 0, fs, program;
-  int i, n = 0, type, len = 0, units = 0, attr, ok = 0;
+  unsigned vertex, fs, program;
+  int units = 0, attr, ok = 0;
   char *src, *variant;
   const char *code;
   if (!sj_mesh_gl_load()) return "GLES2 exports";
   gl->GetIntegerv(0x8872, &units); /* MAX_TEXTURE_IMAGE_UNITS */
   if (units < 8) return "texture units";
-  gl->GetAttachedShaders(v->source, 2, &n, shaders);
-  for (i = 0; i < n; ++i) {
-    type = 0;
-    gl->GetShaderiv(shaders[i], 0x8b4f, &type); /* SHADER_TYPE */
-    if (type == 0x8b31) vertex = shaders[i];
-    if (type == 0x8b30) fragment = shaders[i];
-  }
-  if (!vertex || !fragment) return "shader stages";
   attr = gl->GetAttribLocation(v->source, "POS2D_UV");
   if (attr < 0) return "vertex format";
-  gl->GetShaderiv(fragment, 0x8b88, &len); /* SHADER_SOURCE_LENGTH */
-  if (len <= 1 || len > 65536 || !(src = calloc(1, len))) return "fragment source";
-  gl->GetShaderSource(fragment, len, NULL, src);
+  src = sj_mesh_read_fragment(v->source, &vertex);
+  if (!src) return "fragment source";
   variant = sj_mesh_fragment(src);
   free(src);
   if (!variant) return "unknown atlas selector";
@@ -235,12 +277,10 @@ static SjMeshProgram *sj_mesh_prepare(void *r, void **shader)
 
 /* Mirror DrawPrimitive at 0x379e10 through ApplyUniforms so DST's version
 ** counters and the optional uniform cache still describe the stock program.
-** Only the final glDrawArrays uses the private program. Restore it immediately. */
-static void sj_mesh_draw_wide(void *r, const void *world, uint32_t count,
-                              void *shader, const SjMeshProgram *v, uint32_t first)
+** The private program is active only for our own GL draws. */
+static void sj_mesh_begin(void *r, const void *world, void *shader)
 {
   SjMeshGL *gl = &g_mesh_gl;
-  unsigned i;
   void (*begin)(void *) = (void (*)(void *))sj_mesh_ptr((void *)sj_mesh_ptr(r, 0), 16);
   apply_uniforms_fn apply = (apply_uniforms_fn)sj_mesh_ptr((void *)sj_mesh_ptr(shader, 0), 16);
   begin(r);
@@ -251,6 +291,12 @@ static void sj_mesh_draw_wide(void *r, const void *world, uint32_t count,
     gl->BindBuffer(0x8893, 0);
     *(uint32_t *)((uint8_t *)r + 0x20) = UINT32_MAX;
   }
+}
+
+static void sj_mesh_use_wide(const SjMeshProgram *v)
+{
+  SjMeshGL *gl = &g_mesh_gl;
+  unsigned i;
   gl->UseProgram(v->program);
   for (i = 0; i < v->count; ++i) {
     float data[16];
@@ -262,6 +308,14 @@ static void sj_mesh_draw_wide(void *r, const void *world, uint32_t count,
     case 0x8b5c: gl->UniformMatrix4fv(loc, 1, 0, data); break;
     }
   }
+}
+
+static void sj_mesh_draw_wide(void *r, const void *world, uint32_t count,
+                              void *shader, const SjMeshProgram *v, uint32_t first)
+{
+  SjMeshGL *gl = &g_mesh_gl;
+  sj_mesh_begin(r, world, shader);
+  sj_mesh_use_wide(v);
   gl->DrawArrays(4, first, count); /* GL_TRIANGLES */
   gl->UseProgram(v->source);
   g_mesh_api.pop(r, 7);

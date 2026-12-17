@@ -1719,12 +1719,12 @@ static void test_budget_zero_and_phys_defer_off(void)
 /* A fixed, single-atlas frame. Use the real DrawAnimFrame detour so that
 ** both cache hits and rejected frames exercise the argument mapping. */
 static struct {
-  uint8_t renderer[0x200], buffer[32], build[0xc0], frame[40], state[0x220];
-  uint32_t elements[33][12], order[8], range[6];
+  uint8_t renderer[0x940], buffer[32], build[0xc0], frame[40], state[0x220];
+  uint32_t elements[SJ_MESH_ELEMENTS][12], order[8], range[6], vertices_per_element;
   uint8_t owner[0x58], alias[0x58];
   uint8_t replacement[0xc0], third[0xc0];
   uint32_t secondary_texture, bindings, hidden, slots[8];
-  float raw[3][6];
+  float raw[258][6];
   float expected_u;
   uint32_t shader, bloom_shader, tick, draws, drawn, lookups, releases, submissions, depth;
   uint32_t uploads, fallback, invalid_upload, passes, queued;
@@ -1740,6 +1740,10 @@ static uint8_t mesh_can_upload(void) { return !mesh.queued; }
 
 static void *mesh_resource(void *manager, uint32_t id)
 {
+  if (manager == mesh.renderer) {
+    CHECK(id == mesh.shader);
+    return mesh.renderer + 0x200;
+  }
   CHECK(manager == mesh.buffer && id == 13);
   return mesh.buffer;
 }
@@ -1778,8 +1782,9 @@ static uint32_t mesh_create(void *r, uint32_t fmt, uint32_t n, uint32_t stride,
     if (mesh.invalid_upload) return UINT32_MAX;
     return 100 + ++mesh.uploads;
   }
-  CHECK(r == mesh.renderer && fmt == 9 && n == 3u*(mesh.frame[32]-mesh.hidden) && stride == 16 && !shadow);
-  CHECK(v[0].x == mesh.frame[32]-5 && v[0].y == 2 && v[n-3].x == -4);
+  CHECK(r == mesh.renderer && fmt == 9 && stride == 16 && !shadow);
+  CHECK(n == mesh.vertices_per_element*(mesh.frame[32]-mesh.hidden));
+  CHECK(v[0].x == mesh.frame[32]-5 && v[0].y == 2 && v[n-mesh.vertices_per_element].x == -4);
   CHECK(v[0].u == mesh.expected_u && v[0].v == 0.75f);
   if (mesh.secondary_texture) CHECK(v[3].u == mesh.expected_u + 2.f);
   if (mesh.invalid_upload) return UINT32_MAX;
@@ -1842,7 +1847,8 @@ static void mesh_submit(void *r, const void *world, uint32_t first, uint32_t n, 
     if (mesh.phase == 0) CHECK(first == 0 && n == 6);
     else CHECK(mesh.phase == 2 && first == 9 && n == 6);
     ++mesh.phase;
-  } else CHECK(mesh.depth == 2 && !first && n == 3u*(mesh.frame[32]-mesh.hidden) && mode == 6);
+  } else CHECK(mesh.depth == 2 && !first && mode == 6 &&
+               n == mesh.vertices_per_element*(mesh.frame[32]-mesh.hidden));
   CHECK(sj_mesh_u32(r, 0x14) == 100 + mesh.uploads);
   mesh.last_x = ((const float *)world)[3];
   ++mesh.submissions;
@@ -1912,6 +1918,10 @@ static void mesh_original(void *r, const uint8_t *f,
   }
   CHECK(r == mesh.renderer && f == mesh.frame && !mesh.depth);
   CHECK(a3 && a4 && a5 && a6 && a7 && a8 && a9 && a10 && a16 && a22 && a23 && a26);
+  if (a22 == 2 && (a21 == 6 || a21 == 7)) {
+    ++mesh.fallback;
+    return;
+  }
   CHECK(!(a11 | a12 | a13 | a14 | a15 | a17 | a18 | a19 | a20 | a21 | a24 | a25));
   ++mesh.fallback;
 }
@@ -1998,6 +2008,320 @@ static void test_mesh_rectangles(void)
   free(src);
 }
 
+static void mesh_pass(unsigned test, int skip)
+{
+  uint32_t fallback = mesh.fallback, draws = mesh.draws, drawn = 0;
+  uint64_t skipped = g_mesh.skipped_colour_passes;
+  void *bound = mesh.build;
+  sj_draw_anim_frame_hook(mesh.renderer, mesh.frame, (uintptr_t)mesh.params,
+      (uintptr_t)mesh.order, (uintptr_t)mesh.state + 0x140, (uintptr_t)mesh.state + 0x160,
+      (uintptr_t)mesh.state + 0x1e8, (uintptr_t)mesh.build, (uintptr_t)&bound,
+      (uintptr_t)mesh.world, 0, 0, 0, 0, 0, (uintptr_t)mesh.tint, 0, mesh.bloom,
+      0, 0, test, 2, (uintptr_t)&drawn, 0, 0, (uintptr_t)mesh.frame);
+  CHECK_EQ(mesh.draws, draws);
+  CHECK_EQ(mesh.fallback, fallback + !skip);
+  CHECK_EQ(g_mesh.skipped_colour_passes, skipped + skip);
+  CHECK(!drawn && bound == mesh.build && !mesh.depth);
+}
+
+static void mesh_stencil_plan(void)
+{
+  SjMeshEntry e = {0};
+  uint32_t lookups = mesh.lookups;
+  e.key.count = 64;
+  e.key.elements = (uintptr_t)mesh.elements;
+  e.key.build = e.atlas[0] = (uintptr_t)mesh.build;
+  e.span[0] = e.pages = 1;
+  e.drawn = 63;
+  CHECK(!sj_mesh_stencil_plan(&e)); /* hidden/missing range */
+  e.drawn = 64;
+  e.pages = e.span[0] = 3;
+  CHECK(!sj_mesh_stencil_plan(&e));
+  e.pages = e.span[0] = 1;
+  g_mesh.stencil_bytes = SJ_STENCIL_PLAN_LIMIT;
+  CHECK(!sj_mesh_stencil_plan(&e));
+  g_mesh.stencil_bytes = 0;
+  CHECK(sj_mesh_stencil_plan(&e));
+  CHECK(sj_mesh_stencil_plan(&e)); /* hit */
+  CHECK_EQ(mesh.lookups, lookups + 64);
+  CHECK_EQ(g_mesh.stencil_bytes, 64*sizeof(SjStencilElement));
+  if (e.stencil) {
+    CHECK(e.stencil[0].m[3] == 63.f && e.stencil[63].m[3] == 0.f);
+    CHECK(e.stencil[0].slot == 0 && e.stencil[0].first == 0 && e.stencil[0].n == 3);
+  }
+  sj_mesh_discard(&e);
+  CHECK(!e.stencil && !g_mesh.stencil_bytes);
+  {
+    uint16_t ends[9] = {0, 3, 3, 3, 6, 9, 9, 12, 12};
+    e.ends = ends;
+    e.key.count = 9;
+    e.drawn = 4;
+    CHECK(sj_mesh_stencil_plan(&e));
+    if (e.stencil) {
+      CHECK(e.stencil[0].m[3] == 7.f && e.stencil[1].m[3] == 4.f);
+      CHECK(e.stencil[2].m[3] == 3.f && e.stencil[3].m[3] == 1.f);
+    }
+    e.ends = NULL;
+    sj_mesh_discard(&e);
+    e.ends = ends;
+    e.drawn = 3;
+    CHECK(!sj_mesh_stencil_plan(&e));
+    e.drawn = 5;
+    CHECK(!sj_mesh_stencil_plan(&e));
+    CHECK(!e.stencil && !g_mesh.stencil_bytes);
+    memset(ends, 0, sizeof(ends));
+    ends[8] = 3;
+    e.drawn = 1;
+    CHECK(sj_mesh_stencil_plan(&e));
+    if (e.stencil) CHECK(e.stencil[0].m[3] == 0.f);
+    e.ends = NULL;
+    sj_mesh_discard(&e);
+  }
+  e.key.count = e.drawn = SJ_MESH_ELEMENTS;
+  CHECK(sj_mesh_stencil_plan(&e));
+  CHECK_EQ(g_mesh.stencil_bytes, SJ_MESH_ELEMENTS*sizeof(SjStencilElement));
+  sj_mesh_discard(&e);
+  CHECK(!g_mesh.stencil_bytes);
+  mesh.lookups = lookups;
+}
+
+static void mesh_stencil_bounds(void)
+{
+  int box[] = {10,20,200,100}, clip[] = {110,70,60,40};
+  unsigned i;
+  g_stencil.drawn = 1;
+  for (i = 0; i < 16; i += 5)
+    g_stencil.projection[i] = g_stencil.view[i] = g_stencil.world[0][i] = 1;
+  g_stencil.bounds[0][0] = g_stencil.bounds[0][1] = -.5f;
+  g_stencil.bounds[0][2] = g_stencil.bounds[0][3] = .5f;
+  g_stencil.floating = 1;
+  CHECK(sj_stencil_bounds(box) && box[2] == 200 && box[3] == 100);
+  g_stencil.floating = 0;
+  g_stencil.world[0][15] = -1;
+  CHECK(sj_stencil_bounds(box) && box[2] == 200 && box[3] == 100);
+  g_stencil.world[0][15] = 1;
+  CHECK(sj_stencil_bounds(box));
+  CHECK(box[0] == 56 && box[1] == 41 && box[2] == 109 && box[3] == 59);
+  CHECK(sj_stencil_intersect(box, clip));
+  CHECK(box[0] == 110 && box[1] == 70 && box[2] == 55 && box[3] == 30);
+  clip[0] = 165;
+  CHECK(!sj_stencil_intersect(box, clip));
+  memset(&g_stencil, 0, sizeof(g_stencil));
+}
+
+/* Eight hidden layers leave only the first visible element. The total
+** count controls whether a mesh can be shared with the fade passes. */
+static void mesh_sparse_fade(void)
+{
+  SjMeshKey key = g_mesh.newest->key;
+  uint32_t lookups = mesh.lookups;
+  for (unsigned i = 0; i < 8; ++i) key.hidden[i] = i + 1;
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    g_mesh_stencil = mode & 1;
+    g_mesh_composite = (mode >> 1) & 1;
+    for (key.count = 8; key.count <= 9; ++key.count) {
+      SjMeshBake bake = {0};
+      key.hidden_count = key.count - 1;
+      CHECK_EQ(sj_mesh_bake(&key, &bake), mode && key.count == 9 ? 3 : 0);
+      CHECK_EQ(bake.drawn, 1);
+      CHECK_EQ(bake.ends[key.count-2], 0);
+      CHECK_EQ(bake.ends[key.count-1], 3);
+      CHECK(bake.pinned[0] != NULL);
+      if (bake.pinned[0]) sj_source_drop(bake.pinned[0]);
+    }
+  }
+  g_mesh_stencil = g_mesh_composite = 0;
+  mesh.lookups = lookups;
+}
+
+static void mesh_stencil_passes(void)
+{
+  static const unsigned fields[] = {0x2c, 0x11c, 0x11d, 0x13d, 0x140, 0x16c, 0x170, 0x174, 0x938};
+  uint8_t *r = mesh.renderer, *children = mesh.state + 0x1e8;
+  float params[] = {1.f, .5f, 0.f};
+  unsigned i;
+  r[0x11d] = 1;
+  r[0x140] = 8;
+  r[0x174] = 2;
+  /* The frame count selects the pass. Visible IDs saturate at 255. */
+  CHECK(!sj_mesh_stencil_pass(r, params, children, 0, 8));
+  CHECK(sj_mesh_stencil_pass(r, params, children, 0, 9));
+  CHECK(sj_mesh_stencil_pass(r, params, children, 0, 64));
+  CHECK(sj_mesh_stencil_pass(r, params, children, 0, 254));
+  CHECK(sj_mesh_stencil_pass(r, params, children, 0, 255));
+  CHECK(sj_mesh_stencil_pass(r, params, children, 0, 512));
+  CHECK(!sj_mesh_stencil_pass(r, params, children, 0, 513));
+  CHECK_EQ(sj_stencil_ref(2), 2);
+  CHECK_EQ(sj_stencil_ref(254), 254);
+  CHECK_EQ(sj_stencil_ref(255), 255);
+  CHECK_EQ(sj_stencil_ref(256), 255);
+  CHECK_EQ(sj_stencil_ref(513), 255);
+  CHECK(!sj_mesh_stencil_pass(r, params, children, 1, 64));
+  CHECK(!sj_mesh_stencil_pass(NULL, params, children, 0, 64));
+  CHECK(!sj_mesh_stencil_pass(r, NULL, children, 0, 64));
+  CHECK(!sj_mesh_stencil_pass(r, params, NULL, 0, 64));
+  for (i = 0; i < sizeof(fields)/sizeof(fields[0]); ++i) {
+    r[fields[i]] ^= 1;
+    CHECK(!sj_mesh_stencil_pass(r, params, children, 0, 64));
+    r[fields[i]] ^= 1;
+  }
+  params[0] = .5f;
+  CHECK(!sj_mesh_stencil_pass(r, params, children, 0, 64));
+  params[0] = params[2] = 1.f;
+  CHECK(!sj_mesh_stencil_pass(r, params, children, 0, 64));
+  params[2] = 0.f;
+  children[16] = 1;
+  CHECK(!sj_mesh_stencil_pass(r, params, children, 0, 64));
+  children[16] = 0;
+  g_mesh.renderer = NULL;
+  CHECK(!sj_mesh_stencil_pass(r, params, children, 0, 64));
+  g_mesh.renderer = r;
+  g_mesh.stock_world = 0;
+  CHECK(!sj_mesh_stencil_pass(r, params, children, 0, 64));
+  g_mesh.stock_world = 1;
+  r[0x11d] = r[0x140] = r[0x174] = 0;
+}
+
+static void mesh_composite_passes(void)
+{
+  static const unsigned fields[] = {0x2c, 0x11c, 0x11d, 0x120, 0x13d, 0x140, 0x16c, 0x170, 0x174, 0x938};
+  uint8_t *r = mesh.renderer, *children = mesh.state + 0x1e8;
+  float params[] = {0.f, .5f, 0.f};
+  unsigned i;
+  r[0x11c] = 1;
+  r[0x140] = 8;
+  CHECK(!sj_mesh_composite_pass(r, params, children, 0, 8));
+  CHECK(sj_mesh_composite_pass(r, params, children, 0, 9));
+  CHECK(sj_mesh_composite_pass(r, params, children, 0, 512));
+  CHECK(!sj_mesh_composite_pass(r, params, children, 0, 513));
+  CHECK(!sj_mesh_composite_pass(r, params, children, 1, 9));
+  CHECK(!sj_mesh_composite_pass(NULL, params, children, 0, 9));
+  CHECK(!sj_mesh_composite_pass(r, NULL, children, 0, 9));
+  CHECK(!sj_mesh_composite_pass(r, params, NULL, 0, 9));
+  for (i = 0; i < sizeof(fields)/sizeof(fields[0]); ++i) {
+    r[fields[i]] ^= 1;
+    CHECK(!sj_mesh_composite_pass(r, params, children, 0, 9));
+    r[fields[i]] ^= 1;
+  }
+  for (i = 0; i <= 2; i += 2) {
+    params[i] = 1.f;
+    CHECK(!sj_mesh_composite_pass(r, params, children, 0, 9));
+    params[i] = 0.f;
+  }
+  children[16] = 1;
+  CHECK(!sj_mesh_composite_pass(r, params, children, 0, 9));
+  children[16] = 0;
+  g_stencil.first_error = 0x502;
+  CHECK(!sj_mesh_composite_pass(r, params, children, 0, 9));
+  g_stencil.first_error = 0;
+  g_mesh.renderer = NULL;
+  CHECK(!sj_mesh_composite_pass(r, params, children, 0, 9));
+  g_mesh.renderer = r;
+  g_mesh.stock_world = 0;
+  CHECK(!sj_mesh_composite_pass(r, params, children, 0, 9));
+  g_mesh.stock_world = 1;
+  r[0x11c] = r[0x140] = 0;
+}
+
+static void mesh_colour_passes(void)
+{
+  static const unsigned fields[] = {0x2c, 0x120, 0x13d, 0x16c, 0x170, 0x174, 0x938};
+  unsigned i;
+  uintptr_t manager = (uintptr_t)mesh.renderer;
+  memcpy(mesh.renderer + 0x1b8, &manager, sizeof(manager));
+  mesh.renderer[0x938] = 2;
+  mesh.renderer[0x120] = 3;
+  mesh.renderer[0x200 + 0xec] = 5;
+  g_mesh.checked_program = 5;
+  g_mesh.checked_generation = g_mesh_generation;
+  g_mesh.stock_world = 1;
+  mesh_stencil_passes();
+  mesh_composite_passes();
+  {
+    uint8_t tint[80], copy[80];
+    memset(tint, 0x5a, sizeof(tint));
+    tint[7] = 102;
+    tint[14] = 0;
+    sj_mesh_full_colour(copy, tint);
+    CHECK(copy[7] == 255 && copy[14] == 1);
+    CHECK(tint[7] == 102 && !tint[14]);
+    CHECK(!memcmp(copy, tint, 7) && !memcmp(copy+8, tint+8, 6));
+  }
+  mesh_stencil_plan();
+  mesh_stencil_bounds();
+  mesh_sparse_fade();
+  g_mesh_skip_transparent = 0;
+  mesh_pass(6, 0);
+  g_mesh_skip_transparent = 1;
+  mesh_pass(7, 0); /* Never skip the stencil writer. */
+  mesh_pass(6, 1);
+  for (i = 0; i < sizeof(fields)/sizeof(fields[0]); ++i) {
+    mesh.renderer[fields[i]] ^= 1;
+    mesh_pass(6, 0);
+    mesh.renderer[fields[i]] ^= 1;
+  }
+  mesh.tint[0] = 1;
+  mesh_pass(6, 0);
+  mesh.tint[0] = 0;
+  mesh.params[0] = 1;
+  mesh_pass(6, 0);
+  mesh.params[0] = 0;
+  mesh.params[2] = 1;
+  mesh_pass(6, 0);
+  mesh.params[2] = 0;
+  mesh.bloom = 1;
+  mesh_pass(6, 0);
+  mesh.bloom = 0;
+  mesh.state[0x1f8] = 1; /* A child may be visible. */
+  mesh_pass(6, 0);
+  mesh.state[0x1f8] = 0;
+  mesh.state[0x170] = 33;
+  mesh_pass(6, 0);
+  mesh.state[0x170] = 0;
+  g_mesh.stock_world = 0;
+  mesh_pass(6, 0);
+  memset(mesh.renderer + 0x1b8, 0, sizeof(manager));
+  g_mesh_skip_transparent = 0;
+}
+
+static void mesh_vertex_limits(void)
+{
+  static const unsigned dx[6] = {0,1,0,1,1,0}, dy[6] = {0,0,1,0,1,1};
+  uint32_t i, uploads = mesh.uploads;
+  uint64_t rejected = g_mesh.rejected;
+  /* 254 copies of 43 adjacent strips exactly fill the input budget. */
+  mesh.range[3] = 258;
+  memcpy(mesh.buffer + 8, &mesh.range[3], sizeof(uint32_t));
+  mesh.vertices_per_element = 6;
+  mesh.expected_u = .25f;
+  for (i = 0; i < mesh.range[3]; ++i) {
+    unsigned x = i/6 + dx[i%6], y = dy[i%6];
+    mesh.raw[i][0] = 1.f + x;
+    mesh.raw[i][1] = 2.f + y;
+    mesh.raw[i][3] = .25f + x/128.f;
+    mesh.raw[i][4] = .75f - y/128.f;
+    mesh.raw[i][5] = 0;
+  }
+  mesh.frame[32] = 254;
+  CHECK_EQ(mesh.frame[32]*mesh.range[3], SJ_MESH_INPUT_VERTICES);
+  sj_mesh_upload_hook(mesh.build, mesh.renderer, mesh.range[3], mesh.raw[0]);
+  mesh_render(1); mesh_render(1);
+  CHECK_EQ(mesh.uploads, uploads + 1);
+  CHECK_EQ(g_mesh.newest->vertices, 254*6);
+  mesh.frame[32] = 255;
+  mesh_render(0); /* Input overflow even though the simplified output fits. */
+  mesh.frame[32] = 32;
+  CHECK(mesh.frame[32]*mesh.range[3] > SJ_MESH_VERTICES);
+  mesh.raw[6][0] = mesh.raw[8][0] = mesh.raw[11][0] = 2.5f;
+  sj_mesh_upload_hook(mesh.build, mesh.renderer, mesh.range[3], mesh.raw[0]);
+  mesh_render(0); /* Compact strips with inconsistent UV mapping. */
+  mesh.raw[8][0] = 2.f;
+  sj_mesh_upload_hook(mesh.build, mesh.renderer, mesh.range[3], mesh.raw[0]);
+  mesh_render(0); /* Unpacked triangle stream. */
+  CHECK_EQ(g_mesh.rejected, rejected + 3);
+  CHECK_EQ(mesh.uploads, uploads + 1);
+}
+
 static void test_anim_mesh_cache(void)
 {
   unsigned i;
@@ -2015,11 +2339,11 @@ static void test_anim_mesh_cache(void)
   mesh.shader = 3;
   mesh.passes = 1;
   memset(mesh.order, 0xff, sizeof(mesh.order));
-  for (i = 0; i < 33; ++i) {
+  for (i = 0; i < SJ_MESH_ELEMENTS; ++i) {
     mesh.elements[i][0] = i;
     mesh.elements[i][4] = 42;
   }
-  mesh.range[3] = 3;
+  mesh.vertices_per_element = mesh.range[3] = 3;
   mesh.raw[0][0] = 1;
   mesh.raw[0][1] = 2;
   mesh.raw[0][2] = 99; /* z is not part of POS2D_UV */
@@ -2058,6 +2382,7 @@ static void test_anim_mesh_cache(void)
   mesh_render(1);
   CHECK(mesh.last_x == 75 && mesh.uploads == 1 && mesh.lookups == 33);
   CHECK(g_mesh.hits == 1 && g_mesh.saved == 64);
+  mesh_colour_passes();
   mesh.bloom_shader = 16;
   mesh.renderer[0x2c] = 16;
   mesh_render(1);
@@ -2495,6 +2820,8 @@ static void test_anim_mesh_cache(void)
       mesh_capture();
       mesh_render(0); /* Shader unavailable, no partial submission. */
       CHECK_EQ(g_mesh.wide_fallback, 1);
+      STORE_PTR(mesh.build, 0x60, textures+1);
+      mesh_vertex_limits();
     }
 #undef STORE_PTR
   }

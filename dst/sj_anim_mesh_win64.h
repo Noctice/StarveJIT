@@ -33,6 +33,7 @@ typedef struct {
 #define SJ_MESH_WAYS 4u
 #define SJ_MESH_GPU_LIMIT (64u * 1024u * 1024u)
 #define SJ_MESH_ELEMENTS 512u
+#define SJ_MESH_INPUT_VERTICES 65532u
 #define SJ_MESH_VERTICES 8190u
 #define SJ_MESH_PAGES 5u
 #define SJ_MESH_LAYERS 32u
@@ -59,9 +60,16 @@ typedef struct {
   };
 } SjMeshKey;
 
+typedef struct {
+  float m[16];
+  uint32_t first, n, slot;
+} SjStencilElement;
+
 typedef struct SjMeshEntry {
+  SjStencilElement *stencil; /* Only materialised on a matching stencil pass. */
   SjMeshKey key;
   uint32_t vbo, vertices, pins;
+  float bounds[4]; /* Local-space extent of the baked vertex stream. */
   uint16_t *ends; /* Cumulative vertex counts in draw order. */
   uint32_t drawn, pages;
   uint64_t age;
@@ -77,6 +85,13 @@ typedef struct {
   uint64_t siblings, sibling_groups, skipped_preparations;
   uint64_t parents, children, segments, anchors;
   uint64_t effect_frames, effect_ranges, effect_elements;
+  uint64_t composite_passes, composite_fallback;
+  uint64_t skipped_colour_passes, stencil_passes, stencil_fallback;
+  int64_t stencil_saved, composite_saved;
+  uint32_t stencil_bytes, peak_stencil_bytes;
+  unsigned checked_program;
+  LONG checked_generation;
+  int stock_world;
   uint32_t end_bytes, peak_end_bytes;
   uint32_t largest_count, largest_input, largest_output;
   uint32_t tick;
@@ -96,6 +111,18 @@ static uint32_t g_mesh_sets = SJ_MESH_DEFAULT_ENTRIES / SJ_MESH_WAYS;
 static uint32_t g_mesh_page_limit = SJ_MESH_PAGES;
 static int g_mesh_children = 1, g_mesh_siblings = 1;
 static int g_mesh_child_advance, g_mesh_symbol_effects = 1;
+static int g_mesh_skip_transparent;
+static void (*g_mesh_set_stencil)(void *, uint32_t, uint32_t, uint32_t);
+static int g_mesh_stencil, g_mesh_composite;
+enum { SJ_MESH_NORMAL, SJ_MESH_STENCIL, SJ_MESH_COMPOSITE };
+#define SJ_STENCIL_PLAN_LIMIT (4u * 1024u * 1024u)
+
+/* Use the frame's Element count before resolving visibility or overrides.
+** Both passes must make the same decision even on a sparse animation. */
+static int sj_mesh_fade_frame(uint32_t count)
+{
+  return count > 8 && count <= SJ_MESH_ELEMENTS;
+}
 
 static uint32_t sj_mesh_page_limit(const char *option)
 {
@@ -285,6 +312,8 @@ static void sj_mesh_expand(SjMeshVertex *q, SjMeshVertex a, SjMeshVertex d)
   q[4] = d;
 }
 
+#include "sj_anim_stencil_win64.h"
+
 static int sj_mesh_quads(const float *raw, int count)
 {
   if (count % 6) return 0;
@@ -406,6 +435,11 @@ static void sj_mesh_touch(SjMeshEntry *e)
 static void sj_mesh_discard(SjMeshEntry *e)
 {
   if (e->age) sj_mesh_unlink(e);
+  if (e->stencil) {
+    g_mesh.stencil_bytes -= e->drawn * sizeof(*e->stencil);
+    free(e->stencil);
+    e->stencil = NULL;
+  }
   if (e->ends) {
     g_mesh.end_bytes -= e->key.count * sizeof(*e->ends);
     free(e->ends);
@@ -462,6 +496,9 @@ static void sj_mesh_shutdown_hook(void *renderer)
   }
   if (renderer == g_mesh.renderer) {
     if (g_opt_log)
+      g_opt_log("AnimMeshCache skip_transparent=%d skipped_colour_passes=%llu",
+                g_mesh_skip_transparent, (unsigned long long)g_mesh.skipped_colour_passes);
+    if (g_opt_log)
       g_opt_log("AnimMeshCache symbol_effects=%d effect_frames=%llu effect_ranges=%llu effect_elements=%llu",
                 g_mesh_symbol_effects, (unsigned long long)g_mesh.effect_frames,
                 (unsigned long long)g_mesh.effect_ranges, (unsigned long long)g_mesh.effect_elements);
@@ -474,6 +511,15 @@ static void sj_mesh_shutdown_hook(void *renderer)
       g_opt_log("AnimMeshCache sibling_groups=%llu grouped_children=%llu skipped_preparations=%llu",
                 (unsigned long long)g_mesh.sibling_groups, (unsigned long long)g_mesh.siblings,
                 (unsigned long long)g_mesh.skipped_preparations);
+    if (g_mesh_composite && g_opt_log)
+      g_opt_log("AnimMeshCache composite_passes=%llu composite_saved=%lld composite_fallback=%llu",
+                (unsigned long long)g_mesh.composite_passes, (long long)g_mesh.composite_saved,
+                (unsigned long long)g_mesh.composite_fallback);
+    if (g_mesh_stencil && g_opt_log)
+      g_opt_log("AnimMeshCache stencil_passes=%llu stencil_saved=%lld stencil_fallback=%llu peak_stencil_plan_bytes=%u",
+                (unsigned long long)g_mesh.stencil_passes, (long long)g_mesh.stencil_saved,
+                (unsigned long long)g_mesh.stencil_fallback, g_mesh.peak_stencil_bytes);
+    sj_stencil_reset();
     sj_mesh_program_reset(&g_mesh_programs[0]);
     sj_mesh_program_reset(&g_mesh_programs[1]);
     if (g_opt_log)
@@ -618,6 +664,17 @@ static uint32_t sj_mesh_expand_children(const SjMeshKey *key, uint32_t n)
   return key->siblings*n;
 }
 
+static uintptr_t sj_mesh_resolve(const SjMeshKey *key, uint32_t *symbol)
+{
+  for (uint32_t j = 0; j < key->changes; ++j) {
+    if (key->change[j].from == *symbol) {
+      *symbol = key->change[j].to;
+      return key->change[j].build;
+    }
+  }
+  return key->build;
+}
+
 /* The +0x84 secondary stream uses a different layout. */
 static uint32_t sj_mesh_bake(const SjMeshKey *key, SjMeshBake *bake)
 {
@@ -628,7 +685,7 @@ static uint32_t sj_mesh_bake(const SjMeshKey *key, SjMeshBake *bake)
   for (i = key->count; i > 0; --i) {
     const uint8_t *el = (const uint8_t *)key->elements + (i - 1) * 48;
     const uint32_t *range;
-    uintptr_t build = key->build;
+    uintptr_t build;
     uint32_t symbol = sj_mesh_u32(el, 16), before = used;
     const SjMeshSource *source;
     const SjMeshVertex *src;
@@ -639,13 +696,7 @@ static uint32_t sj_mesh_bake(const SjMeshKey *key, SjMeshBake *bake)
     bake->ends[key->count-i] = (uint16_t)used;
     for (j = 0; j < key->hidden_count && key->hidden[j] < layer; ++j) {}
     if (j < key->hidden_count && key->hidden[j] == layer) continue;
-    for (j = 0; j < key->changes; ++j) {
-      if (key->change[j].from == symbol) {
-        build = key->change[j].build;
-        symbol = key->change[j].to;
-        break;
-      }
-    }
+    build = sj_mesh_resolve(key, &symbol);
     if (!build) continue;
     /* The offset at 0xf2ca5 depends on the original symbol. */
     if (sj_mesh_u32(el, 16) == 0x64c0fbaf) return 0;
@@ -661,7 +712,9 @@ static uint32_t sj_mesh_bake(const SjMeshKey *key, SjMeshBake *bake)
     size = source->count;
     first = range[2];
     n = range[3];
-    if (!n || n % 3 || first > size || n > size - first || n > SJ_MESH_VERTICES - input)
+    /* Bound source traversal separately from the fixed output scratch space.
+    ** A large symbol can still collapse to one quad. */
+    if (!n || n % 3 || first > size || n > size - first || n > SJ_MESH_INPUT_VERTICES - input)
       return 0;
     input += n;
     ++bake->drawn;
@@ -676,6 +729,7 @@ static uint32_t sj_mesh_bake(const SjMeshKey *key, SjMeshBake *bake)
         p = box;
         n = 6;
       }
+      if (n > SJ_MESH_VERTICES - used) return 0;
       for (j = 0; j < n; j += 6, p += 2) {
         SjMeshVertex q[6], *out = g_mesh.scratch + used;
         sj_mesh_expand(q, p[0], p[1]);
@@ -687,6 +741,7 @@ static uint32_t sj_mesh_bake(const SjMeshKey *key, SjMeshBake *bake)
         used += 6;
       }
     } else {
+      if (n > SJ_MESH_VERTICES - used) return 0;
       for (j = 0; j < n; ++j)
         if (!sj_mesh_transform(&g_mesh.scratch[used++], src+first+j, m)) return 0;
     }
@@ -709,7 +764,10 @@ static uint32_t sj_mesh_bake(const SjMeshKey *key, SjMeshBake *bake)
     if (!used) return 0;
     bake->drawn = key->siblings;
   }
-  if (bake->drawn < 2) return 0;
+  /* An eligible fade can have just one visible element. Keep that mesh
+  ** available even if Bloom asks for it before the world passes. */
+  if (bake->drawn < 2 && !(bake->drawn && (g_mesh_stencil || g_mesh_composite) &&
+                           sj_mesh_fade_frame(key->count))) return 0;
   if (key->count > g_mesh.largest_count) {
     g_mesh.largest_count = key->count;
     g_mesh.largest_input = input;
@@ -798,13 +856,25 @@ static SjMeshEntry *sj_mesh_get(const SjMeshKey *key)
     ** Force the native renderer to rebind before the next submission. */
     *(uint32_t *)((uint8_t *)g_mesh.renderer + 0x10) = UINT32_MAX;
     if (vbo != UINT32_MAX) {
-      if ((g_mesh_children || g_mesh_symbol_effects) && key->count > 1) {
+      if ((g_mesh_children || g_mesh_symbol_effects || g_mesh_stencil) && key->count > 1) {
         size_t bytes = key->count * sizeof(*slot->ends);
         slot->ends = malloc(bytes);
         if (slot->ends) {
           memcpy(slot->ends, bake.ends, bytes);
           g_mesh.end_bytes += (uint32_t)bytes;
           if (g_mesh.end_bytes > g_mesh.peak_end_bytes) g_mesh.peak_end_bytes = g_mesh.end_bytes;
+        }
+      }
+      if (g_mesh_composite && sj_mesh_fade_frame(key->count)) {
+        float *b = slot->bounds;
+        b[0] = b[2] = g_mesh.scratch[0].x;
+        b[1] = b[3] = g_mesh.scratch[0].y;
+        for (i = 1; i < vertices; ++i) {
+          const SjMeshVertex *v = &g_mesh.scratch[i];
+          if (v->x < b[0]) b[0] = v->x;
+          if (v->x > b[2]) b[2] = v->x;
+          if (v->y < b[1]) b[1] = v->y;
+          if (v->y > b[3]) b[3] = v->y;
         }
       }
       slot->vbo = vbo;
@@ -870,6 +940,7 @@ static int sj_mesh_bind_pages(const SjMeshEntry *e, void *r, void **bound,
 ** colour and offsets. Its recursive calls can still use the cache. */
 typedef struct {
   uintptr_t a11, a12, a13, a14, a15, a18, a21, a25, a26;
+  int pass;
 } SjMeshArgs;
 
 static _Thread_local unsigned g_mesh_depth;
@@ -1042,6 +1113,181 @@ static void sj_mesh_submit(void *renderer, const SjMeshEntry *entry, const void 
   g_mesh_api.pop(renderer, 11);
 }
 
+/* The world pass at 0xf4f6f changes only stencil. 0xf3984 sets the
+** reference to 2 + the number of preceding visible elements. */
+static int sj_mesh_stencil_pass(void *r, const float *params, const void *children,
+                                uint32_t drawn, uint32_t count)
+{
+  const uint8_t *state = r;
+  return r && r == g_mesh.renderer && !g_stencil.first_error && !drawn &&
+         sj_mesh_fade_frame(count) && params && params[0] == 1.f && params[2] == 0.f &&
+         children && !sj_mesh_ptr(children, 16) && sj_mesh_u32(r, 0x938) == 2 &&
+         sj_mesh_u32(r, 0x2c) == *g_mesh_api.shader && !state[0x11c] && state[0x11d] &&
+         !state[0x13d] && sj_mesh_u32(r, 0x140) == 8 && !sj_mesh_u32(r, 0x16c) &&
+         !sj_mesh_u32(r, 0x170) && sj_mesh_u32(r, 0x174) == 2 && sj_mesh_stock_world(r);
+}
+
+static int sj_mesh_composite_pass(void *r, const float *params, const void *children,
+                                  uint32_t drawn, uint32_t count)
+{
+  const uint8_t *state = r;
+  return r && r == g_mesh.renderer && !g_stencil.first_error && !drawn &&
+         sj_mesh_fade_frame(count) &&
+         params && params[0] == 0.f && params[2] == 0.f &&
+         children && !sj_mesh_ptr(children, 16) && sj_mesh_u32(r, 0x938) == 2 &&
+         sj_mesh_u32(r, 0x2c) == *g_mesh_api.shader && state[0x11c] && !state[0x11d] &&
+         sj_mesh_u32(r, 0x120) == 3 && !state[0x13d] && sj_mesh_u32(r, 0x140) == 8 &&
+         !sj_mesh_u32(r, 0x16c) && !sj_mesh_u32(r, 0x170) && !sj_mesh_u32(r, 0x174) &&
+         sj_mesh_stock_world(r);
+}
+
+/* 0x3d4780 updates the multiplier and marks the 80-byte transform dirty.
+** Let 0x3d4aa0 regenerate the same tint and HSV with full group opacity. */
+static void sj_mesh_full_colour(uint8_t copy[80], const void *colour)
+{
+  memcpy(copy, colour, 80);
+  copy[7] = 255;
+  copy[14] = 1;
+}
+
+static int sj_mesh_composite(void *r, const SjMeshEntry *e, const void *params,
+                             const void *colour, const void *world, void **bound,
+                             uint32_t filter, uint32_t mip, uint32_t *drawn)
+{
+  uint8_t alpha = ((const uint8_t *)colour)[7];
+  uint8_t copy[80];
+  void *shader = NULL;
+  const SjMeshProgram *wide = NULL;
+  int ok;
+  if (!alpha || alpha == 255 || !g_mesh_bind_vertices) return 0;
+  if (e->pages > 2) {
+    wide = sj_mesh_prepare(r, &shader);
+    if (!wide) return 0;
+  } else {
+    shader = g_mesh_api.resource((void *)sj_mesh_ptr(r, 0x1b8), *g_mesh_api.shader);
+    if (!shader) return 0;
+  }
+  if (!sj_mesh_bind_pages(e, r, bound, filter, mip)) return 0;
+  sj_mesh_full_colour(copy, colour);
+  g_mesh_set_stencil(r, 6, e->drawn+1, UINT32_MAX);
+  g_mesh_api.push(r, 11, 3, params);
+  g_mesh_api.push_matrix(r, 0, g_mesh_api.colour(copy));
+  *(uint32_t *)((uint8_t *)r + 0x14) = e->vbo;
+  sj_mesh_begin(r, world, shader);
+  ok = sj_composite_draw(e, wide, alpha / 255.f);
+  g_mesh_api.pop(r, 7);
+  *(uint32_t *)((uint8_t *)r + 0x14) = sj_mesh_u32((void *)e->atlas[0], 0x80);
+  g_mesh_api.pop(r, 0);
+  g_mesh_api.pop(r, 11);
+  *bound = NULL;
+  if (!ok) { ++g_mesh.composite_fallback; return 0; }
+  *drawn = e->drawn;
+  *g_mesh_api.draws += 2;
+  ++g_mesh.composite_passes;
+  g_mesh.composite_saved += (int64_t)e->drawn - 2;
+  return 1;
+}
+
+/* Retain the original vertex ranges and matrix multiplication order. Even
+** tiny differences in interpolated UVs change coverage at alpha == 1.
+** Repeated vertex end offsets identify hidden elements and missing ranges.
+** Only visible elements consume a stencil reference. */
+static int sj_mesh_stencil_plan(SjMeshEntry *e)
+{
+  const SjMeshKey *key = &e->key;
+  static const float zero[2] = {0, 0};
+  size_t bytes = e->drawn * sizeof(*e->stencil);
+  SjStencilElement *plan;
+  uint32_t i, visible = 0;
+  if (!e->pages || e->pages > SJ_MESH_PAGES || !sj_mesh_fade_frame(key->count) ||
+      key->siblings || !e->drawn || e->drawn > key->count ||
+      (e->drawn != key->count && !e->ends)) return 0;
+  if (e->stencil) return 1;
+  /* This exact anim.ksh lacks TRIPLE_ATLAS. Multiple Builds may use up
+  ** to five units in total, but each stock draw can select only two. */
+  for (i = 0; i < e->pages; i += e->span[i])
+    if (!e->span[i] || e->span[i] > 2 || i + e->span[i] > e->pages) return 0;
+  if (bytes > SJ_STENCIL_PLAN_LIMIT - g_mesh.stencil_bytes || !(plan = malloc(bytes))) return 0;
+  for (i = 0; i < key->count; ++i) {
+    if (e->ends && e->ends[i] == (i ? e->ends[i-1] : 0)) continue;
+    if (visible >= e->drawn) goto fail;
+    const uint8_t *el = (const uint8_t *)key->elements + (key->count-1-i)*48;
+    uint32_t symbol = sj_mesh_u32(el, 16), slot;
+    uintptr_t build = sj_mesh_resolve(key, &symbol);
+    const uint32_t *range;
+    for (slot = 0; slot < e->pages && e->atlas[slot] != build; slot += e->span[slot]) {}
+    if (!build || slot >= e->pages) goto fail;
+    range = g_mesh_api.symbol((void *)build, &symbol, sj_mesh_u32(el, 32));
+    if (!range || (range[5] && sj_mesh_u32((void *)build, 0x84) != UINT32_MAX)) goto fail;
+    plan[visible].first = range[2];
+    plan[visible].n = range[3];
+    plan[visible].slot = slot;
+    g_mesh_api.matrix(plan[visible].m, el, NULL, NULL, zero);
+    ++visible;
+  }
+  if (visible != e->drawn) goto fail;
+  e->stencil = plan;
+  g_mesh.stencil_bytes += (uint32_t)bytes;
+  if (g_mesh.stencil_bytes > g_mesh.peak_stencil_bytes)
+    g_mesh.peak_stencil_bytes = g_mesh.stencil_bytes;
+  return 1;
+fail:
+  free(plan);
+  return 0;
+}
+
+static int sj_mesh_write_stencil(void *r, SjMeshEntry *e, const void *params,
+                                 void *colour, const void *world, void **bound,
+                                 uint32_t filter, uint32_t mip, uint32_t *drawn)
+{
+  void *shader = g_mesh_api.resource((void *)sj_mesh_ptr(r, 0x1b8), *g_mesh_api.shader);
+  unsigned n;
+  if (!shader || !g_mesh_bind_vertices || !sj_mesh_stencil_plan(e) ||
+      !sj_mesh_bind_pages(e, r, bound, filter, mip)) return 0;
+  /* Keep DST's state cache at the final reference. The private passes
+  ** restore that same GL state before returning to the colour pass. */
+  g_mesh_set_stencil(r, 7, e->drawn+1, UINT32_MAX);
+  g_mesh_api.push(r, 11, 3, params);
+  g_mesh_api.push_matrix(r, 0, g_mesh_api.colour(colour));
+  *(uint32_t *)((uint8_t *)r + 0x14) = e->vbo;
+  sj_mesh_begin(r, world, shader);
+  n = sj_stencil_ids(e, g_mesh.checked_program, world);
+  g_mesh_api.pop(r, 7);
+  *(uint32_t *)((uint8_t *)r + 0x14) = sj_mesh_u32((void *)e->atlas[0], 0x80);
+  g_mesh_api.pop(r, 0);
+  g_mesh_api.pop(r, 11);
+  *bound = NULL; /* Force stock traversal to load the first Build again. */
+  if (!n) { ++g_mesh.stencil_fallback; return 0; }
+  *drawn = e->drawn;
+  *g_mesh_api.draws += n;
+  ++g_mesh.stencil_passes;
+  g_mesh.stencil_saved += (int64_t)e->drawn - n;
+  return 1;
+}
+
+/* The first pass writes per-element stencil references, even at alpha zero.
+** Only the last world pass (GL_GEQUAL, KEEP/KEEP/KEEP) may be a no-op.
+** 0xf5021 resets the drawn count for each pass. The caller consumes neither
+** that count nor the last bound Build after the final iteration at 0xf512b. */
+static int sj_mesh_empty_colour_pass(void *r, const float *params, void *colour,
+                                     const void *overrides, const void *children)
+{
+  static const float zero[16] = {0};
+  SjMeshKey key;
+  SjMeshEffects fx;
+  const float *matrix;
+  if (!r || r != g_mesh.renderer || !params || !colour || !overrides || !children ||
+      ((const uint8_t *)colour)[7] || params[0] != 0.f || params[2] != 0.f ||
+      sj_mesh_ptr(children, 16) || sj_mesh_u32(r, 0x938) != 2 ||
+      sj_mesh_u32(r, 0x2c) != *g_mesh_api.shader ||
+      sj_mesh_u32(r, 0x120) != 3 || ((const uint8_t *)r)[0x13d] ||
+      sj_mesh_u32(r, 0x16c) || sj_mesh_u32(r, 0x170) || sj_mesh_u32(r, 0x174))
+    return 0;
+  if (!sj_mesh_overrides(&key, overrides, &fx, params, 0) || fx.count) return 0;
+  matrix = g_mesh_api.colour(colour);
+  return matrix && !memcmp(matrix, zero, sizeof(zero)) && sj_mesh_stock_world(r);
+}
+
 /* Return zero for native fallback, otherwise the number of child records
 ** consumed by this call (one for a parent or an independent child). */
 static uint32_t sj_mesh_draw(void *renderer, const uint8_t *frame, const void *params,
@@ -1076,6 +1322,10 @@ static uint32_t sj_mesh_draw(void *renderer, const uint8_t *frame, const void *p
   }
   key.count = sj_mesh_u32(frame, 0x20);
   if (!key.count || key.count > SJ_MESH_ELEMENTS) return 0;
+  if (args->pass == SJ_MESH_COMPOSITE &&
+      !sj_mesh_composite_pass(renderer, params, children, *drawn, key.count)) return 0;
+  if (args->pass == SJ_MESH_STENCIL &&
+      !sj_mesh_stencil_pass(renderer, params, children, *drawn, key.count)) return 0;
   if (key.count == 1) {
     if (args->a26 || !g_mesh_siblings || !g_mesh_family) return 0;
     siblings = sj_mesh_siblings(layers-0x70);
@@ -1087,6 +1337,7 @@ static uint32_t sj_mesh_draw(void *renderer, const uint8_t *frame, const void *p
       !sj_mesh_pages(build) ||
       !sj_mesh_overrides(&key, overrides, &fx, params, (uint8_t)args->a18) ||
       !sj_mesh_layers(&key, layers)) return 0;
+  if (args->pass != SJ_MESH_NORMAL && fx.count) return 0;
   key.siblings = 0;
   if (siblings) {
     if (key.changes || key.hidden_count || fx.count) return 0;
@@ -1115,6 +1366,11 @@ static uint32_t sj_mesh_draw(void *renderer, const uint8_t *frame, const void *p
   g_mesh.manager = manager;
   entry = sj_mesh_get(&key);
   if (!entry || ((anchors || fx.count) && !entry->ends)) return 0;
+  if (args->pass == SJ_MESH_COMPOSITE)
+    return sj_mesh_composite(renderer, entry, params, colour, world, bound, filter, mip, drawn);
+  if (args->pass == SJ_MESH_STENCIL)
+    return sj_mesh_write_stencil(renderer, entry, params, colour, world, bound, filter, mip, drawn);
+  if (entry->drawn < 2) return 0;
   if (!args->a26) {
     float offset[3];
     memcpy(offset, (const void *)args->a14, sizeof(offset));
@@ -1223,7 +1479,37 @@ static int sj_mesh_install(void)
     const char *name;
     uintptr_t rva;
     uint8_t sig[16];
-  } checks[] = {
+  } pass_checks[] = {
+    { "World stage", 0xf46bc, { 0x44, 0x8b, 0xa7, 0x38, 0x09, 0x00, 0x00, 0xf3,
+                             0x44, 0x0f, 0x10, 0x05, 0x80, 0x89, 0x3c, 0x00 } },
+    { "Colour pass", 0xf4faf, { 0x45, 0x33, 0xc9, 0x45, 0x33, 0xc0, 0x33, 0xd2,
+                             0x48, 0x8b, 0xcf, 0xe8, 0x61, 0x72, 0x28, 0x00 } },
+    { "Pass count and test", 0xf5065, { 0x89, 0xac, 0x24, 0xa8, 0, 0, 0, 0x44,
+                             0x89, 0xa4, 0x24, 0xa0, 0, 0, 0, 0x88 } },
+    { "Pass loop", 0xf5126, { 0xe8, 0xb5, 0xdf, 0xff, 0xff, 0x3b, 0xf5, 0x0f,
+                             0x82, 0x2d, 0xfe, 0xff, 0xff, 0x80, 0xbc, 0x24 } },
+    { "Blend mode", 0x37932a, { 0x8b, 0x81, 0x20, 0x01, 0, 0, 0x8b, 0xda,
+                             0x48, 0x8b, 0xf9, 0x3b, 0xc2, 0x0f, 0x84, 0xbb } },
+    { "Depth write", 0x379a40, { 0x80, 0xbb, 0x3d, 0x01, 0, 0, 0, 0x74,
+                             0x0a, 0xb1, 0x01, 0xff, 0x15, 0x27, 0x1c, 0x14 } },
+    { "Stencil operations", 0x3798d5, { 0x48, 0x63, 0x93, 0x74, 0x01, 0, 0, 0x48,
+                             0x63, 0x8b, 0x70, 0x01, 0, 0, 0x48, 0x63 } },
+  }, stencil_checks[] = {
+    { "Stencil pass", 0xf4f6f, { 0x33, 0xd2, 0x48, 0x8b, 0xcf, 0xe8, 0xa7, 0x44,
+                             0x28, 0x00, 0x33, 0xd2, 0x48, 0x8b, 0xcf, 0xe8 } },
+    { "Stencil replace", 0xf4f8d, { 0x45, 0x8d, 0x4c, 0x24, 0xfa, 0x45, 0x33, 0xc0,
+                             0x33, 0xd2, 0x48, 0x8b, 0xcf, 0xe8, 0x81, 0x72 } },
+    { "Stencil ID", 0xf397a, { 0x41, 0x83, 0xc9, 0xff, 0x44, 0x8b, 0x00, 0x48,
+                             0x8b, 0xcf, 0x41, 0x83, 0xc0, 0x02, 0xe8, 0x13 } },
+    { "Set stencil test", 0x37c2a0, { 0x80, 0xb9, 0x85, 0x01, 0x00, 0x00, 0x00, 0x75,
+                             0x0c, 0x39, 0x91, 0x68, 0x01, 0x00, 0x00, 0x75 } },
+    { "Apply stencil test", 0x37995f, { 0xff, 0x15, 0xd3, 0x1d, 0x14, 0x00, 0xeb, 0x0b,
+                             0xb9, 0x90, 0x0b, 0x00, 0x00, 0xff, 0x15, 0x0e } },
+    { "Element transform", 0xf38ec, { 0x48, 0x8d, 0x8c, 0x24, 0x40, 0x01, 0x00, 0x00,
+                             0x48, 0x89, 0x44, 0x24, 0x20, 0xe8, 0xe2, 0xf2 } },
+    { "World transform", 0xf3906, { 0x4c, 0x8d, 0x84, 0x24, 0x40, 0x01, 0x00, 0x00,
+                             0x48, 0x8d, 0x8c, 0x24, 0x00, 0x01, 0x00, 0x00 } },
+  }, checks[] = {
     { "UnloadAnim", 0x171d60, { 0x48, 0x89, 0x5c, 0x24, 0x20, 0x55, 0x56, 0x57,
                              0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xec, 0x30 } },
     { "ShutdownFastAnim", 0x16d6f0, { 0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x15,
@@ -1336,6 +1622,18 @@ static int sj_mesh_install(void)
   size_t i;
   uintptr_t orig = 0;
   g_mesh_symbol_effects = !sj_opt_env_is_disabled("STARVEJIT_DST_ANIM_SYMBOL_EFFECTS");
+  g_mesh_stencil = !sj_opt_env_is_disabled("STARVEJIT_DST_ANIM_STENCIL");
+  g_mesh_composite = !sj_opt_env_is_disabled("STARVEJIT_DST_ANIM_COMPOSITE");
+  int allow_stencil = g_mesh_stencil || g_mesh_composite;
+  g_mesh_skip_transparent = !sj_opt_env_is_disabled("STARVEJIT_DST_ANIM_SKIP_TRANSPARENT");
+  for (i = 0; (allow_stencil || g_mesh_skip_transparent) && i < sizeof(pass_checks)/sizeof(pass_checks[0]); ++i)
+    if (!sj_opt_verify_bytes(pass_checks[i].rva, pass_checks[i].sig, 16, pass_checks[i].name))
+      allow_stencil = g_mesh_skip_transparent = 0;
+  for (i = 0; allow_stencil && i < sizeof(stencil_checks)/sizeof(stencil_checks[0]); ++i)
+    allow_stencil = sj_opt_verify_bytes(stencil_checks[i].rva, stencil_checks[i].sig,
+                                        16, stencil_checks[i].name);
+  if (!allow_stencil) g_mesh_stencil = g_mesh_composite = 0;
+  g_mesh_set_stencil = allow_stencil ? (void *)(g_opt_exe_base + 0x37c2a0) : NULL;
   g_mesh_children = !getenv("STARVEJIT_DST_ANIM_CHILDREN") ||
                     strcmp(getenv("STARVEJIT_DST_ANIM_CHILDREN"), "0") != 0;
   g_mesh_sets = sj_mesh_capacity(getenv("STARVEJIT_DST_ANIM_MESH_ENTRIES")) / SJ_MESH_WAYS;

@@ -30,6 +30,9 @@
 **   STARVEJIT_DST_ANIM_SIBLINGS=0        Disable grouping at a single attachment point
 **   STARVEJIT_DST_ANIM_CHILD_ADVANCE=0   Prepare grouped siblings individually
 **   STARVEJIT_DST_ANIM_SYMBOL_EFFECTS=0  Use native draws for symbol lighting, bloom and colour
+**   STARVEJIT_DST_ANIM_STENCIL=0    Restore native stencil writes for faded frames
+**   STARVEJIT_DST_ANIM_COMPOSITE=0  Restore per-element opacity for faded frames
+**   STARVEJIT_DST_ANIM_SKIP_TRANSPARENT=0  Restore fully transparent second colour passes
 */
 
 #ifndef SJ_DST_OPT_WIN64_H
