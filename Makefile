@@ -178,6 +178,10 @@ verify-vm: verify-vm-build
 		STARVEJIT_MJIT=1 "$$td/test_vm_direct_reentry" >/dev/null; \
 		STARVEJIT_MJIT=0 "$$td/test_vm_direct_reentry" >/dev/null; \
 		echo "[OK] verify-vm test_vm_direct_reentry (MJIT=1,0) passed"; \
+		gcc -O2 -g -Wall -Wextra -Werror -I"$(VERIFIER_DIR)/vm/src" -I"$(VM_DIR)" "$(ROOT)/tests/c_api/vm/test_vm_r6_audit.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_vm_r6_audit"; \
+		STARVEJIT_MJIT=1 "$$td/test_vm_r6_audit" >/dev/null; \
+		STARVEJIT_MJIT=0 "$$td/test_vm_r6_audit" >/dev/null; \
+		echo "[OK] verify-vm test_vm_r6_audit (MJIT=1,0) passed"; \
 		gcc -O2 -g -DSTARVEJIT=1 -I"$(VERIFIER_DIR)/vm/src" -I"$(VM_DIR)" -I"$(DST_DIR)/plugins" \
 			"$(DST_DIR)/plugins/sj_dst_plugins.c" "$(ROOT)/tests/c_api/plugins/test_dst_plugins.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_dst_plugins"; \
 		STARVEJIT_MJIT=1 "$$td/test_dst_plugins" >/dev/null; \
@@ -247,7 +251,7 @@ verify-san: verify-san-build
 			"$(ROOT)/tests/c_api/vm/test_embed.c" "$(SAN_A)" -lm -ldl -o "$$td/test_embed"; \
 		"$$td/test_embed" "$$td/sum10.luac" >/dev/null; \
 		c_cnt=1; \
-		for ctest in test_gc_track_a_c test_r1_vm_c test_r13_core_fast_c test_vm_direct_reentry test_r28_bridge_c test_r32_vm_c; do \
+		for ctest in test_gc_track_a_c test_r1_vm_c test_r13_core_fast_c test_vm_direct_reentry test_vm_r6_audit test_r28_bridge_c test_r32_vm_c; do \
 			gcc $(SAN_C_CFLAGS) -DSTARVEJIT=1 -I"$(SAN_DIR)/vm/src" -I"$(VM_DIR)" \
 				"$(ROOT)/tests/c_api/vm/$$ctest.c" "$(SAN_A)" -lm -ldl -o "$$td/$$ctest"; \
 			"$$td/$$ctest" >/dev/null; \

@@ -102,19 +102,33 @@
 #include "luajit.h"
 #include "lauxlib.h"
 #include "lj_tab.h"
-static inline cTValue *sj_lj_tab_getu32_fast(const GCtab *t, uint32_t k)
+static inline const Node *sj_guid_hash(const GCtab *t, const TValue *key,
+                                       uint64_t inv, uint32_t divisor)
+{
+  if (divisor == (t->hmask | 1u)) {
+    uint32_t slot = sj_guid_remainder(key->u32.lo + key->u32.hi, inv, divisor);
+    return &noderef(t->node)[slot];
+  }
+  return hashnum(t, key);
+}
+static inline cTValue *sj_lj_tab_getu32_fastmod(const GCtab *t, uint32_t k,
+                                                uint64_t inv, uint32_t divisor)
 {
   TValue key;
   const Node *n;
   if (!t) return NULL;
   if (inarray(t, k)) return arrayslot(t, k);
   key.n = (lua_Number)k;
-  n = hashnum(t, &key);
+  n = sj_guid_hash(t, &key, inv, divisor);
   do {
     if (tvisnum(&n->key) && n->key.n == key.n)
       return &n->val;
   } while ((n = nextnode(n)));
   return NULL;
+}
+static inline cTValue *sj_lj_tab_getu32_fast(const GCtab *t, uint32_t k)
+{
+  return sj_lj_tab_getu32_fastmod(t, k, 0, 0);
 }
 #endif
 

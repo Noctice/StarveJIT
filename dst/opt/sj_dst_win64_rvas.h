@@ -366,6 +366,7 @@ typedef struct SjWin64Rvas_Direct {
   uintptr_t fn_ent_proxy_ctor;
   uintptr_t ent_proxy_ctr;
   uintptr_t fn_nm_reference;
+  uintptr_t fn_sim_call_lua;
   uintptr_t const_deg2rad;
   uintptr_t const_ticktime;
   uintptr_t const_anim_noframe;
@@ -731,6 +732,7 @@ static const SjWin64EngineRvas g_sj_win64_rvas_srv_765779 = {
     0x118870UL, /* fn_ent_proxy_ctor */
     0x5e82b0UL, /* ent_proxy_ctr */
     0x16ddc0UL, /* fn_nm_reference */
+    0x0f8d40UL, /* fn_sim_call_lua */
     0x519640UL, /* const_deg2rad */
     0x45a8c0UL, /* const_ticktime */
     0x462b58UL, /* const_anim_noframe */
@@ -1108,6 +1110,7 @@ static const SjWin64EngineRvas g_sj_win64_rvas_cli_765779 = {
     0x125bd0UL, /* fn_ent_proxy_ctor */
     0x67e1a0UL, /* ent_proxy_ctr */
     0x1b67a0UL, /* fn_nm_reference */
+    0x105b00UL, /* fn_sim_call_lua */
     0x5af650UL, /* const_deg2rad */
     0x4d2310UL, /* const_ticktime */
     0x4e8148UL, /* const_anim_noframe */

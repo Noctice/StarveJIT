@@ -1,4 +1,4 @@
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
+#if defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
 /* Opt 52: Zero-copy event-name pointer collection (avoids 96B strcpy during
    collect + sort; only copied to stack if an event actually fires!). */
 static int sj_ev_collect_nv_ptr(uint8_t *nv, const char *ev_ptrs[32],
@@ -70,7 +70,15 @@ SJ_OPT_API int sj_emwu_should_early_probe(int use_incremental, int use_mask,
   return (node_count > 16u) ? 1 : 0;
 }
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#ifdef STARVEJIT_OPT_UNIT_TEST
+static void         **g_ut_dirty_nv_beg = NULL;
+static void         **g_ut_dirty_nv_end = NULL;
+static uint8_t       *g_ut_nm_ptr = NULL;
+static sim_push_ev_fn g_ut_sim_push_ev = NULL;
+static void (*g_ut_bs_write_bits)(void *, const void *, uint32_t, uint8_t) = NULL;
+#endif
+
+#if defined(STARVEJIT_HAS_R12_TABLE_HELPERS) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
 __attribute__((noinline))
 static void sj_ent_fire_dirty_events_cold(void *sim, uint32_t guid,
                                           SjEvBatchCtx *batch,
@@ -79,7 +87,13 @@ static void sj_ent_fire_dirty_events_cold(void *sim, uint32_t guid,
                                           const uint8_t *skip_mask,
                                           size_t zc_count)
 {
+#ifdef STARVEJIT_OPT_UNIT_TEST
+  sim_push_ev_fn push_ev = g_ut_sim_push_ev
+      ? g_ut_sim_push_ev
+      : (sim_push_ev_fn)(g_opt_pie + DST_OFF_SIM_PUSH_EVENT);
+#else
   sim_push_ev_fn push_ev = (sim_push_ev_fn)(g_opt_pie + DST_OFF_SIM_PUSH_EVENT);
+#endif
   char ev_names[32][96];
   size_t i, fi = 0;
 
@@ -114,7 +128,7 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
   uint64_t node_count;
   void *sim;
   uint32_t guid;
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
   int has_any_override = -1;
   int inst_idx = 0;
   int saved_inst_top = -1;
@@ -177,7 +191,7 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
   sim = *(void **)(e + 0xc8);
   guid = *(const uint32_t *)(e + 0x08);
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_R12_TABLE_HELPERS) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
   /* Opt 52 + Opt 56: Single-probe zero-stack GCtab* dirty-event filter +
      fast 1-event inline path + zero-copy collection + cold fire helper. */
   if (g_opt_emwu_fast) {
@@ -191,12 +205,12 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
                                    g_opt_net_wall_fast) &&
         sj_ev_batch_ensure(batch, sim)) {
       uint64_t pt0 = __builtin_expect(g_opt_profile_cpp, 0) ? sj_prof_now_ns() : 0;
-      int early_rc = starvejit_filter_dirty_events(
+      int early_rc = starvejit_filter_dirty_events_ex(
           batch->L, batch->ents_idx, guid,
           g_opt_netvar_evfast_sg ? batch->sg_brain_ok : 0,
           g_ev_stock_sg_mt, g_ev_stock_sg_islist_fn, g_ev_stock_brain_push_fn,
           batch->brain_mt_cache, batch->brain_mt_state,
-          SJ_EV_BRAIN_MT_CACHE_MASK, NULL, NULL, 0, NULL);
+          SJ_EV_BRAIN_MT_CACHE_MASK, NULL, NULL, 0, NULL, g_ev_stock_es_mt);
       if (__builtin_expect(pt0 != 0, 0))
         g_prof_emwu.ns_filter += sj_prof_now_ns() - pt0;
       if (early_rc == 1) {
@@ -382,12 +396,13 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
           }
         }
         if (frc < 0) {
-          frc = starvejit_filter_dirty_events(
+          frc = starvejit_filter_dirty_events_ex(
               batch->L, batch->ents_idx, guid,
               g_opt_netvar_evfast_sg ? batch->sg_brain_ok : 0,
               g_ev_stock_sg_mt, g_ev_stock_sg_islist_fn, g_ev_stock_brain_push_fn,
               batch->brain_mt_cache, batch->brain_mt_state,
-              SJ_EV_BRAIN_MT_CACHE_MASK, ev_ptrs, ev_lens, zc_count, skip_mask);
+              SJ_EV_BRAIN_MT_CACHE_MASK, ev_ptrs, ev_lens, zc_count, skip_mask,
+              g_ev_stock_es_mt);
         }
         if (__builtin_expect(ft0 != 0, 0)) {
           g_prof_emwu.ns_filter += sj_prof_now_ns() - ft0;
@@ -409,7 +424,7 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
   }
 #endif
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
   /* Opt 31B + Opt 37 + Opt 47C: Single Ents[guid] lookup reused across the early
      no-listener skip AND per-event SG/Brain filter (eliminating 3 redundant
      Ents[guid] lookups and repeated string interning). */
@@ -418,27 +433,32 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
     if (g_opt_netvar_evfast_sg) {
       lua_State *L = batch->L;
       int base_top = lua_gettop(L);
-      if (!g_ev_keys_ready)
-        sj_ev_keys_ensure(L);
+      if (!sj_ev_keys_ensure(L))
+        goto skip_legacy_early;
       lua_rawgeti(L, batch->ents_idx, (int)guid);
       if (lua_istable(L, -1)) {
+        const GCtab *inst_t = (const GCtab *)lua_topointer(L, -1);
         int has_pe, has_pe_int, has_sg, has_br;
         inst_idx = lua_gettop(L);
         saved_inst_top = base_top;
-
-        sj_ev_push_key(L, SJ_EVK_PUSH_EVENT);
-        lua_rawget(L, inst_idx);
-        has_pe = !lua_isnil(L, -1);
-        lua_pop(L, 1);
-
-        has_pe_int = 0;
-        if (!has_pe) {
-          sj_ev_push_key(L, SJ_EVK_PUSH_EVENT_INT);
+        if (!inst_t || !g_ev_stock_es_mt ||
+            (const void *)tabref(inst_t->metatable) != g_ev_stock_es_mt) {
+          has_any_override = 1;
+        } else {
+          sj_ev_push_key(L, SJ_EVK_PUSH_EVENT);
           lua_rawget(L, inst_idx);
-          has_pe_int = !lua_isnil(L, -1);
+          has_pe = !lua_isnil(L, -1);
           lua_pop(L, 1);
+
+          has_pe_int = 0;
+          if (!has_pe) {
+            sj_ev_push_key(L, SJ_EVK_PUSH_EVENT_INT);
+            lua_rawget(L, inst_idx);
+            has_pe_int = !lua_isnil(L, -1);
+            lua_pop(L, 1);
+          }
+          has_any_override = (has_pe || has_pe_int) ? 1 : 0;
         }
-        has_any_override = (has_pe || has_pe_int) ? 1 : 0;
 
         if (has_any_override == 0) {
           sj_ev_push_key(L, SJ_EVK_SG);
@@ -487,8 +507,16 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
       static const char *const k_pe_fields[4] = {
         "sg", "brain", "PushEvent", "PushEvent_Internal"
       };
-      has_any_override = starvejit_table_has_any_nonzero_field(
-          batch->L, batch->ents_idx, guid, k_pe_fields, 4);
+      cTValue *itv = batch->ents_tab
+          ? sj_lj_tab_getu32_fastmod(batch->ents_tab, guid, batch->ents_inv, batch->ents_hmod)
+          : NULL;
+      if (!itv || !tvistab(itv) || !g_ev_stock_es_mt ||
+          (const void *)tabref(tabV(itv)->metatable) != g_ev_stock_es_mt) {
+        has_any_override = 1;
+      } else {
+        has_any_override = starvejit_table_has_any_nonzero_field(
+            batch->L, batch->ents_idx, guid, k_pe_fields, 4);
+      }
       if (has_any_override == 0) {
         int listeners_empty = starvejit_table_subtable_empty(
             batch->L, batch->ents_idx, guid, "event_listeners");
@@ -498,6 +526,7 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
         }
       }
     }
+  skip_legacy_early:;
   }
 #endif
 
@@ -604,7 +633,7 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
   }
 
   if (ev_count == 0) {
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
     if (saved_inst_top >= 0)
       lua_settop(batch->L, saved_inst_top);
 #endif
@@ -627,11 +656,17 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
   }
 
   if (sim) {
+#ifdef STARVEJIT_OPT_UNIT_TEST
+    sim_push_ev_fn push_ev = g_ut_sim_push_ev
+        ? g_ut_sim_push_ev
+        : (sim_push_ev_fn)(g_opt_pie + DST_OFF_SIM_PUSH_EVENT);
+#else
     sim_push_ev_fn push_ev = (sim_push_ev_fn)(g_opt_pie + DST_OFF_SIM_PUSH_EVENT);
+#endif
     uint8_t skip_mask[32];
     size_t i, to_fire = 0;
     memset(skip_mask, 0, sizeof(skip_mask));
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
     if (g_opt_event_wake_skip && sj_ev_batch_ensure(batch, sim)) {
       if (g_opt_netvar_evfast_sg) {
         if (inst_idx > 0) {
@@ -645,8 +680,16 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
             static const char *const k_pe_methods[2] = {
               "PushEvent", "PushEvent_Internal"
             };
-            has_any_override = starvejit_table_has_any_nonzero_field(
-                batch->L, batch->ents_idx, guid, k_pe_methods, 2);
+            cTValue *itv = batch->ents_tab
+                ? sj_lj_tab_getu32_fastmod(batch->ents_tab, guid, batch->ents_inv, batch->ents_hmod)
+                : NULL;
+            if (!itv || !tvistab(itv) || !g_ev_stock_es_mt ||
+                (const void *)tabref(tabV(itv)->metatable) != g_ev_stock_es_mt) {
+              has_any_override = 1;
+            } else {
+              has_any_override = starvejit_table_has_any_nonzero_field(
+                  batch->L, batch->ents_idx, guid, k_pe_methods, 2);
+            }
           }
           if (has_any_override == 0) {
             sj_ev_filter_with_sg_brain(batch->L, batch->ents_idx, guid,
@@ -659,8 +702,16 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
           static const char *const k_pe_fields[4] = {
             "sg", "brain", "PushEvent", "PushEvent_Internal"
           };
-          has_any_override = starvejit_table_has_any_nonzero_field(
-              batch->L, batch->ents_idx, guid, k_pe_fields, 4);
+          cTValue *itv = batch->ents_tab
+              ? sj_lj_tab_getu32_fastmod(batch->ents_tab, guid, batch->ents_inv, batch->ents_hmod)
+              : NULL;
+          if (!itv || !tvistab(itv) || !g_ev_stock_es_mt ||
+              (const void *)tabref(tabV(itv)->metatable) != g_ev_stock_es_mt) {
+            has_any_override = 1;
+          } else {
+            has_any_override = starvejit_table_has_any_nonzero_field(
+                batch->L, batch->ents_idx, guid, k_pe_fields, 4);
+          }
         }
         if (has_any_override == 0) {
           for (i = 0; i < ev_count; i++) {
@@ -684,13 +735,13 @@ static void sj_ent_push_dirty_events_impl(void *ent, SjEntNetCache *c_hint,
           push_ev(sim, ev_names[i], guid);
       }
     } else {
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
       if (saved_inst_top >= 0)
         lua_settop(batch->L, saved_inst_top);
 #endif
     }
   } else {
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
     if (saved_inst_top >= 0)
       lua_settop(batch->L, saved_inst_top);
 #endif
@@ -707,8 +758,13 @@ static void sj_ent_push_dirty_events_hook(void *ent)
 
 static void sj_net_comp_wall_update_hook(void)
 {
+#ifdef STARVEJIT_OPT_UNIT_TEST
+  void ***q_beg = g_ut_nm_ptr ? &g_ut_dirty_nv_beg : (void ***)(g_opt_pie + DST_OFF_DIRTY_NV_VEC_BEGIN);
+  void ***q_end = g_ut_nm_ptr ? &g_ut_dirty_nv_end : (void ***)(g_opt_pie + DST_OFF_DIRTY_NV_VEC_END);
+#else
   void ***q_beg = (void ***)(g_opt_pie + DST_OFF_DIRTY_NV_VEC_BEGIN);
   void ***q_end = (void ***)(g_opt_pie + DST_OFF_DIRTY_NV_VEC_END);
+#endif
   void **beg = *q_beg;
   void **end = *q_end;
   size_t raw_n;
@@ -716,7 +772,11 @@ static void sj_net_comp_wall_update_hook(void)
   if (beg == end)
     return;
 
+#ifdef STARVEJIT_OPT_UNIT_TEST
+  uint8_t *nm = g_ut_nm_ptr ? g_ut_nm_ptr : *(uint8_t **)(g_opt_pie + DST_OFF_NM_GLOBAL_PTR);
+#else
   uint8_t *nm = *(uint8_t **)(g_opt_pie + DST_OFF_NM_GLOBAL_PTR);
+#endif
   if (!nm || nm[0x2d1] == 0) {
     void **p;
     for (p = beg; p < end; p++) {
@@ -809,7 +869,7 @@ static void sj_net_comp_wall_update_hook(void)
     SjEvBatchCtx batch;
     size_t i;
     memset(&batch, 0, sizeof(batch));
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_R12_TABLE_HELPERS) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
     /* Opt 59D-4: Batched 2-pass MLP pipeline for incremental dirty-event entities
        (zero 3KB per-entity stack frame, fastmod Ents[guid], 8-ahead prefetch of
        Ents buckets + inst GCtab* + inst->node, cached (cs,sev)/(sgdef,sev)!). */
@@ -887,7 +947,9 @@ static void sj_net_comp_wall_update_hook(void)
               if (i6) __builtin_prefetch(noderef(i6->node), 0, 1);
             }
             sb->sg = NULL; sb->br = NULL; sb->el = NULL; sb->st = 2u;
-            if (inst && s_pe && s_pe_int && s_sg && s_br && s_el) {
+            if (inst && g_ev_stock_es_mt != NULL &&
+                (const void *)tabref(inst->metatable) == g_ev_stock_es_mt &&
+                s_pe && s_pe_int && s_sg && s_br && s_el) {
               cTValue *tv;
               tv = sj_lj_tab_getstr_fast(inst, s_pe);
               if (tv && !tvisnil(tv)) continue;
@@ -921,18 +983,77 @@ static void sj_net_comp_wall_update_hook(void)
           }
           /* Pass 2: Filter & clear dirty bits with 4-ahead sg/br/el->node + nv prefetch! */
           for (i = 0; i < count; i++) {
-            uint8_t *e = (uint8_t *)scratch[i];
-            SjEntNetCache *c = scratch_c[i];
-            const SjEmwuSub *sb = &subs[i];
+            uint8_t *e;
+            SjEntNetCache *c;
+            const SjEmwuSub *sb;
             uint64_t node_count;
             if (batch.release_gen != gen0) {
-              for (; i < count; i++) {
-                uint8_t *er = (uint8_t *)scratch[i];
-                if (er[0x1f4] == 0)
-                  sj_ent_push_dirty_events_impl(er, scratch_c[i], &batch);
+              if (count - i >= 4u && sj_ev_batch_ensure(&batch, sim0) &&
+                  batch.ents_tab) {
+                size_t j;
+                ents_tab = batch.ents_tab;
+                ents_inv = batch.ents_inv;
+                ents_hmod = batch.ents_hmod;
+                sg_br_ok = g_opt_netvar_evfast_sg ? batch.sg_brain_ok : 0;
+                gen0 = batch.release_gen;
+                s_pe     = g_ev_key_gstrs[SJ_EVK_PUSH_EVENT];
+                s_pe_int = g_ev_key_gstrs[SJ_EVK_PUSH_EVENT_INT];
+                s_sg     = g_ev_key_gstrs[SJ_EVK_SG];
+                s_br     = g_ev_key_gstrs[SJ_EVK_BRAIN];
+                s_el     = g_ev_key_gstrs[SJ_EVK_EVENT_LISTENERS];
+                for (j = i; j < count; j++) {
+                  uint8_t *ej = (uint8_t *)scratch[j];
+                  scratch_c[j] = (ej[0x1f4] == 0) ? sj_ent_cache_get(ej, 0) : NULL;
+                  if (ej[0x1f4] != 0) {
+                    insts[j] = NULL;
+                  } else {
+                    cTValue *tv = sj_lj_tab_getu32_fastmod(
+                        ents_tab, *(const uint32_t *)(ej + 0x08), ents_inv, ents_hmod);
+                    insts[j] = (tv && tvistab(tv)) ? tabV(tv) : NULL;
+                  }
+                }
+                for (j = i; j < count; j++) {
+                  const GCtab *inst = insts[j];
+                  SjEmwuSub *sbj = &subs[j];
+                  sbj->sg = NULL; sbj->br = NULL; sbj->el = NULL; sbj->st = 2u;
+                  if (inst && g_ev_stock_es_mt != NULL &&
+                      (const void *)tabref(inst->metatable) == g_ev_stock_es_mt &&
+                      s_pe && s_pe_int && s_sg && s_br && s_el) {
+                    cTValue *tv;
+                    tv = sj_lj_tab_getstr_fast(inst, s_pe);
+                    if (tv && !tvisnil(tv)) continue;
+                    tv = sj_lj_tab_getstr_fast(inst, s_pe_int);
+                    if (tv && !tvisnil(tv)) continue;
+                    tv = sj_lj_tab_getstr_fast(inst, s_sg);
+                    if (tv && tvistruecond(tv)) {
+                      if (!sg_br_ok || !tvistab(tv)) continue;
+                      sbj->sg = tabV(tv);
+                    }
+                    tv = sj_lj_tab_getstr_fast(inst, s_br);
+                    if (tv && tvistruecond(tv)) {
+                      if (!sg_br_ok || !tvistab(tv)) continue;
+                      sbj->br = tabV(tv);
+                    }
+                    tv = sj_lj_tab_getstr_fast(inst, s_el);
+                    if (tv && tvistruecond(tv)) {
+                      if (!tvistab(tv) || tabref(tabV(tv)->metatable) != NULL) continue;
+                      sbj->el = tabV(tv);
+                    }
+                    sbj->st = (sbj->sg || sbj->br || sbj->el) ? 1u : 0u;
+                  }
+                }
+              } else {
+                for (; i < count; i++) {
+                  uint8_t *er = (uint8_t *)scratch[i];
+                  if (er[0x1f4] == 0)
+                    sj_ent_push_dirty_events_impl(er, NULL, &batch);
+                }
+                break;
               }
-              break;
             }
+            e = (uint8_t *)scratch[i];
+            c = scratch_c[i];
+            sb = &subs[i];
             if (i + 4u < count) {
               const SjEmwuSub *sb4 = &subs[i + 4u];
               if (sb4->st == 1u) {
@@ -993,7 +1114,7 @@ static void sj_net_comp_wall_update_hook(void)
                       const char *ep = *(const char *const *)(nv + 0x10);
                       const GCstr *sev = sj_emwu_resolve_ev_ptr_r29(&batch, ep, (uint32_t)slen);
                       if (!sev) { all_unheard = 0; break; }
-                      {
+                      if (sev != SJ_EV_GSTR_ABSENT) {
                         cTValue *v = sj_lj_tab_getstr_fast(sb->el, sev);
                         if (v && tvistruecond(v)) { all_unheard = 0; break; }
                       }
@@ -1092,11 +1213,12 @@ static void sj_net_comp_wall_update_hook(void)
                       ev_ptrs, ev_lens, zc_count, skip_mask);
                   if (frc < 0) {
                     if (__builtin_expect(wall_t0 != 0, 0)) g_prof_emwu.n_gctab_fb++;
-                    frc = starvejit_filter_dirty_events(
+                    frc = starvejit_filter_dirty_events_ex(
                         batch.L, batch.ents_idx, guid, sg_br_ok,
                         g_ev_stock_sg_mt, g_ev_stock_sg_islist_fn, g_ev_stock_brain_push_fn,
                         batch.brain_mt_cache, batch.brain_mt_state,
-                        SJ_EV_BRAIN_MT_CACHE_MASK, ev_ptrs, ev_lens, zc_count, skip_mask);
+                        SJ_EV_BRAIN_MT_CACHE_MASK, ev_ptrs, ev_lens, zc_count, skip_mask,
+                        g_ev_stock_es_mt);
                   } else if (__builtin_expect(wall_t0 != 0, 0)) {
                     g_prof_emwu.n_gctab_hit++;
                     g_prof_emwu.n_batch_fast++;
@@ -1193,7 +1315,7 @@ static void sj_net_comp_wall_update_hook(void)
                         const char *ep = *(const char *const *)(nv + 0x10);
                         const GCstr *sev = sj_emwu_resolve_ev_ptr_r29(&batch, ep, (uint32_t)slen);
                         if (!sev) { all_unheard = 0; break; }
-                        {
+                        if (sev != SJ_EV_GSTR_ABSENT) {
                           cTValue *v = sj_lj_tab_getstr_fast(sb->el, sev);
                           if (v && tvistruecond(v)) { all_unheard = 0; break; }
                         }
@@ -1267,11 +1389,12 @@ static void sj_net_comp_wall_update_hook(void)
                           ev_ptrs, ev_lens, zc_count, skip_mask);
                       if (frc < 0) {
                         if (__builtin_expect(wall_t0 != 0, 0)) g_prof_emwu.n_gctab_fb++;
-                        frc = starvejit_filter_dirty_events(
+                        frc = starvejit_filter_dirty_events_ex(
                             batch.L, batch.ents_idx, guid, sg_br_ok,
                             g_ev_stock_sg_mt, g_ev_stock_sg_islist_fn, g_ev_stock_brain_push_fn,
                             batch.brain_mt_cache, batch.brain_mt_state,
-                            SJ_EV_BRAIN_MT_CACHE_MASK, ev_ptrs, ev_lens, zc_count, skip_mask);
+                            SJ_EV_BRAIN_MT_CACHE_MASK, ev_ptrs, ev_lens, zc_count, skip_mask,
+                            g_ev_stock_es_mt);
                       } else if (__builtin_expect(wall_t0 != 0, 0)) {
                         g_prof_emwu.n_gctab_hit++;
                         g_prof_emwu.n_batch_fast++;
@@ -1359,9 +1482,10 @@ static void sj_net_comp_wall_update_hook(void)
         }
       }
       if (e[0x1f4] == 0)
-        sj_ent_push_dirty_events_impl(e, g_opt_net_wall_fast ? scratch_c[i] : NULL, &batch);
+        sj_ent_push_dirty_events_impl(
+            e, (g_opt_net_wall_fast && batch.release_gen == 0u) ? scratch_c[i] : NULL, &batch);
     }
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_R12_TABLE_HELPERS) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
 emwu_batch_done:
 #endif
     sj_ev_batch_release(&batch);
@@ -1553,6 +1677,101 @@ static int install_opt_netvar(void)
 typedef int (*tc_serialize_fn)(void *chunk, void *sp);
 static tc_serialize_fn g_orig_tilechunk_serialize = NULL;
 
+/* Out-of-band SendConstruction cache-invalidation set (replaces cached[0] ^= 1u
+   so construction-only serialization never collides with a valid uint16_t tile). */
+#define SJ_TC_INVALID_SLOTS 4096u
+#define SJ_TC_INVALID_MASK  (SJ_TC_INVALID_SLOTS - 1u)
+static uintptr_t g_tc_invalid_slots[SJ_TC_INVALID_SLOTS];
+static uint32_t  g_tc_invalid_cnt = 0u;
+static uint8_t   g_tc_invalid_all = 0u;
+
+static void sj_tc_invalid_clear_all(void)
+{
+  if (g_tc_invalid_cnt != 0u || g_tc_invalid_all != 0u) {
+    memset(g_tc_invalid_slots, 0, sizeof(g_tc_invalid_slots));
+    g_tc_invalid_cnt = 0u;
+    g_tc_invalid_all = 0u;
+  }
+}
+
+static inline uint32_t sj_tc_invalid_hash(uintptr_t k)
+{
+  return (uint32_t)(((k >> 5) ^ (k >> 14)) & SJ_TC_INVALID_MASK);
+}
+
+static int sj_tc_invalid_contains(const void *chunk)
+{
+  uintptr_t k = (uintptr_t)chunk;
+  uint32_t idx, n;
+  if (g_tc_invalid_all)
+    return 1;
+  if (k <= 1u || g_tc_invalid_cnt == 0u)
+    return 0;
+  idx = sj_tc_invalid_hash(k);
+  for (n = 0u; n < SJ_TC_INVALID_SLOTS; n++) {
+    uintptr_t s = g_tc_invalid_slots[idx];
+    if (s == k)
+      return 1;
+    if (s == 0u)
+      return 0;
+    idx = (idx + 1u) & SJ_TC_INVALID_MASK;
+  }
+  return 0;
+}
+
+static void sj_tc_invalid_add(const void *chunk)
+{
+  uintptr_t k = (uintptr_t)chunk;
+  uint32_t idx, n, tomb = SJ_TC_INVALID_SLOTS;
+  if (k <= 1u || g_tc_invalid_all)
+    return;
+  idx = sj_tc_invalid_hash(k);
+  for (n = 0u; n < SJ_TC_INVALID_SLOTS; n++) {
+    uintptr_t s = g_tc_invalid_slots[idx];
+    if (s == k)
+      return;
+    if (s == 1u) {
+      if (tomb == SJ_TC_INVALID_SLOTS)
+        tomb = idx;
+    } else if (s == 0u) {
+      if (g_tc_invalid_cnt >= (SJ_TC_INVALID_SLOTS * 3u) / 4u) {
+        g_tc_invalid_all = 1u;
+        return;
+      }
+      if (tomb != SJ_TC_INVALID_SLOTS)
+        g_tc_invalid_slots[tomb] = k;
+      else
+        g_tc_invalid_slots[idx] = k;
+      g_tc_invalid_cnt++;
+      return;
+    }
+    idx = (idx + 1u) & SJ_TC_INVALID_MASK;
+  }
+  g_tc_invalid_all = 1u;
+}
+
+static void sj_tc_invalid_remove(const void *chunk)
+{
+  uintptr_t k = (uintptr_t)chunk;
+  uint32_t idx, n;
+  if (k <= 1u || g_tc_invalid_all || g_tc_invalid_cnt == 0u)
+    return;
+  idx = sj_tc_invalid_hash(k);
+  for (n = 0u; n < SJ_TC_INVALID_SLOTS; n++) {
+    uintptr_t s = g_tc_invalid_slots[idx];
+    if (s == k) {
+      g_tc_invalid_slots[idx] = 1u;
+      g_tc_invalid_cnt--;
+      if (g_tc_invalid_cnt == 0u)
+        memset(g_tc_invalid_slots, 0, sizeof(g_tc_invalid_slots));
+      return;
+    }
+    if (s == 0u)
+      return;
+    idx = (idx + 1u) & SJ_TC_INVALID_MASK;
+  }
+}
+
 static int sj_tilechunk_serialize_hook(void *chunk, void *sp)
 {
   typedef void (*bs_write_bits_fn)(void *bs, const void *in,
@@ -1563,6 +1782,7 @@ static int sj_tilechunk_serialize_hook(void *chunk, void *sp)
   uint16_t *cached = *(uint16_t **)(c + 0x1b8);
   uint8_t *sp_last = *(uint8_t **)(s + 0x120);
   uint8_t *chunk_last = c + 0x50;
+  int cache_valid = 1;
 
   if (!grid || !cached)
     return g_orig_tilechunk_serialize(chunk, sp);
@@ -1574,6 +1794,11 @@ static int sj_tilechunk_serialize_hook(void *chunk, void *sp)
   if (!tiles || w <= 0 || h <= 0 || grid_w <= 0)
     return g_orig_tilechunk_serialize(chunk, sp);
 
+  if (__builtin_expect(g_tc_invalid_cnt != 0u || g_tc_invalid_all != 0u, 0)) {
+    if (sj_tc_invalid_contains(chunk))
+      cache_valid = 0;
+  }
+
   int32_t cx = *(const int32_t *)(c + 0x19c);
   int32_t cy = *(const int32_t *)(c + 0x1a0);
   int64_t off = (int64_t)(cy * grid_w * h) + (int64_t)(cx * w);
@@ -1581,24 +1806,31 @@ static int sj_tilechunk_serialize_hook(void *chunk, void *sp)
   const uint16_t *dst = cached;
   size_t row_bytes = (size_t)w * sizeof(uint16_t);
   int32_t r;
-  int same = 1;
+  int same = cache_valid;
 
-  for (r = 0; r < h; r++) {
-    if (memcmp(dst, src, row_bytes) != 0) {
-      same = 0;
-      break;
+  if (same) {
+    for (r = 0; r < h; r++) {
+      if (memcmp(dst, src, row_bytes) != 0) {
+        same = 0;
+        break;
+      }
+      dst += w;
+      src += grid_w;
     }
-    dst += w;
-    src += grid_w;
   }
 
   if (!same) {
     int rc = g_orig_tilechunk_serialize(chunk, sp);
     /* Race guard: if SendConstruction (sp_last != chunk_last) serialized a
-       modified chunk before SerializeOnTick updated chunk+0x50, invalidate
-       cached[0] so the next SerializeOnTick still broadcasts the change. */
-    if (sp_last != chunk_last && *(const uint32_t *)chunk_last > 0)
-      cached[0] ^= 1u;
+       modified chunk before SerializeOnTick updated chunk+0x50, mark chunk's
+       cache out-of-band invalid so the next SerializeOnTick broadcasts cleanly
+       without mutating cached[0] or colliding with any uint16_t tile value. */
+    if (sp_last != chunk_last) {
+      if (*(const uint32_t *)chunk_last > 0u || !cache_valid)
+        sj_tc_invalid_add(chunk);
+    } else if (__builtin_expect(!cache_valid, 0)) {
+      sj_tc_invalid_remove(chunk);
+    }
     return rc;
   }
 
@@ -1609,10 +1841,16 @@ static int sj_tilechunk_serialize_hook(void *chunk, void *sp)
   if (cached_bits > 0) {
     const void *cached_data = *(const void *const *)(chunk_last + 0x10);
     if (cached_data) {
+#ifdef STARVEJIT_OPT_UNIT_TEST
+      bs_write_bits_fn wfn = g_ut_bs_write_bits
+          ? g_ut_bs_write_bits
+          : (bs_write_bits_fn)(g_opt_pie + DST_OFF_BS_WRITE_BITS);
+#else
+      bs_write_bits_fn wfn = (bs_write_bits_fn)(g_opt_pie + DST_OFF_BS_WRITE_BITS);
+#endif
       *(uint32_t *)(s + 0x134) = 3u;
       *(uint32_t *)(s + 0x13c) = 0u;
-      ((bs_write_bits_fn)(g_opt_pie + DST_OFF_BS_WRITE_BITS))(
-          sp, cached_data, cached_bits, 0);
+      wfn(sp, cached_data, cached_bits, 0);
       return 0; /* RM3SR_BROADCAST_IDENTICALLY */
     }
   }

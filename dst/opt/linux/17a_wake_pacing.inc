@@ -745,6 +745,40 @@ static const GCtab  *g_es_g_tab = NULL;
 static const GCstr  *g_es_on_sleep_str = NULL;
 static int           g_es_on_sleep_ref = LUA_NOREF;
 
+static int sj_es_class_fields_nil_lua(lua_State *L, int es_idx)
+{
+  static const int k_cls_nil_ids[6] = {
+    SJ_WKK_EV_LISTENERS, SJ_WKK_SG, SJ_WKK_BRAIN,
+    SJ_WKK_BRAINFN, SJ_WKK_BRAIN_DIS, SJ_WKK_EMITTER
+  };
+  int i;
+  for (i = 0; i < 6; i++) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[k_cls_nil_ids[i]]);
+    lua_rawget(L, es_idx);
+    if (!lua_isnil(L, -1)) {
+      lua_pop(L, 1);
+      return 0;
+    }
+    lua_pop(L, 1);
+  }
+  return 1;
+}
+
+static inline int sj_es_class_fields_nil_gctab(const GCtab *es)
+{
+  static const int k_cls_nil_ids[6] = {
+    SJ_WKK_EV_LISTENERS, SJ_WKK_SG, SJ_WKK_BRAIN,
+    SJ_WKK_BRAINFN, SJ_WKK_BRAIN_DIS, SJ_WKK_EMITTER
+  };
+  int i;
+  for (i = 0; i < 6; i++) {
+    cTValue *v = sj_lj_tab_getstr_fast(es, g_wk_key_gstrs[k_cls_nil_ids[i]]);
+    if (v && !tvisnil(v))
+      return 0;
+  }
+  return 1;
+}
+
 static int sj_verify_stock_entity_sleep(lua_State *L)
 {
   int top = lua_gettop(L);
@@ -815,6 +849,9 @@ static int sj_verify_stock_entity_sleep(lua_State *L)
   if (!lua_isnil(L, -1))
     goto done;
   lua_pop(L, 1);
+
+  if (!sj_es_class_fields_nil_lua(L, es_idx))
+    goto done;
 
   lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_PUSH_EV]);
   lua_rawget(L, es_idx);
@@ -904,6 +941,7 @@ static int sj_try_skip_on_entity_sleep(const uint8_t *sim, uint32_t guid)
             if (v_idx && tvistab(v_idx) && tabV(v_idx) == es &&
                 (!v_ni || tvisnil(v_ni)) &&
                 (!v_os || tvisnil(v_os)) &&
+                sj_es_class_fields_nil_gctab(es) &&
                 v_pe && tvisfunc(v_pe) && (const void *)funcV(v_pe) == g_es_stock_push_ev_fn &&
                 v_pi && tvisfunc(v_pi) && (const void *)funcV(v_pi) == g_es_stock_push_ev_int_fn &&
                 v_db && tvisfunc(v_db) && (const void *)funcV(v_db) == g_es_stock_disable_brain_fn) {
@@ -1146,12 +1184,15 @@ static int sj_verify_stock_entity_wake(lua_State *L)
   g_ew_stock_es_mt = lua_topointer(L, es_idx);
   lua_pop(L, 1);
 
-  /* Verify EntityScript itself does not define a class-level OnEntityWake. */
+  /* Verify EntityScript itself does not define a class-level OnEntityWake or data fields. */
   lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_ON_WAKE]);
   lua_rawget(L, es_idx);
   if (!lua_isnil(L, -1))
     goto done;
   lua_pop(L, 1);
+
+  if (!sj_es_class_fields_nil_lua(L, es_idx))
+    goto done;
 
   lua_rawgeti(L, LUA_REGISTRYINDEX, g_wk_key_refs[SJ_WKK_PUSH_EV]);
   lua_rawget(L, es_idx);

@@ -664,6 +664,36 @@ SJ_SRV_API int sj_srv_ut_call_find_entities_fast(void *sim_proxy, lua_State *L)
 {
   return sj_srv_sim_find_entities_impl(sim_proxy, L, 0);
 }
+
+SJ_SRV_API void sj_srv_ut_setup_luna_sim_spawn_prefab(void *tag_ptr,
+                                                      const void *reg_ptr,
+                                                      void *fn_sim_call_lua,
+                                                      void *fn_get_by_guid,
+                                                      void *fn_ent_on_spawned,
+                                                      void *fn_nm_reference,
+                                                      void *g_netmgr_slot,
+                                                      lua_CFunction fallback_orig,
+                                                      int enable_ok)
+{
+  memset(&g_srv_luna[SJ_WIN64_LUNA_SIM], 0, sizeof(g_srv_luna[SJ_WIN64_LUNA_SIM]));
+  g_srv_luna[SJ_WIN64_LUNA_SIM].class_name = "Sim";
+  g_srv_luna[SJ_WIN64_LUNA_SIM].tag_rva    = (uintptr_t)tag_ptr;
+  g_srv_luna[SJ_WIN64_LUNA_SIM].orig_thunk = fallback_orig;
+  g_srv_luna_fast.sim_spawn_prefab = (uintptr_t)reg_ptr;
+  g_srv_ut_mock_rvas.direct.fn_sim_call_lua   = (uintptr_t)fn_sim_call_lua;
+  g_srv_ut_mock_rvas.core.entmgr_get_by_guid  = (uintptr_t)fn_get_by_guid;
+  g_srv_ut_mock_rvas.direct.fn_ent_on_spawned = (uintptr_t)fn_ent_on_spawned;
+  g_srv_ut_mock_rvas.direct.fn_nm_reference   = (uintptr_t)fn_nm_reference;
+  g_srv_ut_mock_rvas.g_netmgr                 = (uintptr_t)g_netmgr_slot;
+  g_srv_rvas = &g_srv_ut_mock_rvas;
+  g_srv_base = 0;
+  g_srv_spawn_prefab_ok = enable_ok;
+}
+
+SJ_SRV_API int sj_srv_ut_luna_thunk_sim(lua_State *L)
+{
+  return sj_srv_luna_thunk_dispatch(L, SJ_WIN64_LUNA_SIM);
+}
 #endif /* STARVEJIT_WIN64_SRV_UNIT_TEST */
 
 void sj_dst_opt_win64_server_init(uintptr_t exe_base, uint32_t timestamp,

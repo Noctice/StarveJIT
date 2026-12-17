@@ -2459,6 +2459,489 @@ static void test_round5_dst_engine_linux(void)
   lua_close(L);
 }
 
+/* Round-6 Complete Non-VM Audit Regression Tests (Linux DST):
+**   [DST-R6-P0-1], [Codex-a2b-P0-01], [DST-R6-P1-2], and 4 Round-6 Shards. */
+typedef struct R6DbvtNode {
+  float mins[4], maxs[4];
+  struct R6DbvtNode *parent, *child0, *child1;
+} R6DbvtNode;
+typedef struct R6DbvtPair { const R6DbvtNode *a, *b; } R6DbvtPair;
+
+extern size_t sj_bt_expand_dbvt_frontier(R6DbvtPair cur_q[512], size_t n_cur, size_t target);
+extern void   sj_opt_ut_r6_run_wall_update(void **ents, size_t n_ents, int emwu_fast, int evfast_sg,
+                                           void (*mock_push_ev)(void *, const char *, uint32_t));
+extern SjEntNetCache *sj_opt_ut_r6_ent_cache_get(void *ent, int create);
+extern void   sj_opt_ut_r6_ent_cache_remove(void *ent);
+extern int    sj_opt_ut_r6_verify_stock_push_event(lua_State *L, const uint8_t *sim, int *out_sg_brain_ok);
+extern int    sj_opt_ut_r6_test_ev_ptr_release_clear(const uint8_t *sim, const char *ep, uint32_t elen);
+extern int    sj_opt_ut_r6_call_tilechunk_serialize(void *chunk, void *sp, int (*orig_fn)(void *, void *),
+                                                    void (*bs_write_fn)(void *, const void *, uint32_t, uint8_t));
+extern uint32_t sj_opt_ut_r6_tc_invalid_count(void);
+extern void   sj_opt_ut_r6_nv_hash_store_probe(const GCstr *gs, uint32_t *out_h);
+extern int    sj_opt_ut_r6_nv_hash_cache_is_zero(void);
+
+typedef struct R6BoundedAlloc { size_t used, cap; int fail_countdown; } R6BoundedAlloc;
+
+static void *r6_bounded_alloc_fn(void *ud, void *ptr, size_t osize, size_t nsize)
+{
+  R6BoundedAlloc *a = (R6BoundedAlloc *)ud;
+  size_t old_sz = ptr ? osize : 0u;
+  void *np;
+  if (nsize == 0u) {
+    a->used = (a->used >= old_sz) ? (a->used - old_sz) : 0u;
+    free(ptr);
+    return NULL;
+  }
+  if (a->fail_countdown > 0 && --a->fail_countdown == 0) return NULL;
+  if (nsize > old_sz && a->used + (nsize - old_sz) > a->cap) return NULL;
+  np = realloc(ptr, nsize);
+  if (!np) return NULL;
+  a->used = a->used - old_sz + nsize;
+  return np;
+}
+
+typedef struct R6RbNode {
+  uint32_t color, pad0;
+  struct R6RbNode *parent, *left, *right;
+  uint32_t key, pad1;
+  uint8_t *val;
+} R6RbNode;
+
+static void r6_init_1nv_ent(uint8_t *ent, R6RbNode *nd, uint8_t *nv,
+                            void *sim, uint32_t guid, const char *ev_name)
+{
+  size_t slen = ev_name ? strlen(ev_name) : 0u;
+  R6RbNode *hdr = (R6RbNode *)(ent + 0x180);
+  memset(ent, 0, 0x240); memset(nd, 0, sizeof(*nd)); memset(nv, 0, 0x40);
+  *(uint32_t *)(ent + 0x08) = guid;
+  *(void **)(ent + 0xc8) = sim;
+  *(uint64_t *)(ent + 0x1a0) = 1ULL;
+  ent[0x1a9] = 0x02u;
+  nv[0x08] = 0x03u;
+  *(const char **)(nv + 0x10) = ev_name;
+  *(uint64_t *)(nv + 0x18) = (uint64_t)slen;
+  *(void **)(nv + 0x30) = ent;
+  nd->parent = hdr; nd->val = nv;
+  hdr->parent = nd; hdr->left = nd; hdr->right = nd;
+}
+
+static lua_State *g_r6_L = NULL;
+static int        g_r6_fired_cnt = 0, g_r6_mutate_mode = 0;
+static uint32_t   g_r6_fired_guids[32];
+static char       g_r6_fired_names[32][64];
+
+static void r6_mock_push_ev(void *sim, const char *name, uint32_t guid)
+{
+  (void)sim;
+  if (g_r6_fired_cnt < 32) {
+    g_r6_fired_guids[g_r6_fired_cnt] = guid;
+    snprintf(g_r6_fired_names[g_r6_fired_cnt], 64, "%s", name ? name : "");
+    g_r6_fired_cnt++;
+  }
+  if (g_r6_mutate_mode == 1 && guid == 6100u && g_r6_L) {
+    (void)luaL_dostring(g_r6_L,
+      "local ne = {}; for k = 1, 200 do ne[70000 + k] = true end\n"
+      "for k, v in pairs(Ents) do ne[k] = v end\n"
+      "ne[6105].event_listeners = { r6_newly_listened = { [ne[6105]] = { function() end } } }\n"
+      "Ents = ne\n");
+  } else if (g_r6_mutate_mode == 2 && guid == 6100u && g_r6_L) {
+    (void)luaL_dostring(g_r6_L, "EntityScript.PushEvent = function(self, ev) end\n");
+  }
+}
+
+static int g_r6_tc_orig_calls = 0, g_r6_tc_bs_writes = 0;
+static uint32_t g_r6_tc_last_bits = 0u;
+
+static int r6_mock_tc_orig_serialize(void *chunk, void *sp)
+{
+  uint8_t *c = (uint8_t *)chunk, *s = (uint8_t *)sp;
+  uint8_t *grid = *(uint8_t **)(c + 0x1a8), *sp_last = *(uint8_t **)(s + 0x120);
+  uint16_t *cached = *(uint16_t **)(c + 0x1b8);
+  const uint16_t *tiles = *(const uint16_t *const *)(grid + 0x18);
+  int32_t r, w = *(const int32_t *)(grid + 0x08), h = *(const int32_t *)(grid + 0x0c);
+  int32_t grid_w = *(const int32_t *)(grid + 0x10);
+  g_r6_tc_orig_calls++;
+  for (r = 0; r < h; r++)
+    memcpy(cached + r * w, tiles + r * grid_w, (size_t)w * sizeof(uint16_t));
+  if (sp_last == c + 0x50) *(uint32_t *)(c + 0x50) = 32u;
+  return 0;
+}
+
+static void r6_mock_bs_write_bits(void *bs, const void *in, uint32_t nbits, uint8_t ra)
+{
+  (void)bs; (void)in; (void)ra;
+  g_r6_tc_bs_writes++; g_r6_tc_last_bits = nbits;
+}
+
+static void r6_collect_dbvt_leaf_pairs(const R6DbvtNode *a, const R6DbvtNode *b,
+                                       uint8_t seen[32][32], int *dups)
+{
+  if (a == b) {
+    if (a->child1) {
+      r6_collect_dbvt_leaf_pairs(a->child0, a->child0, seen, dups);
+      r6_collect_dbvt_leaf_pairs(a->child1, a->child1, seen, dups);
+      r6_collect_dbvt_leaf_pairs(a->child0, a->child1, seen, dups);
+    }
+    return;
+  }
+  if (a->child1) {
+    if (b->child1) {
+      r6_collect_dbvt_leaf_pairs(a->child0, b->child0, seen, dups);
+      r6_collect_dbvt_leaf_pairs(a->child1, b->child0, seen, dups);
+      r6_collect_dbvt_leaf_pairs(a->child0, b->child1, seen, dups);
+      r6_collect_dbvt_leaf_pairs(a->child1, b->child1, seen, dups);
+    } else {
+      r6_collect_dbvt_leaf_pairs(a->child0, b, seen, dups);
+      r6_collect_dbvt_leaf_pairs(a->child1, b, seen, dups);
+    }
+  } else if (b->child1) {
+    r6_collect_dbvt_leaf_pairs(a, b->child0, seen, dups);
+    r6_collect_dbvt_leaf_pairs(a, b->child1, seen, dups);
+  } else {
+    uintptr_t ia = (uintptr_t)a->child0 - 1u, ib = (uintptr_t)b->child0 - 1u;
+    if (ia < 32u && ib < 32u) {
+      if (seen[ia][ib]) (*dups)++;
+      seen[ia][ib] = 1u;
+    }
+  }
+}
+
+static void test_round6_dst_audit_linux(void)
+{
+  R6BoundedAlloc actx = { 0u, 8u * 1024u * 1024u, 0 }; /* 8 MiB <= 16 MiB */
+  lua_State *L = lua_newstate(r6_bounded_alloc_fn, &actx);
+  uint8_t sim[0x240];
+  int push_ref, sg_br_ok = 0;
+
+  CHECK(L != NULL, "R6: lua_newstate with <=16 MiB bounded allocator succeeded");
+  if (!L) return;
+  luaL_openlibs(L);
+  g_r6_L = L;
+
+  CHECK(r2_load_chunk_named(L,
+      "Ents = {}\nfunction PushEntityEvent(guid, ev, data) end\n"
+      "function OnEntityWake(guid) end\nfunction OnEntitySleep(guid) end\n",
+      "@scripts/mainfunctions.lua"), "R6: load stock mainfunctions.lua");
+  CHECK(r2_load_chunk_named(L,
+      "EntityScript = {}; EntityScript.__index = EntityScript\n"
+      "setmetatable(EntityScript, { __call = function() end })\n"
+      "function EntityScript:PushEvent(ev, data) end\n"
+      "function EntityScript:PushEvent_Internal(ev, data) end\n"
+      "function EntityScript:_EnableBrain_Internal() end\n"
+      "function EntityScript:_DisableBrain_Internal() end\n"
+      "function EntityScript:IsInLimbo() return false end\n",
+      "@scripts/entityscript.lua"), "R6: load stock entityscript.lua");
+  CHECK(r2_load_chunk_named(L,
+      "StateGraphInstance = {}; StateGraphInstance.__index = StateGraphInstance\n"
+      "function StateGraphInstance:IsListeningForEvent(ev) return false end\n",
+      "@scripts/stategraph.lua"), "R6: load stock stategraph.lua");
+  CHECK(r2_load_chunk_named(L,
+      "Brain = {}; Brain.__index = Brain\nfunction Brain:PushEvent(ev, data) end\n",
+      "@scripts/brain.lua"), "R6: load stock brain.lua");
+
+  lua_getglobal(L, "PushEntityEvent");
+  push_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  memset(sim, 0, sizeof(sim));
+  *(lua_State **)(sim + 0xd8) = L;
+  *(int *)(sim + 0x200) = push_ref;
+
+  /* [DST-R6-P1-2(a)] OOM mid-interning in cold sj_ev_keys_ensure (no pcall frame on L!) */
+  {
+    size_t saved_cap = actx.cap;
+    actx.cap = actx.used;
+    CHECK(sj_opt_ut_r6_verify_stock_push_event(L, sim, &sg_br_ok) == 0,
+          "R6-P1-2(a): cold sj_ev_keys_ensure catches OOM cleanly via lua_cpcall (0 lua_atpanic)");
+    actx.cap = saved_cap;
+  }
+  CHECK(sj_opt_ut_r6_verify_stock_push_event(L, sim, &sg_br_ok) == 1 && sg_br_ok == 1,
+        "R6-P1-2(a): sj_ev_keys_ensure resumes & succeeds after OOM clears");
+
+  /* [DST-R6-P1-2(b)] strict.lua _G.__index throwing error on undeclared globals */
+  CHECK(luaL_dostring(L,
+      "R6_SAVED_SGI = StateGraphInstance; StateGraphInstance = nil\n"
+      "R6_SAVED_BR = Brain; Brain = nil\n"
+      "setmetatable(_G, { __index = function(t, k) error('strict undeclared: '..tostring(k)) end })\n") == 0,
+      "R6-P1-2(b): install strict.lua throwing _G.__index");
+  CHECK(sj_opt_ut_r6_verify_stock_push_event(L, sim, &sg_br_ok) == 1 && sg_br_ok == 0,
+        "R6-P1-2(b): verify_stock_push_event uses rawget (0 _G.__index throws under strict.lua)");
+  CHECK(luaL_dostring(L,
+      "setmetatable(_G, nil); StateGraphInstance = R6_SAVED_SGI; Brain = R6_SAVED_BR\n"
+      "R6_SAVED_SGI = nil; R6_SAVED_BR = nil\n") == 0, "R6-P1-2(b): restore SGI/Brain");
+  CHECK(sj_opt_ut_r6_verify_stock_push_event(L, sim, &sg_br_ok) == 1 && sg_br_ok == 1,
+        "R6-P1-2(b): sg_brain_ok recovers to 1");
+
+  /* [DST-R6-P1-2(c)] setfenv(PushEntityEvent), EntityScript.__newindex & class-level fields */
+  CHECK(luaL_dostring(L, "setfenv(PushEntityEvent, { Ents = {} })") == 0, "R6: setfenv PushEntityEvent");
+  CHECK(sj_opt_ut_r6_verify_stock_push_event(L, sim, &sg_br_ok) == 0,
+        "R6-P1-2(c): rejects setfenv(PushEntityEvent, custom_env)");
+  CHECK(luaL_dostring(L, "setfenv(PushEntityEvent, _G); EntityScript.__newindex = function() end") == 0,
+        "R6: restore env & set ES.__newindex");
+  CHECK(sj_opt_ut_r6_verify_stock_push_event(L, sim, &sg_br_ok) == 0,
+        "R6-P1-2(c): rejects non-nil EntityScript.__newindex");
+  CHECK(luaL_dostring(L, "EntityScript.__newindex = nil; EntityScript.event_listeners = {}") == 0,
+        "R6: set ES.event_listeners");
+  CHECK(sj_opt_ut_r6_verify_stock_push_event(L, sim, &sg_br_ok) == 0,
+        "R6-P1-2(c): rejects class-level EntityScript.event_listeners");
+  CHECK(luaL_dostring(L, "EntityScript.event_listeners = nil") == 0, "R6: clear ES.event_listeners");
+  CHECK(sj_opt_ut_r6_verify_stock_push_event(L, sim, &sg_br_ok) == 1,
+        "R6-P1-2(c): verify_stock_push_event recovers when EntityScript restored");
+
+  /* [Codex-a2b-P0-01] sj_ev_batch_release zeroes ev_ptr_k & ev_ptr_v */
+  {
+    const char *unint_ev = "__r6_release_clear_uninterned_probe__";
+    CHECK(sj_opt_ut_r6_test_ev_ptr_release_clear(sim, unint_ev, (uint32_t)strlen(unint_ev)) == 1,
+          "Codex-a2b-P0-01: sj_ev_batch_release clears ev_ptr_k and ev_ptr_v completely");
+    CHECK(starvejit_find_interned_str_pin(L, unint_ev, strlen(unint_ev)) == NULL,
+          "R6-P0-1: absent-sentinel lookup did NOT intern unint_ev in G(L)->str.tab");
+  }
+
+  /* [DST-R6-P0-1] + [DST-R6-P1-2(d)] Batched WallUpdate (count>=4) & count<4 */
+  {
+    uint8_t ents_mem[8][0x240], nvs[8][0x40];
+    R6RbNode nodes[8];
+    void *ptrs[8];
+    const char *ev_unint_a = "__r6_wall_uninterned_alpha__";
+    const char *ev_unint_b = "__r6_wall_uninterned_beta__";
+    int i, top0;
+
+    CHECK(luaL_dostring(L,
+        "R6_SUB_ES = setmetatable({ PushEvent = function(self, ev) end }, { __index = EntityScript })\n"
+        "R6_SUB_ES.__index = R6_SUB_ES\n"
+        "R6_SG_PLAIN = setmetatable({ currentstate = { events = {} }, sg = { events = {} } }, StateGraphInstance)\n"
+        "R6_SG_BAD_CS = setmetatable({ currentstate = { events = setmetatable({}, { __index = function() return true end }) }, sg = { events = {} } }, StateGraphInstance)\n"
+        "R6_BR_PLAIN = setmetatable({ events = {} }, Brain)\n"
+        "Ents = {\n"
+        "  [6000] = setmetatable({}, EntityScript),\n"
+        "  [6001] = setmetatable({ event_listeners = { r6_other_interned = { fn = true } } }, EntityScript),\n"
+        "  [6002] = setmetatable({ sg = R6_SG_PLAIN, brain = R6_BR_PLAIN, event_listeners = {} }, EntityScript),\n"
+        "  [6003] = setmetatable({ event_listeners = { r6_interned_listened = { fn = true } } }, EntityScript),\n"
+        "  [6004] = setmetatable({}, R6_SUB_ES),\n"
+        "  [6005] = setmetatable({ sg = R6_SG_BAD_CS }, EntityScript),\n"
+        "}\n") == 0, "R6-P0-1: setup 6 test entities in Ents");
+
+    r6_init_1nv_ent(ents_mem[0], &nodes[0], nvs[0], sim, 6000u, ev_unint_a);
+    r6_init_1nv_ent(ents_mem[1], &nodes[1], nvs[1], sim, 6001u, ev_unint_a);
+    r6_init_1nv_ent(ents_mem[2], &nodes[2], nvs[2], sim, 6002u, ev_unint_b);
+    r6_init_1nv_ent(ents_mem[3], &nodes[3], nvs[3], sim, 6003u, "r6_interned_listened");
+    r6_init_1nv_ent(ents_mem[4], &nodes[4], nvs[4], sim, 6004u, "r6_other_interned");
+    r6_init_1nv_ent(ents_mem[5], &nodes[5], nvs[5], sim, 6005u, ev_unint_b);
+    for (i = 0; i < 6; i++) {
+      sj_ent_cache_on_set(sj_opt_ut_r6_ent_cache_get(ents_mem[i], 1), nvs[i]);
+      ptrs[i] = ents_mem[i];
+    }
+
+    r5_arm_hair_trigger_gc(L, 0);
+    g_r6_fired_cnt = 0; top0 = lua_gettop(L);
+    nvs[3][0x08] = 0x03u;
+    *(const char **)(nvs[3] + 0x10) = ev_unint_b;
+    *(uint64_t *)(nvs[3] + 0x18) = strlen(ev_unint_b);
+    sj_opt_ut_r6_run_wall_update(ptrs, 4u, 1, 1, r6_mock_push_ev);
+    CHECK(g_r4_gc_ran == 0 && g_r6_fired_cnt == 0 && lua_gettop(L) == top0,
+          "R6-P0-1: batched Pass-2 WallUpdate executes ZERO lj_gc_check/__gc and restores stack top");
+    CHECK(starvejit_find_interned_str_pin(L, ev_unint_a, strlen(ev_unint_a)) == NULL &&
+          starvejit_find_interned_str_pin(L, ev_unint_b, strlen(ev_unint_b)) == NULL,
+          "R6-P0-1: Pass-2 never interns unlistened NetVar event names");
+    r4_disarm_gc(L);
+
+    *(const char **)(nvs[3] + 0x10) = "r6_interned_listened";
+    *(uint64_t *)(nvs[3] + 0x18) = strlen("r6_interned_listened");
+    for (i = 0; i < 6; i++) {
+      nvs[i][0x08] = 0x03u;
+      sj_ent_cache_on_set(sj_opt_ut_r6_ent_cache_get(ents_mem[i], 1), nvs[i]);
+    }
+    g_r6_fired_cnt = 0;
+    sj_opt_ut_r6_run_wall_update(ptrs, 6u, 1, 1, r6_mock_push_ev);
+    CHECK(g_r6_fired_cnt == 3 && g_r6_fired_guids[0] == 6003u &&
+          g_r6_fired_guids[1] == 6004u && g_r6_fired_guids[2] == 6005u,
+          "R6-P1-2: skips 6000..6002, fires listened 6003, custom-MT 6004, and custom-cs.events-MT 6005");
+
+    for (i = 1; i <= 4; i += 3) {
+      nvs[i][0x08] = 0x03u;
+      sj_ent_cache_on_set(sj_opt_ut_r6_ent_cache_get(ents_mem[i], 1), nvs[i]);
+    }
+    {
+      void *pair2[2] = { ents_mem[1], ents_mem[4] };
+      g_r6_fired_cnt = 0;
+      sj_opt_ut_r6_run_wall_update(pair2, 2u, 1, 1, r6_mock_push_ev);
+      CHECK(g_r6_fired_cnt == 1 && g_r6_fired_guids[0] == 6004u,
+            "R6-P1-2: count<4 sj_emwu_filter_inst_gctab_fast skips 6001 & fires custom-MT 6004");
+    }
+    nvs[0][0x08] = 0x03u;
+    sj_ent_cache_on_set(sj_opt_ut_r6_ent_cache_get(ents_mem[0], 1), nvs[0]);
+    CHECK(luaL_dostring(L, "setmetatable(Ents, { __index = function() return nil end })") == 0,
+          "R6: install metatable on Ents");
+    g_r6_fired_cnt = 0;
+    sj_opt_ut_r6_run_wall_update(ptrs, 1u, 1, 1, r6_mock_push_ev);
+    CHECK(g_r6_fired_cnt == 1 && g_r6_fired_guids[0] == 6000u,
+          "R6-P1-2: non-NULL Ents->metatable disables skip and dispatches stock PushEntityEvent");
+    CHECK(luaL_dostring(L, "setmetatable(Ents, nil)") == 0, "R6: clear Ents metatable");
+    for (i = 0; i < 6; i++) sj_opt_ut_r6_ent_cache_remove(ents_mem[i]);
+
+    /* Pass-2 release_gen mid-batch Ents rehash + new listener + mid-batch PushEvent hook */
+    CHECK(luaL_dostring(L,
+        "Ents = {}; for k = 0, 7 do Ents[6100 + k] = setmetatable({}, EntityScript) end\n"
+        "Ents[6100].event_listeners = { r6_fire_0 = { fn = true } }\n") == 0,
+        "R6-P0-1: setup 8 entities 6100..6107 for release_gen mid-batch mutation");
+    for (i = 0; i < 8; i++) {
+      r6_init_1nv_ent(ents_mem[i], &nodes[i], nvs[i], sim, (uint32_t)(6100 + i),
+                      (i == 0) ? "r6_fire_0" : "r6_newly_listened");
+      sj_ent_cache_on_set(sj_opt_ut_r6_ent_cache_get(ents_mem[i], 1), nvs[i]);
+      ptrs[i] = ents_mem[i];
+    }
+    g_r6_fired_cnt = 0; g_r6_mutate_mode = 1;
+    sj_opt_ut_r6_run_wall_update(ptrs, 8u, 1, 1, r6_mock_push_ev);
+    g_r6_mutate_mode = 0;
+    CHECK(g_r6_fired_cnt == 2 && g_r6_fired_guids[0] == 6100u && g_r6_fired_guids[1] == 6105u,
+          "R6-P0-1: Pass-2 release_gen refreshes rehashed Ents & sees newly added listener on 6105");
+
+    for (i = 0; i < 8; i++) {
+      nvs[i][0x08] = 0x03u;
+      sj_ent_cache_on_set(sj_opt_ut_r6_ent_cache_get(ents_mem[i], 1), nvs[i]);
+    }
+    g_r6_fired_cnt = 0; g_r6_mutate_mode = 2;
+    sj_opt_ut_r6_run_wall_update(ptrs, 8u, 1, 1, r6_mock_push_ev);
+    g_r6_mutate_mode = 0;
+    CHECK(g_r6_fired_cnt == 8,
+          "R6-P0-1: Pass-2 release_gen re-verifies PushEvent and fires all remaining entities on mid-batch hook");
+    for (i = 0; i < 8; i++) sj_opt_ut_r6_ent_cache_remove(ents_mem[i]);
+  }
+
+  /* 2. [Shard Fix 1] 17a_wake_pacing.inc: EntityScript nil class-level fields */
+  {
+    static const char *const k_es_cls_fields[6] = {
+      "event_listeners", "sg", "brain", "brainfn", "_braindisabled", "emitter"
+    };
+    int f, ew_v = 0, ew_rc = 0, es_v = 0, es_rc = 0;
+    CHECK(r2_load_chunk_named(L, "function EntityScript:PushEvent(ev, data) end\n",
+          "@scripts/entityscript.lua"), "R6: restore stock EntityScript:PushEvent");
+    CHECK(luaL_dostring(L,
+          "Ents[6200] = setmetatable({ sleepstatepending = true, components = {} }, EntityScript)\n") == 0,
+          "R6: create clean wake/sleep entity 6200");
+    CHECK(sj_opt_ut_try_skip_on_entity_wake(sim, 6200u, 1, &ew_v, &ew_rc) == 1 &&
+          sj_opt_ut_try_skip_on_entity_sleep(sim, 6200u, 0, &es_v, &es_rc) == 1,
+          "R6-Shard1: baseline wake & sleep skip succeed on clean EntityScript");
+    for (f = 0; f < 6; f++) {
+      char buf[128];
+      snprintf(buf, sizeof(buf), "EntityScript.%s = {}", k_es_cls_fields[f]);
+      CHECK(luaL_dostring(L, buf) == 0, "R6-Shard1: set class-level field on EntityScript");
+      ew_v = 1; ew_rc = 1;
+      CHECK(sj_opt_ut_try_skip_on_entity_wake(sim, 6200u, 1, &ew_v, &ew_rc) == 0 &&
+            sj_opt_ut_try_skip_on_entity_sleep(sim, 6200u, 0, NULL, NULL) == 0,
+            "R6-Shard1: wake & out-of-batch sleep reject non-nil class-level EntityScript field");
+      snprintf(buf, sizeof(buf), "EntityScript.%s = nil", k_es_cls_fields[f]);
+      CHECK(luaL_dostring(L, buf) == 0, "R6-Shard1: clear class-level field on EntityScript");
+      sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+    }
+    ew_v = 0; ew_rc = 0;
+    CHECK(sj_opt_ut_try_skip_on_entity_wake(sim, 6200u, 1, &ew_v, &ew_rc) == 1 &&
+          sj_opt_ut_try_skip_on_entity_sleep(sim, 6200u, 0, NULL, NULL) == 1,
+          "R6-Shard1: wake & sleep skip recover when class-level fields cleared");
+  }
+
+  /* 3. [Shard Fix 2] 08_netvar_rbtree_and_events.inc: mark_all_dirty sets layout_dirty = 1 */
+  {
+    uint8_t ent_m[0x240], nv_m[0x40];
+    R6RbNode nd_m;
+    SjEntNetCache c_m;
+    memset(&c_m, 0, sizeof(c_m));
+    r6_init_1nv_ent(ent_m, &nd_m, nv_m, sim, 6300u, "r6_dirty_ev");
+    nv_m[0x08] = 0u;
+    CHECK(sj_ent_cache_rebuild(ent_m, &c_m) == 1 && c_m.layout_dirty == 0,
+          "R6-Shard2: sj_ent_cache_rebuild establishes clean layout");
+    sj_ent_cache_on_mark_all_dirty(&c_m);
+    CHECK(c_m.layout_dirty == 1 && c_m.has_unknown_dirty == 1 && c_m.ev_dirty_overflow == 1,
+          "R6-Shard2: sj_ent_cache_on_mark_all_dirty sets layout_dirty=1 alongside has_unknown_dirty=1");
+    sj_ent_cache_clear_ev_dirty(&c_m);
+    nv_m[0x08] = 0x03u;
+    sj_ent_cache_on_set(&c_m, nv_m);
+    CHECK(c_m.ev_dirty_cnt == 1u && sj_ent_cache_has_pending_events(&c_m, 1ULL, 1) == 1,
+          "R6-Shard2: subsequent indexed NetVar write agrees with sj_ent_cache_has_pending_events");
+    sj_ent_cache_free_vars(&c_m);
+  }
+
+  /* 4. [Shard Fix 3] 09_netvar_dispatch_tiles.inc: out-of-band tilechunk construction invalidation */
+  {
+    uint8_t chunk[0x200], sp_tick[0x160], sp_cons[0x160], grid[0x30], dummy_bs[8];
+    uint16_t live_tiles[4] = { 10u, 20u, 30u, 40u }, cached_tiles[4] = { 10u, 20u, 30u, 40u };
+    memset(chunk, 0, sizeof(chunk)); memset(sp_tick, 0, sizeof(sp_tick));
+    memset(sp_cons, 0, sizeof(sp_cons)); memset(grid, 0, sizeof(grid));
+    memset(dummy_bs, 0xAB, sizeof(dummy_bs));
+    *(int32_t *)(grid + 0x08) = 2; *(int32_t *)(grid + 0x0c) = 2; *(int32_t *)(grid + 0x10) = 2;
+    *(uint16_t **)(grid + 0x18) = live_tiles;
+    *(uint8_t **)(chunk + 0x1a8) = grid; *(uint16_t **)(chunk + 0x1b8) = cached_tiles;
+    *(uint32_t *)(chunk + 0x50) = 32u; *(void **)(chunk + 0x60) = dummy_bs;
+    *(uint8_t **)(sp_tick + 0x120) = chunk + 0x50;
+    *(uint8_t **)(sp_cons + 0x120) = sp_cons + 0x40;
+
+    live_tiles[0] = 14u;
+    g_r6_tc_orig_calls = 0; g_r6_tc_bs_writes = 0;
+    CHECK(sj_opt_ut_r6_call_tilechunk_serialize(chunk, sp_cons,
+              r6_mock_tc_orig_serialize, r6_mock_bs_write_bits) == 0 &&
+          g_r6_tc_orig_calls == 1 && cached_tiles[0] == 14u && sj_opt_ut_r6_tc_invalid_count() == 1u,
+          "R6-Shard3: SendConstruction marks chunk out-of-band invalid without mutating cached[0]");
+    live_tiles[0] = 15u; /* 14 ^ 1 exact XOR-1 collision! */
+    *(uint32_t *)(sp_tick + 0x50) = 0u;
+    CHECK(sj_opt_ut_r6_call_tilechunk_serialize(chunk, sp_tick,
+              r6_mock_tc_orig_serialize, r6_mock_bs_write_bits) == 0 &&
+          g_r6_tc_orig_calls == 2 && cached_tiles[0] == 15u && sj_opt_ut_r6_tc_invalid_count() == 0u,
+          "R6-Shard3: SerializeOnTick broadcasts XOR-1 tile collision and clears out-of-band invalid flag");
+    CHECK(sj_opt_ut_r6_call_tilechunk_serialize(chunk, sp_tick,
+              r6_mock_tc_orig_serialize, r6_mock_bs_write_bits) == 5 && g_r6_tc_orig_calls == 2,
+          "R6-Shard3: unchanged SerializeOnTick returns RM3SR_DO_NOT_SERIALIZE (5)");
+  }
+
+  /* 5. [Shard Fix 4] 19b_bullet_mt_broadphase.inc: 512-item frontier cap preserves all subtrees */
+  {
+    R6DbvtNode treeA[64], treeB[64];
+    R6DbvtPair q[512];
+    uint8_t seen[32][32];
+    int idx, r, c, covered = 0, dups = 0;
+    size_t n_out = 0, k;
+    memset(treeA, 0, sizeof(treeA)); memset(treeB, 0, sizeof(treeB));
+    for (idx = 1; idx <= 63; idx++) {
+      treeA[idx].maxs[0] = 9.0f; treeA[idx].maxs[1] = 9.0f; treeA[idx].maxs[2] = 9.0f;
+      treeB[idx] = treeA[idx];
+      if (idx < 32) {
+        treeA[idx].child0 = &treeA[idx * 2]; treeA[idx].child1 = &treeA[idx * 2 + 1];
+        treeB[idx].child0 = &treeB[idx * 2]; treeB[idx].child1 = &treeB[idx * 2 + 1];
+      } else {
+        treeA[idx].child0 = (R6DbvtNode *)(uintptr_t)(idx - 31);
+        treeB[idx].child0 = (R6DbvtNode *)(uintptr_t)(idx - 31);
+      }
+    }
+    for (r = 0; r < 16 && n_out < 200u; r++)
+      for (c = 0; c < 16 && n_out < 200u; c++) {
+        q[n_out].a = &treeA[16 + r]; q[n_out].b = &treeB[16 + c]; n_out++;
+      }
+    n_out = sj_bt_expand_dbvt_frontier(q, 200u, 256u);
+    CHECK(n_out > 200u && n_out <= 512u, "R6-Shard4: frontier expansion stays within <=512 cap");
+    memset(seen, 0, sizeof(seen));
+    for (k = 0; k < n_out; k++) r6_collect_dbvt_leaf_pairs(q[k].a, q[k].b, seen, &dups);
+    for (r = 0; r < 32; r++)
+      for (c = 0; c < 32; c++)
+        if (seen[r][c]) covered++;
+    CHECK(covered == 800 && dups == 0,
+          "R6-Shard4: 100% of 800 leaf pairs preserved across 512-cap boundary (0 dropped, 0 dups)");
+  }
+
+  /* 6. [P2 Hygiene] g_nv_str_hash_cache zeroed on sj_dst_opt_on_lua_close */
+  {
+    uint32_t h = 0u;
+    lua_pushliteral(L, "r6_nv_hash_probe_key");
+    sj_opt_ut_r6_nv_hash_store_probe(strV(L->top - 1), &h);
+    lua_pop(L, 1);
+    CHECK(h != 0u && sj_opt_ut_r6_nv_hash_cache_is_zero() == 0,
+          "R6-ABA: g_nv_str_hash_cache populated before lua_close");
+    sj_dst_opt_on_lua_close(L);
+    CHECK(sj_opt_ut_r6_nv_hash_cache_is_zero() == 1,
+          "R6-ABA: sj_dst_opt_on_lua_close zeroes g_nv_str_hash_cache completely");
+  }
+
+  lua_close(L);
+  g_r6_L = NULL;
+  CHECK(actx.used == 0u, "R6: bounded <=16 MiB lua_Alloc freed 100% of VM bytes on lua_close");
+}
+
 int main(void)
 {
   test_retire_phys_waker_linux();
@@ -2473,6 +2956,7 @@ int main(void)
   test_round3_dst_engine_linux();
   test_round4_dst_engine_linux();
   test_round5_dst_engine_linux();
+  test_round6_dst_audit_linux();
   if (g_fail) {
     fprintf(stderr, "FAILED: %d assertion(s)\n", g_fail);
     return 1;

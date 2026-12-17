@@ -151,6 +151,7 @@ static int sj_srv_sim_spawn_prefab_luna(void *sim_proxy, lua_State *L)
   typedef void *(*em_get_guid_fn)(void *em, uint32_t guid);
   typedef void (*ent_on_spawn_fn)(void *ent);
   typedef void (*nm_ref_fn)(void *nm, void *netcomp);
+  typedef uint8_t (*sim_call_lua_fn)(void *sim, int nargs, int nresults);
   uint8_t *sim, *sim_state;
   TValue *base, *top;
   int nargs, k, tail_nil = 1, state_val;
@@ -210,7 +211,7 @@ static int sj_srv_sim_spawn_prefab_luna(void *sim_proxy, lua_State *L)
       lua_remove(L, 3);
       lua_pushcfunction(L, sj_srv_sim_rethrow_lua_err);
       lua_insert(L, -2);
-      (void)lua_pcall(L, 1, 0, 0);
+      (void)((sim_call_lua_fn)(g_srv_base + g_srv_rvas->direct.fn_sim_call_lua))(sim, 1, 0);
       L->top = L->base;
       setnilV(L->base);
       L->top = L->base + 1;

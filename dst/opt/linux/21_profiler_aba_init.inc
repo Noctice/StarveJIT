@@ -915,6 +915,126 @@ SJ_OPT_API int sj_opt_ut_r5_try_skip_ew_in_shared_batch(const uint8_t *sim,
   g_opt_empu_v4 = saved_v4;
   return rc;
 }
+
+SJ_OPT_API void sj_opt_ut_r6_run_wall_update(void **ents, size_t n_ents,
+                                             int emwu_fast, int evfast_sg,
+                                             void (*mock_push_ev)(void *, const char *, uint32_t))
+{
+  uint8_t fake_nm[0x300];
+  int saved_skip = g_opt_event_wake_skip;
+  int saved_fast = g_opt_emwu_fast;
+  int saved_sg   = g_opt_netvar_evfast_sg;
+  int saved_wfast = g_opt_net_wall_fast;
+  size_t i;
+
+  memset(fake_nm, 0, sizeof(fake_nm));
+  fake_nm[0x2d1] = 1u;
+  for (i = 0; i < n_ents; i++) {
+    if (ents[i]) {
+      SjEntNetCache *c = sj_ent_cache_get(ents[i], 0);
+      if (c)
+        c->in_wall_queue = 1u;
+    }
+  }
+  g_ut_dirty_nv_beg = ents;
+  g_ut_dirty_nv_end = ents + n_ents;
+  g_ut_nm_ptr = fake_nm;
+  g_ut_sim_push_ev = mock_push_ev;
+  g_opt_event_wake_skip = 1;
+  g_opt_emwu_fast = emwu_fast;
+  g_opt_netvar_evfast_sg = evfast_sg;
+  g_opt_net_wall_fast = 1;
+  sj_net_comp_wall_update_hook();
+  g_opt_event_wake_skip = saved_skip;
+  g_opt_emwu_fast = saved_fast;
+  g_opt_netvar_evfast_sg = saved_sg;
+  g_opt_net_wall_fast = saved_wfast;
+  g_ut_dirty_nv_beg = NULL;
+  g_ut_dirty_nv_end = NULL;
+  g_ut_nm_ptr = NULL;
+  g_ut_sim_push_ev = NULL;
+}
+
+SJ_OPT_API SjEntNetCache *sj_opt_ut_r6_ent_cache_get(void *ent, int create)
+{
+  return sj_ent_cache_get(ent, create);
+}
+
+SJ_OPT_API void sj_opt_ut_r6_ent_cache_remove(void *ent)
+{
+  sj_ent_cache_remove(ent);
+}
+
+SJ_OPT_API int sj_opt_ut_r6_verify_stock_push_event(lua_State *L, const uint8_t *sim,
+                                                    int *out_sg_brain_ok)
+{
+  return sj_verify_stock_push_event(L, sim, out_sg_brain_ok);
+}
+
+SJ_OPT_API int sj_opt_ut_r6_test_ev_ptr_release_clear(const uint8_t *sim,
+                                                      const char *ep,
+                                                      uint32_t elen)
+{
+  SjEvBatchCtx b;
+  int saved_skip = g_opt_event_wake_skip;
+  int ok = 0, k;
+  memset(&b, 0, sizeof(b));
+  g_opt_event_wake_skip = 1;
+  if (sj_ev_batch_ensure(&b, sim)) {
+    const GCstr *gs = sj_emwu_resolve_ev_ptr_r29(&b, ep, elen);
+    int had_slot = 0;
+    for (k = 0; k < 16; k++) {
+      if (b.ev_ptr_k[k] == ep && b.ev_ptr_v[k] == gs && gs != NULL)
+        had_slot = 1;
+    }
+    sj_ev_batch_release(&b);
+    if (had_slot) {
+      ok = 1;
+      for (k = 0; k < 16; k++) {
+        if (b.ev_ptr_k[k] != NULL || b.ev_ptr_v[k] != NULL)
+          ok = 0;
+      }
+    }
+  }
+  g_opt_event_wake_skip = saved_skip;
+  return ok;
+}
+
+SJ_OPT_API int sj_opt_ut_r6_call_tilechunk_serialize(
+    void *chunk, void *sp,
+    int (*orig_fn)(void *, void *),
+    void (*bs_write_fn)(void *, const void *, uint32_t, uint8_t))
+{
+  int rc;
+  tc_serialize_fn saved_orig = g_orig_tilechunk_serialize;
+  g_orig_tilechunk_serialize = orig_fn;
+  g_ut_bs_write_bits = bs_write_fn;
+  rc = sj_tilechunk_serialize_hook(chunk, sp);
+  g_orig_tilechunk_serialize = saved_orig;
+  g_ut_bs_write_bits = NULL;
+  return rc;
+}
+
+SJ_OPT_API uint32_t sj_opt_ut_r6_tc_invalid_count(void)
+{
+  return g_tc_invalid_cnt;
+}
+
+SJ_OPT_API void sj_opt_ut_r6_nv_hash_store_probe(const GCstr *gs, uint32_t *out_h)
+{
+  *out_h = sj_nv_hash_gcstr_fast(gs);
+}
+
+SJ_OPT_API int sj_opt_ut_r6_nv_hash_cache_is_zero(void)
+{
+  size_t k;
+  const uint8_t *p = (const uint8_t *)g_nv_str_hash_cache;
+  for (k = 0; k < sizeof(g_nv_str_hash_cache); k++) {
+    if (p[k] != 0u)
+      return 0;
+  }
+  return 1;
+}
 #endif
 #endif
 
@@ -930,22 +1050,10 @@ void sj_dst_opt_on_lua_close(struct lua_State *L)
   memset(g_gcstr_hash_cache_r34, 0, sizeof(g_gcstr_hash_cache_r34));
   sj_rm3_preser_on_rm_reset_r34();
   /* 1. Event-skip & event-name ref caches */
-  g_ev_stock_L = NULL;
-  g_ev_stock_push_ent_fn = NULL;
-  g_ev_stock_push_ev_fn = NULL;
-  g_ev_stock_push_ev_int_fn = NULL;
-  g_ev_stock_sg_mt = NULL;
-  g_ev_stock_sg_islist_fn = NULL;
-  g_ev_stock_brain_mt = NULL;
-  g_ev_stock_brain_push_fn = NULL;
-  g_ev_keys_ready = 0;
-  for (i = 0; i < SJ_EVK_COUNT; i++) {
-    g_ev_key_refs[i] = LUA_NOREF;
 #ifdef STARVEJIT_HAS_ENTITY_SKIP_PROBES
-    g_ev_key_gstrs[i] = NULL;
+  sj_ev_reset_stock_state();
+  g_ev_keys_inited = 0;
 #endif
-  }
-  sj_ev_name_refs_reset(NULL);
 
   /* 2. Direct-Bridge caches (tag-add cache + PhysicsWake RO cache) */
 #ifdef STARVEJIT_HAS_DIRECT_CFUNC
@@ -1003,7 +1111,9 @@ void sj_dst_opt_on_lua_close(struct lua_State *L)
   memset(&g_fe_tag_tab_cache, 0, sizeof(g_fe_tag_tab_cache));
   memset(&g_fe_tag_tab_ht64, 0, sizeof(g_fe_tag_tab_ht64));
   memset(g_fe_str_hash_cache, 0, sizeof(g_fe_str_hash_cache));
+  memset(g_nv_str_hash_cache, 0, sizeof(g_nv_str_hash_cache));
   memset(g_fe_tag_hash_cache, 0, sizeof(g_fe_tag_hash_cache));
+  sj_tc_invalid_clear_all();
   sj_fe_cell_snap_clear_r31(1);
   sj_preflush_buf_reset_global_r31();
   g_sh_rb_hint_sh_r31 = NULL;
@@ -1071,6 +1181,12 @@ void sj_dst_opt_on_lua_close(struct lua_State *L)
   g_ce_mt_ref = LUA_NOREF;
   g_ce_ent_str_ref = LUA_NOREF;
 #else
+  memset(g_nv_str_hash_cache, 0, sizeof(g_nv_str_hash_cache));
+  sj_tc_invalid_clear_all();
+#ifdef STARVEJIT_HAS_ENTITY_SKIP_PROBES
+  sj_ev_reset_stock_state();
+  g_ev_keys_inited = 0;
+#endif
 #ifdef STARVEJIT_HAS_TABLE_HELPERS
   sj_pw_reset_state();
   g_flush_ents_L = NULL;

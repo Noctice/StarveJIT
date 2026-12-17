@@ -1351,3 +1351,209 @@ static void test_round3_dst_engine_win64(void)
   }
 }
 
+/* =========================================================================
+** Round-6 DST Audit Regression Tests (Win64 Unified Engine):
+**   [DST-R6-P1-1] SimProxy:SpawnPrefab Zero-Stack-Shift Luna Error Propagation
+**   via g_srv_rvas->direct.fn_sim_call_lua (cSimulation::CallLuaFunction).
+** ========================================================================= */
+extern void sj_srv_ut_setup_luna_sim_spawn_prefab(void *tag_ptr,
+                                                  const void *reg_ptr,
+                                                  void *fn_sim_call_lua,
+                                                  void *fn_get_by_guid,
+                                                  void *fn_ent_on_spawned,
+                                                  void *fn_nm_reference,
+                                                  void *g_netmgr_slot,
+                                                  lua_CFunction fallback_orig,
+                                                  int enable_ok);
+extern int  sj_srv_ut_luna_thunk_sim(lua_State *L);
+
+static lua_State *g_r6_srv_L = NULL;
+static uint8_t   *g_r6_srv_ent_ptr = NULL;
+static uint32_t   g_r6_srv_expect_guid = 0u;
+static int        g_r6_srv_on_spawned_cnt = 0;
+static int        g_r6_srv_nm_ref_cnt = 0;
+static int        g_r6_srv_sim_call_cnt = 0;
+static int        g_r6_srv_sim_last_rc = 0;
+static int        g_r6_srv_fallback_cnt = 0;
+static char       g_r6_srv_sim_err_buf[512];
+
+static void *r6_mock_get_by_guid(void *em, uint32_t guid)
+{
+  (void)em;
+  return (guid == g_r6_srv_expect_guid) ? g_r6_srv_ent_ptr : NULL;
+}
+
+static void r6_mock_ent_on_spawned(void *ent)
+{
+  if (ent == g_r6_srv_ent_ptr)
+    g_r6_srv_on_spawned_cnt++;
+}
+
+static void r6_mock_nm_reference(void *nm, void *nc)
+{
+  if (nm && nc)
+    g_r6_srv_nm_ref_cnt++;
+}
+
+static uint8_t r6_mock_sim_call_lua(void *sim, int nargs, int nresults)
+{
+  lua_State *L = *(lua_State *const *)((const uint8_t *)sim + 0xb0);
+  int rc;
+  g_r6_srv_sim_call_cnt++;
+  rc = lua_pcall(L, nargs, nresults, 0);
+  g_r6_srv_sim_last_rc = rc;
+  if (rc != 0) {
+    const char *msg = lua_tostring(L, -1);
+    snprintf(g_r6_srv_sim_err_buf, sizeof(g_r6_srv_sim_err_buf), "%s",
+             msg ? msg : "(non-string)");
+    lua_pop(L, 1);
+    return 0;
+  }
+  return 1;
+}
+
+static int r6_mock_sim_mfunc_fallback(void *obj, lua_State *L)
+{
+  (void)obj;
+  g_r6_srv_fallback_cnt++;
+  lua_pushinteger(L, -777);
+  return 1;
+}
+
+static int r6_mock_sim_luna_fallback(lua_State *L)
+{
+  return r6_mock_sim_mfunc_fallback(NULL, L);
+}
+
+static void test_round6_dst_engine_win64(void)
+{
+  lua_State *L = luaL_newstate();
+  static int sim_tag = 0;
+  static W12LunaReg sim_spawn_reg;
+  uint8_t sim[0x200], sim_state[0x40], sim_proxy[0x10];
+  uint8_t em[0x40], ent[0x200], nc[0x80], nm[0x320];
+  void *nm_global_slot = nm;
+  int err_ref;
+  uint8_t *ud;
+
+  printf("\n--- Round-6 Win64 SimProxy:SpawnPrefab Error Propagation Tests ---\n");
+  CHECK(L != NULL, "R6 Win64: luaL_newstate succeeded");
+  if (!L)
+    return;
+  luaL_openlibs(L);
+  g_r6_srv_L = L;
+
+  sim_spawn_reg.name  = "SpawnPrefab";
+  sim_spawn_reg.mfunc = (void *)r6_mock_sim_mfunc_fallback;
+  sim_spawn_reg.pad   = NULL;
+
+  memset(sim, 0, sizeof(sim));
+  memset(sim_state, 0, sizeof(sim_state));
+  memset(sim_proxy, 0, sizeof(sim_proxy));
+  memset(em, 0, sizeof(em));
+  memset(ent, 0, sizeof(ent));
+  memset(nc, 0, sizeof(nc));
+  memset(nm, 0, sizeof(nm));
+
+  CHECK(luaL_dostring(L,
+      "function R6ErrHandler(e) return '[R6_TB] ' .. tostring(e) end\n"
+      "function SpawnPrefabFromSim(name)\n"
+      "  if name == 'broken_prefab' then error('boom_in_prefab_ctor') end\n"
+      "  return 777\n"
+      "end\n") == 0,
+      "R6 Win64: define err_ref handler and SpawnPrefabFromSim");
+  lua_getglobal(L, "R6ErrHandler");
+  err_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+
+  *(void **)sim_proxy = sim;
+  *(void **)(sim + 0x78) = em;
+  *(lua_State **)(sim + 0xb0) = L;
+  *(void **)(sim + 0xb8) = sim_state;
+  *(int32_t *)(sim + 0x1a4) = err_ref;
+  *(int32_t *)(sim_state + 0x20) = 1;
+  *(uint32_t *)(ent + 0x08) = 777u;
+  *(void **)(ent + 0x1d0) = nc;
+  nm[0x309] = 1u;
+  g_r6_srv_ent_ptr = ent;
+  g_r6_srv_expect_guid = 777u;
+
+  sj_srv_ut_setup_luna_sim_spawn_prefab(
+      &sim_tag, &sim_spawn_reg,
+      (void *)r6_mock_sim_call_lua,
+      (void *)r6_mock_get_by_guid,
+      (void *)r6_mock_ent_on_spawned,
+      (void *)r6_mock_nm_reference,
+      &nm_global_slot,
+      r6_mock_sim_luna_fallback,
+      1);
+
+  luaL_newmetatable(L, "Sim");
+  lua_pop(L, 1);
+
+  lua_pushlightuserdata(L, &sim_spawn_reg);
+  lua_pushcclosure(L, sj_srv_ut_luna_thunk_sim, 1);
+  lua_setglobal(L, "r6_spawn_prefab");
+
+  ud = (uint8_t *)lua_newuserdata(L, 0x18u);
+  memset(ud, 0, 0x18u);
+  *(void **)(ud + 0x00) = sim_proxy;
+  *(void **)(ud + 0x08) = &sim_tag;
+  luaL_getmetatable(L, "Sim");
+  lua_setmetatable(L, -2);
+  lua_setglobal(L, "r6_sim_ud");
+
+  /* 1. Fast path success: 0 calls to fn_sim_call_lua, returns GUID 777 */
+  g_r6_srv_on_spawned_cnt = 0;
+  g_r6_srv_nm_ref_cnt = 0;
+  g_r6_srv_sim_call_cnt = 0;
+  g_r6_srv_fallback_cnt = 0;
+  lua_getglobal(L, "r6_spawn_prefab");
+  lua_getglobal(L, "r6_sim_ud");
+  lua_pushliteral(L, "wilson");
+  lua_call(L, 2, 1);
+  CHECK(lua_gettop(L) == 1 && lua_isnumber(L, -1) &&
+        (int)lua_tonumber(L, -1) == 777 &&
+        g_r6_srv_on_spawned_cnt == 1 && g_r6_srv_nm_ref_cnt == 1 &&
+        g_r6_srv_sim_call_cnt == 0 && g_r6_srv_fallback_cnt == 0,
+        "R6-P1-1(1): SimProxy:SpawnPrefab('wilson') fast path returns GUID 777 with 0 CallLuaFunction overhead");
+  lua_pop(L, 1);
+
+  /* 2. Prefab runtime error: MUST invoke fn_sim_call_lua with formatted traceback & return nil */
+  g_r6_srv_sim_err_buf[0] = '\0';
+  g_r6_srv_sim_last_rc = 0;
+  lua_getglobal(L, "r6_spawn_prefab");
+  lua_getglobal(L, "r6_sim_ud");
+  lua_pushliteral(L, "broken_prefab");
+  lua_call(L, 2, 1);
+  CHECK(lua_gettop(L) == 1 && lua_isnil(L, -1) &&
+        g_r6_srv_sim_call_cnt == 1 &&
+        g_r6_srv_sim_last_rc == LUA_ERRRUN &&
+        strstr(g_r6_srv_sim_err_buf, "[R6_TB]") != NULL &&
+        strstr(g_r6_srv_sim_err_buf, "boom_in_prefab_ctor") != NULL,
+        "R6-P1-1(2): SimProxy:SpawnPrefab('broken_prefab') propagates formatted traceback to cSimulation::CallLuaFunction");
+  lua_pop(L, 1);
+
+  /* 3. Unverified g_srv_spawn_prefab_ok == 0 falls back cleanly to stock Luna thunk */
+  sj_srv_ut_setup_luna_sim_spawn_prefab(
+      &sim_tag, &sim_spawn_reg,
+      (void *)r6_mock_sim_call_lua,
+      (void *)r6_mock_get_by_guid,
+      (void *)r6_mock_ent_on_spawned,
+      (void *)r6_mock_nm_reference,
+      &nm_global_slot,
+      r6_mock_sim_luna_fallback,
+      0);
+  lua_getglobal(L, "r6_spawn_prefab");
+  lua_getglobal(L, "r6_sim_ud");
+  lua_pushliteral(L, "wilson");
+  lua_call(L, 2, 1);
+  CHECK(lua_gettop(L) == 1 && (int)lua_tointeger(L, -1) == -777 &&
+        g_r6_srv_fallback_cnt == 1,
+        "R6-P1-1(3): unverified fn_sim_call_lua (g_srv_spawn_prefab_ok=0) falls back to stock thunk");
+  lua_pop(L, 1);
+
+  sj_dst_opt_win64_server_on_lua_close(L);
+  lua_close(L);
+  g_r6_srv_L = NULL;
+}
+

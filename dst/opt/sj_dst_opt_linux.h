@@ -1683,6 +1683,11 @@ double sj_sim_realtime_ms_r34(int64_t ticks);
 void sj_pf_tile_index_pack_r34(int32_t tx, int32_t tz, double out[2]);
 int sj_klei_malloc_can_fast_r34(uint8_t track_flag);
 
+/* Round 36 / Round 6 DST Audit unit-test exports */
+int  sj_ent_cache_has_pending_events(const SjEntNetCache *c,
+                                     uint64_t node_count, int evfast_on);
+void sj_ent_cache_on_mark_all_dirty(SjEntNetCache *c);
+
 #endif /* STARVEJIT_OPT_UNIT_TEST */
 
 #endif /* SJ_DST_OPT_LINUX_H */

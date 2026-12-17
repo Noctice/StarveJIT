@@ -244,6 +244,30 @@ def test_vm_direct_reentry_c():
     print("  [PASS] STARVEJIT-31 VM Direct-Reentry, luaSJ_in_jit & vmevent deferred flush (static + dynamic, MJIT=1/0)")
 
 
+def test_vm_r6_audit_c():
+    src = os.path.join(ROOT, "tests", "c_api", "vm", "test_vm_r6_audit.c")
+    inc = os.path.join(ROOT, "vm", "src")
+    lib_a = os.path.join(ROOT, "lib", "libstarvejit.a")
+    lib_dir = os.path.join(ROOT, "lib")
+    with tempfile.TemporaryDirectory() as td:
+        bin_st = os.path.join(td, "test_vm_r6_audit_static")
+        run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{inc}", src, lib_a, "-lm", "-ldl", "-o", bin_st])
+        for mjit in ("1", "0"):
+            env = dict(os.environ, STARVEJIT_MJIT=mjit)
+            out = run([bin_st], env=env, timeout=60)
+            assert "VM_R6_AUDIT_OK" in out, f"Unexpected static output (MJIT={mjit}): {out!r}"
+        so_path = os.path.join(lib_dir, "libstarvejit.so")
+        if os.path.exists(so_path):
+            bin_dyn = os.path.join(td, "test_vm_r6_audit_dyn")
+            run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{inc}", src, f"-L{lib_dir}", "-lstarvejit",
+                 f"-Wl,-rpath,{lib_dir}", "-lm", "-ldl", "-o", bin_dyn])
+            for mjit in ("1", "0"):
+                env = dict(os.environ, STARVEJIT_MJIT=mjit)
+                out_dyn = run([bin_dyn], env=env, timeout=60)
+                assert "VM_R6_AUDIT_OK" in out_dyn, f"Unexpected dyn output (MJIT={mjit}): {out_dyn!r}"
+    print("  [PASS] Round-6 VM Audit (P0-1..3, P1-1..2) & DST VM Helpers suite (static + dynamic, MJIT=1/0)")
+
+
 def test_vm_table_paths():
     lib = os.path.join(ROOT, "lib", "libstarvejit.a")
     with tempfile.TemporaryDirectory() as td:
@@ -1033,6 +1057,7 @@ def main():
     if jit_compiled:
         test_recff_c()
         test_vm_direct_reentry_c()
+        test_vm_r6_audit_c()
         test_opt_trace_ir_c()
     else:
         print("  [SKIP] Stage B recff_c + VM direct-reentry (interpreter-only build: LUAJIT_DISABLE_JIT)")

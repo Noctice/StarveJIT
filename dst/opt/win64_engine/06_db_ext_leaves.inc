@@ -1868,6 +1868,10 @@ static int sj_srv_verify_direct_bridge(void)
   static const uint8_t sig_e_onsp[8]   = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x56, 0x48, 0x83};
   static const uint8_t sig_em_getg[8]  = {0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83};
   static const uint8_t sig_nm_ref[8]   = {0x48, 0x85, 0xd2, 0x74, 0x13, 0x48, 0x8b, 0x89};
+  static const uint8_t sig_sim_clua[16] = {
+    0x40, 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41,
+    0x55, 0x41, 0x56, 0x48, 0x81, 0xec, 0x30, 0x01
+  };
   static const uint8_t sig_m_tco[8]    = {0x4c, 0x8b, 0x89, 0xa0, 0x01, 0x00, 0x00, 0xf3};
   static const uint8_t sig_m_txy7[8]   = {0x48, 0x8b, 0x81, 0xa0, 0x01, 0x00, 0x00, 0xf3};
   /* Exact 14B prologue of cFollowerComponent::SetOffset (srv 0x0aa180 / cli 0x0b57f0),
@@ -1931,7 +1935,8 @@ static int sj_srv_verify_direct_bridge(void)
   if (sj_srv_verify_bytes(g_srv_rvas->direct.fn_ent_on_spawned, sig_e_onsp, 8, "Spawn::cEnt::OnSpawned") &&
       (g_srv_opt6_getent_hooked ||
        sj_srv_verify_bytes(g_srv_rvas->core.entmgr_get_by_guid, sig_em_getg, 8, "Spawn::cEM::GetByGUID")) &&
-      sj_srv_verify_bytes(g_srv_rvas->direct.fn_nm_reference, sig_nm_ref, 8, "Spawn::cNM::Reference")) {
+      sj_srv_verify_bytes(g_srv_rvas->direct.fn_nm_reference, sig_nm_ref, 8, "Spawn::cNM::Reference") &&
+      sj_srv_verify_bytes(g_srv_rvas->direct.fn_sim_call_lua, sig_sim_clua, sizeof(sig_sim_clua), "Spawn::cSim::CallLuaFn")) {
     g_srv_spawn_prefab_ok = 1;
   }
 #ifdef STARVEJIT_HAS_DIRECT_TAB_RET

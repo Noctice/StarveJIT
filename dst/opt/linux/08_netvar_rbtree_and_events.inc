@@ -337,7 +337,6 @@ static int32_t sj_dir_nv_ushortarray_set_local(void *nv, void *tab_ptr)
 }
 #endif
 
-#ifndef STARVEJIT_OPT_UNIT_TEST
 SJ_OPT_API uint32_t sj_string_hash_fast_len(const char *s, size_t len);
 static SjFeStrHashSlot g_nv_str_hash_cache[SJ_FE_STR_HASH_CACHE_SIZE];
 
@@ -350,6 +349,8 @@ static inline uint32_t sj_nv_hash_gcstr_fast(const GCstr *gs)
   sj_fe_str_hash_store(g_nv_str_hash_cache, gs, gs->hash, gs->len, h);
   return h;
 }
+
+#ifndef STARVEJIT_OPT_UNIT_TEST
 
 static inline void sj_nv_mark_dirty_r20(uint8_t *n)
 {
@@ -826,6 +827,15 @@ static void sj_ent_set_pristine_hook(void *ent)
   }
 }
 
+SJ_OPT_API void sj_ent_cache_on_mark_all_dirty(SjEntNetCache *c)
+{
+  if (!c)
+    return;
+  c->layout_dirty = 1;
+  c->has_unknown_dirty = 1;
+  c->ev_dirty_overflow = 1;
+}
+
 static void sj_ent_mark_all_dirty_hook(void *ent)
 {
   uint8_t *e = (uint8_t *)ent;
@@ -839,8 +849,7 @@ static void sj_ent_mark_all_dirty_hook(void *ent)
     e[0x1a9] |= 0x02u;
     SjEntNetCache *c = sj_ent_cache_get(e, 1);
     if (c) {
-      c->has_unknown_dirty = 1;
-      c->ev_dirty_overflow = 1;
+      sj_ent_cache_on_mark_all_dirty(c);
       if (*q_end - *q_beg > old_cnt) {
         void *pushed = *(*q_end - 1);
         *q_end = *q_beg + old_cnt;
@@ -1298,7 +1307,7 @@ SJ_OPT_API int sj_ev_verify_class_method_decide(int raw_is_nil,
 
 static int g_opt_netvar_evfast_sg = 1;
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
 enum {
   SJ_EVK_SG = 0,
   SJ_EVK_BRAIN,
@@ -1309,90 +1318,95 @@ enum {
   SJ_EVK_EVENTS,
   SJ_EVK_EVENT_LISTENERS,
   SJ_EVK_INDEX,
+  SJ_EVK_NEWINDEX,
+  SJ_EVK_ENTITYSCRIPT,
+  SJ_EVK_STATEGRAPH_INST,
+  SJ_EVK_BRAIN_CLS,
+  SJ_EVK_ENTS,
   SJ_EVK_COUNT
 };
 
-static lua_State  *g_ev_stock_L = NULL;
-static const void *g_ev_stock_push_ent_fn = NULL;
-static const void *g_ev_stock_push_ev_fn = NULL;
-static const void *g_ev_stock_push_ev_int_fn = NULL;
-static const void *g_ev_stock_sg_mt = NULL;
-static const void *g_ev_stock_sg_islist_fn = NULL;
-static const void *g_ev_stock_brain_mt = NULL;
-static const void *g_ev_stock_brain_push_fn = NULL;
-static int         g_ev_key_refs[SJ_EVK_COUNT];
-static int         g_ev_keys_ready = 0;
+static lua_State    *g_ev_stock_L = NULL;
+static global_State *g_ev_stock_g = NULL;
+static const void   *g_ev_stock_push_ent_fn = NULL;
+static const void   *g_ev_stock_push_ev_fn = NULL;
+static const void   *g_ev_stock_push_ev_int_fn = NULL;
+static const void   *g_ev_stock_es_mt = NULL;
+static const void   *g_ev_stock_sg_mt = NULL;
+static const void   *g_ev_stock_sg_islist_fn = NULL;
+static const void   *g_ev_stock_brain_mt = NULL;
+static const void   *g_ev_stock_brain_push_fn = NULL;
+static int           g_ev_key_refs[SJ_EVK_COUNT];
+static const GCstr  *g_ev_key_gstrs[SJ_EVK_COUNT];
+static int           g_ev_keys_ready = 0;
+static int           g_ev_keys_inited = 0;
 
-/* Opt 47C: 16-entry cached (cstr -> luaL_ref) table for hot event names
-   (e.g. "actioncomponentsdirty") eliminating repeated lua_pushstring interning. */
-#define SJ_EV_NAME_CACHE_SLOTS 16u
-typedef struct SjEvNameRefSlot {
-  uint32_t hash;
-  int      ref;
-  char     name[64];
-} SjEvNameRefSlot;
-
-static SjEvNameRefSlot g_ev_name_refs[SJ_EV_NAME_CACHE_SLOTS];
-static lua_State      *g_ev_name_refs_L = NULL;
-
-static void sj_ev_name_refs_reset(lua_State *L)
+static void sj_ev_reset_stock_state(void)
 {
-  size_t i;
-  g_ev_name_refs_L = L;
-  for (i = 0; i < SJ_EV_NAME_CACHE_SLOTS; i++) {
-    g_ev_name_refs[i].hash = 0;
-    g_ev_name_refs[i].ref = LUA_NOREF;
-    g_ev_name_refs[i].name[0] = '\0';
+  int i;
+  g_ev_stock_L = NULL;
+  g_ev_stock_g = NULL;
+  g_ev_stock_push_ent_fn = NULL;
+  g_ev_stock_push_ev_fn = NULL;
+  g_ev_stock_push_ev_int_fn = NULL;
+  g_ev_stock_es_mt = NULL;
+  g_ev_stock_sg_mt = NULL;
+  g_ev_stock_sg_islist_fn = NULL;
+  g_ev_stock_brain_mt = NULL;
+  g_ev_stock_brain_push_fn = NULL;
+  g_ev_keys_ready = 0;
+  for (i = 0; i < SJ_EVK_COUNT; i++) {
+    g_ev_key_refs[i] = LUA_NOREF;
+    g_ev_key_gstrs[i] = NULL;
   }
+  g_ev_keys_inited = 1;
 }
 
-static void sj_ev_push_event_name(lua_State *L, const char *ev_name)
-{
-  size_t len = strlen(ev_name);
-  uint32_t h;
-  SjEvNameRefSlot *sl;
-
-  if (len >= sizeof(sl->name)) {
-    lua_pushlstring(L, ev_name, len);
-    return;
-  }
-  if (L != g_ev_name_refs_L)
-    sj_ev_name_refs_reset(L);
-  h = sj_string_hash_fast_len(ev_name, len);
-  sl = &g_ev_name_refs[h & (SJ_EV_NAME_CACHE_SLOTS - 1u)];
-  if (sl->ref != LUA_NOREF && sl->hash == h &&
-      memcmp(sl->name, ev_name, len + 1u) == 0) {
-    lua_rawgeti(L, LUA_REGISTRYINDEX, sl->ref);
-    return;
-  }
-  if (sl->ref != LUA_NOREF)
-    luaL_unref(L, LUA_REGISTRYINDEX, sl->ref);
-  lua_pushlstring(L, ev_name, len);
-  lua_pushvalue(L, -1);
-  sl->ref = luaL_ref(L, LUA_REGISTRYINDEX);
-  sl->hash = h;
-  memcpy(sl->name, ev_name, len + 1u);
-}
-
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
-static const GCstr *g_ev_key_gstrs[SJ_EVK_COUNT];
-#endif
-
-static void sj_ev_keys_ensure(lua_State *L)
+static int sj_ev_keys_ensure_cp(lua_State *L)
 {
   static const char *const k_names[SJ_EVK_COUNT] = {
     "sg", "brain", "PushEvent", "PushEvent_Internal", "IsListeningForEvent",
-    "currentstate", "events", "event_listeners", "__index"
+    "currentstate", "events", "event_listeners", "__index", "__newindex",
+    "EntityScript", "StateGraphInstance", "Brain", "Ents"
   };
   int i;
-  if (g_ev_keys_ready)
-    return;
+  if (!lua_checkstack(L, 4))
+    return 0;
   for (i = 0; i < SJ_EVK_COUNT; i++) {
-    lua_pushstring(L, k_names[i]);
-    g_ev_key_gstrs[i] = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
-    g_ev_key_refs[i] = luaL_ref(L, LUA_REGISTRYINDEX);
+    if (g_ev_key_refs[i] == LUA_NOREF || g_ev_key_gstrs[i] == NULL) {
+      const GCstr *gs;
+      int ref;
+      lua_pushstring(L, k_names[i]);
+      gs = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
+      ref = luaL_ref(L, LUA_REGISTRYINDEX);
+      if (!gs || ref == LUA_NOREF)
+        return 0;
+      if (g_ev_key_refs[i] != LUA_NOREF)
+        luaL_unref(L, LUA_REGISTRYINDEX, g_ev_key_refs[i]);
+      g_ev_key_gstrs[i] = gs;
+      g_ev_key_refs[i] = ref;
+    }
   }
   g_ev_keys_ready = 1;
+  return 0;
+}
+
+static int sj_ev_keys_ensure(lua_State *L)
+{
+  if (!L)
+    return 0;
+  if (!g_ev_keys_inited || G(L) != g_ev_stock_g) {
+    sj_ev_reset_stock_state();
+    g_ev_stock_L = L;
+    g_ev_stock_g = G(L);
+  }
+  if (g_ev_keys_ready)
+    return 1;
+  if (lua_cpcall(L, sj_ev_keys_ensure_cp, NULL) != 0) {
+    lua_pop(L, 1);
+    return 0;
+  }
+  return g_ev_keys_ready;
 }
 
 static inline void sj_ev_push_key(lua_State *L, int key_id)
@@ -1405,75 +1419,167 @@ static int sj_verify_stock_push_event(lua_State *L, const uint8_t *sim,
 {
   int top = lua_gettop(L);
   int push_ref = *(const int *)(sim + 0x200);
+  int es_idx;
   int ok = 0;
   int sg_brain_ok = 0;
 
   if (out_sg_brain_ok) *out_sg_brain_ok = 0;
 
-  if (L != g_ev_stock_L) {
-    int i;
+  if (G(L) != g_ev_stock_g || L != g_ev_stock_L) {
+    if (G(L) != g_ev_stock_g) {
+      sj_ev_reset_stock_state();
+      g_ev_stock_g = G(L);
+    }
     g_ev_stock_L = L;
     g_ev_stock_push_ent_fn = NULL;
     g_ev_stock_push_ev_fn = NULL;
     g_ev_stock_push_ev_int_fn = NULL;
+    g_ev_stock_es_mt = NULL;
     g_ev_stock_sg_mt = NULL;
     g_ev_stock_sg_islist_fn = NULL;
     g_ev_stock_brain_mt = NULL;
     g_ev_stock_brain_push_fn = NULL;
-    g_ev_keys_ready = 0;
-    for (i = 0; i < SJ_EVK_COUNT; i++)
-      g_ev_key_refs[i] = LUA_NOREF;
-    sj_ev_name_refs_reset(L);
   }
 
-  lua_rawgeti(L, LUA_REGISTRYINDEX, push_ref);
-  if (!sj_verify_fn_source(L, -1, "scripts/mainfunctions.lua", &g_ev_stock_push_ent_fn))
+  if (!sj_ev_keys_ensure(L) || !lua_checkstack(L, 8))
     goto done;
 
-  lua_getfield(L, LUA_GLOBALSINDEX, "EntityScript");
+  lua_rawgeti(L, LUA_REGISTRYINDEX, push_ref);
+  if (!lua_isfunction(L, -1) ||
+      tabref(funcV(L->top - 1)->c.env) != tabref(L->env) ||
+      !sj_verify_fn_source(L, -1, "scripts/mainfunctions.lua", &g_ev_stock_push_ent_fn))
+    goto done;
+
+  sj_ev_push_key(L, SJ_EVK_ENTITYSCRIPT);
+  lua_rawget(L, LUA_GLOBALSINDEX);
   if (!lua_istable(L, -1))
     goto done;
+  es_idx = lua_gettop(L);
 
-  lua_getfield(L, -1, "PushEvent");
+  /* Verify rawget(EntityScript, "__index") == EntityScript, no parent MT __index,
+     rawget(EntityScript, "__newindex") == nil, and nil class-level data fields. */
+  sj_ev_push_key(L, SJ_EVK_INDEX);
+  lua_rawget(L, es_idx);
+  if (!lua_rawequal(L, -1, es_idx))
+    goto done;
+  lua_pop(L, 1);
+
+  if (lua_getmetatable(L, es_idx)) {
+    sj_ev_push_key(L, SJ_EVK_INDEX);
+    lua_rawget(L, -2);
+    if (!lua_isnil(L, -1))
+      goto done;
+    lua_pop(L, 2);
+  }
+
+  sj_ev_push_key(L, SJ_EVK_NEWINDEX);
+  lua_rawget(L, es_idx);
+  if (!lua_isnil(L, -1))
+    goto done;
+  lua_pop(L, 1);
+
+  sj_ev_push_key(L, SJ_EVK_EVENT_LISTENERS);
+  lua_rawget(L, es_idx);
+  if (!lua_isnil(L, -1))
+    goto done;
+  lua_pop(L, 1);
+
+  sj_ev_push_key(L, SJ_EVK_SG);
+  lua_rawget(L, es_idx);
+  if (!lua_isnil(L, -1))
+    goto done;
+  lua_pop(L, 1);
+
+  sj_ev_push_key(L, SJ_EVK_BRAIN);
+  lua_rawget(L, es_idx);
+  if (!lua_isnil(L, -1))
+    goto done;
+  lua_pop(L, 1);
+
+  sj_ev_push_key(L, SJ_EVK_PUSH_EVENT);
+  lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ev_stock_push_ev_fn))
     goto done;
+  lua_pop(L, 1);
 
-  lua_getfield(L, -2, "PushEvent_Internal");
+  sj_ev_push_key(L, SJ_EVK_PUSH_EVENT_INT);
+  lua_rawget(L, es_idx);
   if (!sj_verify_fn_source(L, -1, "scripts/entityscript.lua", &g_ev_stock_push_ev_int_fn))
     goto done;
+  lua_pop(L, 1);
 
+  g_ev_stock_es_mt = lua_topointer(L, es_idx);
   ok = 1;
 
   /* Opt 37 + Opt 43: Also verify StateGraphInstance:IsListeningForEvent &
-     Brain:PushEvent are stock so entities with .sg / .brain (including all
-     Class(Brain, ...) shallow-copy subclasses) safely skip unhandled events. */
+     Brain:PushEvent are stock (strict.lua-safe rawget only). */
   if (g_opt_netvar_evfast_sg) {
     int sg_ok = 0, br_ok = 0;
-    sj_ev_keys_ensure(L);
 
-    lua_getfield(L, LUA_GLOBALSINDEX, "StateGraphInstance");
+    sj_ev_push_key(L, SJ_EVK_STATEGRAPH_INST);
+    lua_rawget(L, LUA_GLOBALSINDEX);
     if (lua_istable(L, -1)) {
-      const void *sg_mt = lua_topointer(L, -1);
-      sj_ev_push_key(L, SJ_EVK_IS_LISTENING);
-      lua_rawget(L, -2);
-      if (sj_verify_fn_source(L, -1, "scripts/stategraph.lua", &g_ev_stock_sg_islist_fn)) {
-        g_ev_stock_sg_mt = sg_mt;
-        sg_ok = 1;
-      }
+      int sgi_idx = lua_gettop(L);
+      const void *sg_mt = lua_topointer(L, sgi_idx);
+      int sgi_clean = 1;
+      sj_ev_push_key(L, SJ_EVK_INDEX);
+      lua_rawget(L, sgi_idx);
+      if (!lua_rawequal(L, -1, sgi_idx))
+        sgi_clean = 0;
       lua_pop(L, 1);
+      if (sgi_clean && lua_getmetatable(L, sgi_idx)) {
+        sj_ev_push_key(L, SJ_EVK_INDEX);
+        lua_rawget(L, -2);
+        if (!lua_isnil(L, -1))
+          sgi_clean = 0;
+        lua_pop(L, 2);
+      }
+      if (sgi_clean) {
+        sj_ev_push_key(L, SJ_EVK_PUSH_EVENT);
+        lua_rawget(L, sgi_idx);
+        if (!lua_isnil(L, -1))
+          sgi_clean = 0;
+        lua_pop(L, 1);
+      }
+      if (sgi_clean) {
+        sj_ev_push_key(L, SJ_EVK_IS_LISTENING);
+        lua_rawget(L, sgi_idx);
+        if (sj_verify_fn_source(L, -1, "scripts/stategraph.lua", &g_ev_stock_sg_islist_fn)) {
+          g_ev_stock_sg_mt = sg_mt;
+          sg_ok = 1;
+        }
+        lua_pop(L, 1);
+      }
     }
     lua_pop(L, 1);
 
-    lua_getfield(L, LUA_GLOBALSINDEX, "Brain");
+    sj_ev_push_key(L, SJ_EVK_BRAIN_CLS);
+    lua_rawget(L, LUA_GLOBALSINDEX);
     if (lua_istable(L, -1)) {
-      const void *br_mt = lua_topointer(L, -1);
-      sj_ev_push_key(L, SJ_EVK_PUSH_EVENT);
-      lua_rawget(L, -2);
-      if (sj_verify_fn_source(L, -1, "scripts/brain.lua", &g_ev_stock_brain_push_fn)) {
-        g_ev_stock_brain_mt = br_mt;
-        br_ok = 1;
-      }
+      int br_idx = lua_gettop(L);
+      const void *br_mt = lua_topointer(L, br_idx);
+      int br_clean = 1;
+      sj_ev_push_key(L, SJ_EVK_INDEX);
+      lua_rawget(L, br_idx);
+      if (!lua_rawequal(L, -1, br_idx))
+        br_clean = 0;
       lua_pop(L, 1);
+      if (br_clean && lua_getmetatable(L, br_idx)) {
+        sj_ev_push_key(L, SJ_EVK_INDEX);
+        lua_rawget(L, -2);
+        if (!lua_isnil(L, -1))
+          br_clean = 0;
+        lua_pop(L, 2);
+      }
+      if (br_clean) {
+        sj_ev_push_key(L, SJ_EVK_PUSH_EVENT);
+        lua_rawget(L, br_idx);
+        if (sj_verify_fn_source(L, -1, "scripts/brain.lua", &g_ev_stock_brain_push_fn)) {
+          g_ev_stock_brain_mt = br_mt;
+          br_ok = 1;
+        }
+        lua_pop(L, 1);
+      }
     }
     lua_pop(L, 1);
 
@@ -1482,6 +1588,8 @@ static int sj_verify_stock_push_event(lua_State *L, const uint8_t *sim,
   }
 
 done:
+  if (!ok)
+    g_ev_stock_es_mt = NULL;
   lua_settop(L, top);
   if (out_sg_brain_ok) *out_sg_brain_ok = sg_brain_ok;
   return ok;
@@ -1503,10 +1611,15 @@ static void sj_ev_filter_with_sg_brain_inst(lua_State *L, int inst_idx,
   int cs_ev_idx = 0;   /* sg.currentstate.events table, or 0 if no sg */
   int sg_ev_idx = 0;   /* sg.sg.events table, or 0 if no sg */
   int br_ev_idx = 0;   /* brain.events table, or 0 if no brain */
+  const GCtab *inst_t;
   size_t i;
 
-  if (!g_ev_keys_ready)
-    sj_ev_keys_ensure(L);
+  if (!sj_ev_keys_ensure(L) || !lua_checkstack(L, 10))
+    return;
+  inst_t = (const GCtab *)lua_topointer(L, inst_idx);
+  if (!inst_t || !g_ev_stock_es_mt ||
+      (const void *)tabref(inst_t->metatable) != g_ev_stock_es_mt)
+    goto bail;
 
   /* 1. Validate inst.sg (if truthy). Handles StateGraphInstance AND Class(SGI). */
   sj_ev_push_key(L, SJ_EVK_SG);
@@ -1654,7 +1767,13 @@ static void sj_ev_filter_with_sg_brain_inst(lua_State *L, int inst_idx,
   /* 4. Per-event exact listener check across event_listeners, sg, and brain. */
   for (i = 0; i < ev_count; i++) {
     int has_l = 0, sg_l = 0, br_l = 0;
-    sj_ev_push_event_name(L, ev_names[i]);
+    size_t elen = strlen(ev_names[i]);
+    if (L->top >= tvref(L->maxstack) || tvref(G(L)->jit_base) != NULL)
+      goto bail;
+    if (!starvejit_find_interned_str_pin(L, ev_names[i], elen)) {
+      skip_mask[i] = 1;
+      continue;
+    }
     if (el_idx) {
       lua_pushvalue(L, -1);
       lua_rawget(L, el_idx);
@@ -1812,10 +1931,11 @@ uint32_t sj_fastmod_u32(uint32_t n, uint64_t inv, uint32_t d)
 #define SJ_EV_BRAIN_MT_CACHE_MASK (SJ_EV_BRAIN_MT_CACHE_SIZE - 1u)
 #define SJ_EV_SG_NOLIST_CACHE_SIZE 32u
 #define SJ_EV_SG_NOLIST_CACHE_MASK (SJ_EV_SG_NOLIST_CACHE_SIZE - 1u)
+#define SJ_EV_GSTR_ABSENT ((const GCstr *)(uintptr_t)1)
 
 typedef struct SjEvBatchCtx {
   const void *sim;
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
   lua_State *L;
   const GCtab *ents_tab;
   uint32_t ents_hmod;
@@ -1830,7 +1950,7 @@ typedef struct SjEvBatchCtx {
   int sg_brain_ok;
   int active;
   uint32_t release_gen;
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
+#if defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
   const void *brain_mt_cache[SJ_EV_BRAIN_MT_CACHE_SIZE];
   uint8_t     brain_mt_state[SJ_EV_BRAIN_MT_CACHE_SIZE];
   const void *sg_nl_tab[SJ_EV_SG_NOLIST_CACHE_SIZE];
@@ -1844,7 +1964,7 @@ typedef struct SjEvBatchCtx {
 
 static void sj_ev_batch_release(SjEvBatchCtx *b)
 {
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
   if (b && b->active && b->L) {
     lua_settop(b->L, b->saved_top);
   }
@@ -1854,7 +1974,7 @@ static void sj_ev_batch_release(SjEvBatchCtx *b)
       b->release_gen++;
     b->sim = NULL;
     b->L = NULL;
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
     b->ents_tab = NULL;
     b->ents_hmod = 0;
     b->ents_inv = 0;
@@ -1865,22 +1985,25 @@ static void sj_ev_batch_release(SjEvBatchCtx *b)
     b->stock_ok = 0;
     b->sg_brain_ok = 0;
     b->active = 0;
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
+#if defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
     memset(b->brain_mt_cache, 0, sizeof(b->brain_mt_cache));
     memset(b->brain_mt_state, 0, sizeof(b->brain_mt_state));
     memset(b->sg_nl_tab, 0, sizeof(b->sg_nl_tab));
     memset(b->sg_nl_sev, 0, sizeof(b->sg_nl_sev));
+    memset(b->ev_ptr_k, 0, sizeof(b->ev_ptr_k));
+    memset(b->ev_ptr_v, 0, sizeof(b->ev_ptr_v));
 #endif
     memset(b->ev_cache.ht, 0, sizeof(b->ev_cache.ht));
     b->ev_cache.cnt = 0;
   }
 }
 
-#if !defined(STARVEJIT_OPT_UNIT_TEST) && defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES)
 static int sj_ev_batch_ensure(SjEvBatchCtx *b, const void *sim)
 {
   const uint8_t *sb;
   lua_State *L;
+  const GCtab *ents_t;
   int sg_br_ok = 0;
   if (!b || !sim || !g_opt_event_wake_skip)
     return 0;
@@ -1893,7 +2016,8 @@ static int sj_ev_batch_ensure(SjEvBatchCtx *b, const void *sim)
   L = *(lua_State *const *)(sb + 0xd8);
   if (!L)
     return 0;
-  if (!sj_verify_stock_push_event(L, sb, &sg_br_ok)) {
+  if (!sj_verify_stock_push_event(L, sb, &sg_br_ok) || !g_ev_stock_es_mt ||
+      !g_ev_keys_ready || !lua_checkstack(L, 4)) {
     b->sim = sim;
     b->L = NULL;
     b->ents_tab = NULL;
@@ -1903,11 +2027,11 @@ static int sj_ev_batch_ensure(SjEvBatchCtx *b, const void *sim)
     b->active = 1;
     return 0;
   }
-  if (!g_ev_keys_ready)
-    sj_ev_keys_ensure(L);
   b->saved_top = lua_gettop(L);
-  lua_getfield(L, LUA_GLOBALSINDEX, "Ents");
-  if (!lua_istable(L, -1)) {
+  sj_ev_push_key(L, SJ_EVK_ENTS);
+  lua_rawget(L, LUA_GLOBALSINDEX);
+  ents_t = lua_istable(L, -1) ? (const GCtab *)lua_topointer(L, -1) : NULL;
+  if (!ents_t || tabref(ents_t->metatable) != NULL) {
     lua_settop(L, b->saved_top);
     b->sim = sim;
     b->L = NULL;
@@ -1921,10 +2045,14 @@ static int sj_ev_batch_ensure(SjEvBatchCtx *b, const void *sim)
   b->sim = sim;
   b->L = L;
   b->ents_idx = lua_gettop(L);
-  b->ents_tab = (const GCtab *)lua_topointer(L, -1);
-  b->ents_hmod = b->ents_tab ? (b->ents_tab->hmask | 1u) : 1u;
+  b->ents_tab = ents_t;
+  b->ents_hmod = ents_t->hmask | 1u;
   b->ents_inv = sj_fastmod_u32_compute_inv(b->ents_hmod);
   b->ev_stack_ok = lua_checkstack(L, (int)SJ_EMWU_EV_CACHE_SIZE + 8) ? 1 : 0;
+#if defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
+  memset(b->ev_ptr_k, 0, sizeof(b->ev_ptr_k));
+  memset(b->ev_ptr_v, 0, sizeof(b->ev_ptr_v));
+#endif
   memset(b->ev_cache.ht, 0, sizeof(b->ev_cache.ht));
   b->ev_cache.cnt = 0;
   b->stock_ok = 1;
@@ -1949,15 +2077,21 @@ static inline void sj_lj_tab_prefetch_u32_fastmod(const GCtab *t, uint32_t k,
 static inline const GCstr *sj_emwu_resolve_ev_gstr(SjEvBatchCtx *b,
                                                    const char *ep, uint32_t elen)
 {
-  const GCstr *sev = (const GCstr *)sj_emwu_ev_cache_lookup(&b->ev_cache, ep, elen);
+  const GCstr *sev;
+  if (LJ_UNLIKELY(!ep && elen > 0u))
+    return NULL;
+  sev = (const GCstr *)sj_emwu_ev_cache_lookup(&b->ev_cache, ep, elen);
   if (sev)
     return sev;
   if (b->ev_stack_ok && b->ev_cache.cnt < SJ_EMWU_EV_CACHE_SIZE) {
     lua_State *L = b->L;
-    lua_pushlstring(L, ep, (size_t)elen);
-    sev = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
-    if (sev)
-      (void)sj_emwu_ev_cache_insert(&b->ev_cache, ep, elen, sev);
+    if (LJ_UNLIKELY(!L || L->top >= tvref(L->maxstack) ||
+                    tvref(G(L)->jit_base) != NULL))
+      return NULL;
+    sev = (const GCstr *)starvejit_find_interned_str_pin(L, ep, (size_t)elen);
+    if (!sev)
+      sev = SJ_EV_GSTR_ABSENT;
+    (void)sj_emwu_ev_cache_insert(&b->ev_cache, ep, elen, sev);
     return sev;
   }
   return NULL;
@@ -2008,6 +2142,9 @@ static int sj_emwu_filter_inst_gctab_fast(SjEvBatchCtx *b, const GCtab *inst,
 
   if (!inst || !s_pe || !s_pe_int || !s_sg || !s_ev || !s_br || !s_el || !s_idx)
     return -1;
+  if (!g_ev_stock_es_mt ||
+      (const void *)tabref(inst->metatable) != g_ev_stock_es_mt)
+    return 0;
 
   tv = sj_lj_tab_getstr_fast(inst, s_pe);
   if (tv && !tvisnil(tv))
@@ -2145,6 +2282,22 @@ static int sj_emwu_filter_inst_gctab_fast(SjEvBatchCtx *b, const GCtab *inst,
     sev = sj_emwu_resolve_ev_ptr_r29(b, ep, elen);
     if (!sev)
       return -1;
+    if (sev == SJ_EV_GSTR_ABSENT) {
+      if (cs_tab && !cs_ev) {
+        cTValue *evv = sj_lj_tab_getstr_fast(cs_tab, s_ev);
+        if (!evv || !tvistab(evv) || tabref(tabV(evv)->metatable) != NULL)
+          return 0;
+        cs_ev = tabV(evv);
+      }
+      if (sgdef_tab && !sg_ev) {
+        cTValue *evv = sj_lj_tab_getstr_fast(sgdef_tab, s_ev);
+        if (!evv || !tvistab(evv) || tabref(tabV(evv)->metatable) != NULL)
+          return 0;
+        sg_ev = tabV(evv);
+      }
+      skip_mask[i] = 1;
+      continue;
+    }
     if (el && (v = sj_lj_tab_getstr_fast(el, sev)) != NULL && tvistruecond(v))
       continue;
     if (cs_tab) {
@@ -2312,6 +2465,22 @@ static int sj_emwu_filter_preextracted_fast(SjEvBatchCtx *b,
     sev = sj_emwu_resolve_ev_ptr_r29(b, ep, elen);
     if (!sev)
       return -1;
+    if (sev == SJ_EV_GSTR_ABSENT) {
+      if (cs_tab && !cs_ev) {
+        cTValue *evv = sj_lj_tab_getstr_fast(cs_tab, s_ev);
+        if (!evv || !tvistab(evv) || tabref(tabV(evv)->metatable) != NULL)
+          return 0;
+        cs_ev = tabV(evv);
+      }
+      if (sgdef_tab && !sg_ev) {
+        cTValue *evv = sj_lj_tab_getstr_fast(sgdef_tab, s_ev);
+        if (!evv || !tvistab(evv) || tabref(tabV(evv)->metatable) != NULL)
+          return 0;
+        sg_ev = tabV(evv);
+      }
+      skip_mask[i] = 1;
+      continue;
+    }
     if (el && (v = sj_lj_tab_getstr_fast(el, sev)) != NULL && tvistruecond(v))
       continue;
     if (cs_tab) {

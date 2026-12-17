@@ -416,30 +416,15 @@ static void sj_bt_dbvt_worker_fn(int tid, int nthreads, void *ctx)
     free(stk);
 }
 
-static int sj_dbvt_collide_trees_mt(const SjDbvtNode *root0,
-                                    const SjDbvtNode *root1,
-                                    uint8_t *bp, uint8_t *pairCache,
-                                    void *(*add_pair_fn)(void *, void *, void *))
+SJ_OPT_API size_t sj_bt_expand_dbvt_frontier(SjDbvtStackPair cur_q[512],
+                                             size_t n_cur, size_t target)
 {
-  SjDbvtStackPair cur_q[512];
   SjDbvtStackPair nxt_q[512];
-  size_t n_cur = 0, target, i;
-  int nw, w, rounds;
+  size_t i;
+  int rounds;
 
-  if (!g_bt_mt_pool || g_bt_mt_pool->num_threads < 2)
-    return 0;
-  nw = g_bt_mt_pool->num_threads;
-  target = (size_t)nw * 32u;
-  if (target > 256u) target = 256u;
-
-  if (root1) {
-    cur_q[n_cur].a = root0;
-    cur_q[n_cur].b = root1;
-    n_cur++;
-  }
-  cur_q[n_cur].a = root0;
-  cur_q[n_cur].b = root0;
-  n_cur++;
+  if (n_cur >= 512u)
+    return 512u;
 
   /* Expand top tree levels BFS-style until >= target work items. */
   for (rounds = 0; rounds < 8 && n_cur < target; rounds++) {
@@ -448,9 +433,11 @@ static int sj_dbvt_collide_trees_mt(const SjDbvtNode *root0,
     for (i = 0; i < n_cur; i++) {
       const SjDbvtNode *a = cur_q[i].a;
       const SjDbvtNode *b = cur_q[i].b;
-      if (n_nxt + 4u > 512u) {
-        if (n_nxt < 512u) nxt_q[n_nxt++] = cur_q[i];
-        continue;
+      if (n_nxt + 4u + (n_cur - 1u - i) > 512u) {
+        size_t rem = n_cur - i;
+        memcpy(&nxt_q[n_nxt], &cur_q[i], rem * sizeof(SjDbvtStackPair));
+        n_nxt += rem;
+        break;
       }
       if (a == b) {
         if (a->child1 != NULL) {
@@ -488,6 +475,34 @@ static int sj_dbvt_collide_trees_mt(const SjDbvtNode *root0,
     if (!any_split || n_cur == 0)
       break;
   }
+  return n_cur;
+}
+
+static int sj_dbvt_collide_trees_mt(const SjDbvtNode *root0,
+                                    const SjDbvtNode *root1,
+                                    uint8_t *bp, uint8_t *pairCache,
+                                    void *(*add_pair_fn)(void *, void *, void *))
+{
+  SjDbvtStackPair cur_q[512];
+  size_t n_cur = 0, target;
+  int nw, w;
+
+  if (!g_bt_mt_pool || g_bt_mt_pool->num_threads < 2)
+    return 0;
+  nw = g_bt_mt_pool->num_threads;
+  target = (size_t)nw * 32u;
+  if (target > 256u) target = 256u;
+
+  if (root1) {
+    cur_q[n_cur].a = root0;
+    cur_q[n_cur].b = root1;
+    n_cur++;
+  }
+  cur_q[n_cur].a = root0;
+  cur_q[n_cur].b = root0;
+  n_cur++;
+
+  n_cur = sj_bt_expand_dbvt_frontier(cur_q, n_cur, target);
 
   if (n_cur < 16u)
     return 0; /* Too few work items -> serial path avoids wakeup overhead. */
