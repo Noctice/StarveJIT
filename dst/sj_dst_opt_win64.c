@@ -2449,6 +2449,74 @@ static int sj_install_opt3_net_pacing(int *out_phys_defer)
   return 1;
 }
 
+/* Build 765779 uses resource indices for the primary depth/stencil target.
+** The two direct calls to 0x3796c0 interpret those indices as GL names.
+** After consecutive WM_SIZE messages a name can be reused before the old
+** resource is retired, and the deferred destructor deletes the new buffer.
+** Leave both manager releases and both invalidations intact. The manager
+** handles shared depth/stencil and separate buffers, including shutdown. */
+#define SJ_PRIMARY_RELEASE_RVA 0x3369u
+static const uint8_t sj_primary_release[] = {
+  /* Depth (+0xcc), including the manager release at 0x338d. */
+  0x8b,0x93,0xcc,0,0,0,0x83,0xfa,0xff,0x74,0x28,0x48,0x8b,0x8b,0x80,0,0,0,
+  0xe8,0x40,0x63,0x37,0,0x8b,0x93,0xcc,0,0,0,0x48,0x8b,0x8b,0x10,1,0,0,
+  0xe8,0xfe,0x98,1,0,0xc7,0x83,0xcc,0,0,0,0xff,0xff,0xff,0xff,
+  /* Stencil (+0xd0), including the manager release at 0x33c0. */
+  0x8b,0x93,0xd0,0,0,0,0x83,0xfa,0xff,0x74,0x28,0x48,0x8b,0x8b,0x80,0,0,0,
+  0xe8,0x0d,0x63,0x37,0,0x8b,0x93,0xd0,0,0,0,0x48,0x8b,0x8b,0x10,1,0,0,
+  0xe8,0xcb,0x98,1,0,0xc7,0x83,0xd0,0,0,0,0xff,0xff,0xff,0xff
+};
+
+static const struct {
+  uintptr_t rva;
+  uint8_t sig[16];
+} sj_renderbuffer_checks[] = {
+  /* Registration, GL name assignment, and resource release. */
+  { 0x380ae4, { 0x48,0x8b,0x8e,0xc8,1,0,0,0x48,0x8b,0xd3,0xe8,0xcd,0xc3,0xc9,0xff,0x8b } },
+  { 0x37a366, { 0x48,0x8b,0x5c,0x24,0x40,0x48,0x8b,0x74,0x24,0x50,0x89,1,0xb0,1,0x48,0x83 } },
+  { 0x01cc90, { 0x83,0xfa,0xff,0x0f,0x84,0x22,1,0,0,0x56,0x57,0x48,0x83,0xec,0x38,0x48 } },
+  /* Deferred retirement -> destructor -> glDeleteRenderbuffers. */
+  { 0x37f8e5, { 0x48,0x85,0xff,0x74,0x10,0x48,0x8b,0xcf,0xe8,0x6e,0x4b,0,0,0x48,0x8b,0xcf } },
+  { 0x384464, { 0x8b,0x11,0x83,0xfa,0xff,0x74,9,0x48,0x8b,0x49,8,0xe8,0x4c,0x52,0xff,0xff } },
+  { 0x3796d4, { 0x48,0x8d,0x54,0x24,0x38,0xb9,1,0,0,0,0xff,0x15,0x7c,0x20,0x14,0 } }
+};
+
+static int sj_install_renderbuffer_release(void)
+{
+  const char *name = "RenderbufferRelease";
+  uint8_t *site = (uint8_t *)(g_opt_exe_base + SJ_PRIMARY_RELEASE_RVA);
+  const size_t len = sizeof(sj_primary_release);
+  DWORD old_prot, ignored;
+  size_t i;
+  int ok;
+
+  if (!sj_opt_verify_bytes(SJ_PRIMARY_RELEASE_RVA, sj_primary_release, len, name) ||
+      !sj_opt_verify_vtable_slot(0x53e350, 2, 0x37f7d0, name))
+    return 0;
+  for (i = 0; i < sizeof(sj_renderbuffer_checks)/sizeof(sj_renderbuffer_checks[0]); ++i)
+    if (!sj_opt_verify_bytes(sj_renderbuffer_checks[i].rva, sj_renderbuffer_checks[i].sig,
+                             sizeof(sj_renderbuffer_checks[i].sig), name))
+      return 0;
+
+  /* Both calls are on one page. Install together before rendering starts. */
+  if (!VirtualProtect(site, len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+    if (g_opt_log) g_opt_log("EngineOpt skip %s: VirtualProtect failed (err=%lu)",
+                             name, (unsigned long)GetLastError());
+    return 0;
+  }
+  memset(site + (0x337b - SJ_PRIMARY_RELEASE_RVA), 0x90, 5);
+  memset(site + (0x33ae - SJ_PRIMARY_RELEASE_RVA), 0x90, 5);
+  ok = FlushInstructionCache(GetCurrentProcess(), site, len);
+  if (!ok) {
+    memcpy(site, sj_primary_release, len);
+    FlushInstructionCache(GetCurrentProcess(), site, len);
+  }
+  if (!VirtualProtect(site, len, old_prot, &ignored) && g_opt_log)
+    g_opt_log("EngineOpt %s: restoring protection failed (err=%lu)",
+              name, (unsigned long)GetLastError());
+  return ok;
+}
+
 /* =========================================================================
 ** Local SSE2 Matrix4x4::Multiply Helper (used by Opt 7 Bloom Occluder Culling;
 ** engine-wide Matrix4x4 detours are owned by sj_dst_opt_win64_engine_init).
@@ -2805,7 +2873,9 @@ static inline void sj_set_fastanim_bone_count(int count)
 
 #include "sj_anim_mesh_win64.h"
 
-static void sj_draw_anim_frame_hook(
+/* The normal DrawAnimFrame callers ignore RAX. Only the verified child
+   loop consumes it, as the extra byte distance past the current child. */
+static uintptr_t sj_draw_anim_frame_hook(
   void *a1, const uint8_t *frame, uintptr_t a3, uintptr_t a4,
   uintptr_t a5,  uintptr_t a6,  uintptr_t a7,  uintptr_t a8,
   uintptr_t a9,  uintptr_t a10, uintptr_t a11, uintptr_t a12,
@@ -2817,28 +2887,81 @@ static void sj_draw_anim_frame_hook(
   int prev = sj_get_fastanim_bone_count();
   int next = 0;
 
-  /* LookupFastAnim normally returns NULL with this option. Reject any
-     unexpected native batch, recursive attachments, extra transforms,
-     fade/float uniforms and multiple passes. Win64 bools use one byte. */
+  /* Only the outer frame owns an AnimState. Recursive frames inherit
+     the parent's float guard, and supply attachment transform + offset. */
+  int scope = 0;
+  SjMeshFamily family = {(const void *)a7, 0, 0}, *saved = g_mesh_family;
+  if (!a26 && saved && saved->skip) {
+    if (a5 == saved->next+0x70) {
+      --saved->skip;
+      saved->next += SJ_MESH_CHILD_BYTES;
+      return 0;
+    }
+    saved->skip = 0;
+  }
   if (g_mesh_enabled && a26) sj_mesh_maintain(a1);
-  if (g_mesh_enabled && a26 && !a24 && !a13 && !a14 &&
-      !(uint8_t)a19 && !(uint8_t)a20 && (uint32_t)a22 == 1 &&
-      sj_mesh_draw(a1, frame, (const void *)a3, (const uint32_t *)a4,
-                   (const uint8_t *)a5, (const void *)a6, (const void *)a7,
-                   (void *)a8, (void **)a9, (const void *)a10, (void *)a16,
-                   (uint8_t)a17, (uint32_t *)a23))
-    return;
+  if (g_mesh_enabled && !a24 && !(uint8_t)a19 && !(uint8_t)a20 &&
+      (uint32_t)a22 == 1 && a5 && a1 &&
+      ((a26 && !a13 && !a14 && !sj_mesh_u32((const void *)(a5-0xb8), 0)) ||
+       (!a26 && g_mesh_children && g_mesh_depth && g_mesh_depth < 8 &&
+        a13 && a14 && a15 && (uint32_t)a25 == UINT32_MAX))) {
+    SjMeshArgs args = { a11, a12, a13, a14, a15, a18, a21, a25, a26 };
+    ++g_mesh_depth;
+    scope = 1;
+    uint32_t consumed = sj_mesh_draw(a1, frame, (const void *)a3, (const uint32_t *)a4,
+                                    (const uint8_t *)a5, (const void *)a6, (const void *)a7,
+                                    (void *)a8, (void **)a9, (const void *)a10, (void *)a16,
+                                    (uint8_t)a17, (uint32_t *)a23, &args);
+    if (consumed) {
+      --g_mesh_depth;
+      return (consumed-1)*SJ_MESH_CHILD_BYTES;
+    }
+  }
 
   if (frame) {
     uint32_t n = *(const uint32_t *)(frame + 0x20);
     next = sj_fastanim_bone_vec4_count_from_n(n);
   }
   sj_set_fastanim_bone_count(next);
+  g_mesh_family = scope && a7 && g_mesh_children ? &family : NULL;
   g_orig_draw_anim_frame(a1, frame, a3, a4,
                          a5, a6, a7, a8, a9, a10, a11, a12,
                          a13, a14, a15, a16, a17, a18, a19, a20,
                          a21, a22, a23, a24, a25, a26);
+  g_mesh_family = saved;
   sj_set_fastanim_bone_count(prev);
+  if (scope) --g_mesh_depth;
+  return 0;
+}
+
+/* Build 765779 has two identical reloads of the parent element (RSI).
+   Use the second reload for both a successful draw and a missing frame.
+   The original loop still adds one child and tests the vector end. Neither
+   the vector nor any child object is edited. Only the recursive call uses
+   this private return value, so call the hook directly at this site. */
+static int sj_install_child_advance(void)
+{
+  static const uint8_t loop[] = {
+    0xe8,0xb7,0xf1,0xff,0xff, 0x48,0x8b,0xb4,0x24,0xd0,0x00,0x00,0x00, 0xeb,0x08,
+    0x48,0x8b,0xb4,0x24,0xd0,0x00,0x00,0x00, 0x48,0x81,0xc3,0x20,0x01,0x00,0x00,
+    0x48,0x3b,0x5f,0x38, 0x0f,0x85,0x74,0xfc,0xff,0xff
+  };
+  uint8_t step[] = {
+    0x48,0xb8,0,0,0,0,0,0,0,0, /* mov rax, sj_draw_anim_frame_hook */
+    0xff,0xd0,                   /* call rax */
+    0x48,0x01,0xc3              /* add rbx, rax */
+  };
+  const uintptr_t rva = 0xf3f24;
+  uintptr_t target = (uintptr_t)sj_draw_anim_frame_hook;
+  uint8_t *site = (uint8_t *)(g_opt_exe_base + rva);
+  DWORD old_prot;
+  if (!sj_opt_verify_bytes(rva, loop, sizeof(loop), "Child animation loop")) return 0;
+  memcpy(step+2, &target, sizeof(target));
+  if (!VirtualProtect(site, sizeof(step), PAGE_EXECUTE_READWRITE, &old_prot)) return 0;
+  memcpy(site, step, sizeof(step));
+  FlushInstructionCache(GetCurrentProcess(), site, sizeof(step));
+  VirtualProtect(site, sizeof(step), old_prot, &old_prot);
+  return 1;
 }
 
 static void sj_apply_uniform_list_opt(const void *shader, uint32_t gl_prog,
@@ -3163,6 +3286,11 @@ static int sj_install_draw_anim(int trim, int mesh)
   }
   g_orig_draw_anim_frame = (draw_anim_frame_fn)orig;
   g_mesh_enabled = mesh;
+  if (mesh && g_mesh_siblings && !sj_opt_env_is_disabled("STARVEJIT_DST_ANIM_CHILD_ADVANCE")) {
+    g_mesh_child_advance = sj_install_child_advance();
+    if (g_opt_log)
+      g_opt_log("AnimMeshCache child_advance=%s", g_mesh_child_advance ? "ON" : "SKIP");
+  }
   return g_fastanim_tls_idx != TLS_OUT_OF_INDEXES;
 }
 
@@ -3197,8 +3325,7 @@ void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
   int opt7_bloom = 0;
   int opt8_uc = 0, opt8_bones = 0;
   int want_opt3, want_opt7, want_opt8;
-  const char *mesh_env;
-  int want_mesh;
+  int want_mesh, want_release, release = 0;
   const char *budget_env;
 
   if (!exe_base || !is_client)
@@ -3218,8 +3345,7 @@ void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
 
   want_opt7 = !sj_opt_env_is_disabled("STARVEJIT_DST_OPT_BLOOM_CULL");
   want_opt8 = !sj_opt_env_is_disabled("STARVEJIT_DST_OPT_UNIFORM_CACHE");
-  mesh_env = getenv("STARVEJIT_DST_OPT_ANIM_MESH_CACHE");
-  want_mesh = mesh_env && strcmp(mesh_env, "1") == 0;
+  want_mesh = !sj_opt_env_is_disabled("STARVEJIT_DST_OPT_ANIM_MESH_CACHE");
 
   g_client_net_budget_ms = 5.0;
   budget_env = getenv("STARVEJIT_DST_CLIENT_NET_BUDGET_MS");
@@ -3233,6 +3359,9 @@ void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
   }
   want_opt3 = (g_client_net_budget_ms > 0.0);
 
+  want_release = !sj_opt_env_is_disabled("STARVEJIT_DST_OPT_RENDERBUFFER_RELEASE");
+  if (want_release)
+    release = sj_install_renderbuffer_release();
   if (want_opt3) {
     opt3_pace = sj_install_opt3_net_pacing(&opt3_phys_defer);
     if (opt3_pace)
@@ -3257,12 +3386,13 @@ void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
     else
       snprintf(pace_buf, sizeof(pace_buf), "SKIP");
 
-    g_opt_log("Client render/net opts: NetPace=%s BloomCull=%s UniformCache=%s%s AnimMeshCache=%s",
+    g_opt_log("Client render/net opts: NetPace=%s BloomCull=%s UniformCache=%s%s AnimMeshCache=%s RenderbufferRelease=%s",
               pace_buf,
               !want_opt7 ? "OFF" : (opt7_bloom ? "ON" : "SKIP"),
               !want_opt8 ? "OFF" : (opt8_uc    ? "ON" : "SKIP"),
               (want_opt8 && opt8_uc && opt8_bones) ? "+BoneTrim" : "",
-              !want_mesh ? "OFF" : (g_mesh_enabled ? "ON" : "SKIP"));
+              !want_mesh ? "OFF" : (g_mesh_enabled ? "ON" : "SKIP"),
+              !want_release ? "OFF" : (release ? "ON" : "SKIP"));
   }
 }
 
