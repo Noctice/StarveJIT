@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-#include "../sj_telemetry.h"
+#include "../telemetry/sj_telemetry.h"
 
 namespace fs = std::filesystem;
 
@@ -233,6 +233,10 @@ private:
     bool header_pending = false;
     bool in_crsm_summary = false;
     std::string crsm_stamp;
+    std::string last_remote_exec_stamp;
+    std::string header_stamp;
+    bool header_from_string = false;
+    bool header_wrapped = false;
 };
 
 std::string normalize_for_fingerprint(const std::string &text);

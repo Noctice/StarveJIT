@@ -349,7 +349,7 @@ local function find_arena_origin()
 
     -- 3. Expanding ring search around portal / origin
     if map ~= nil then
-        local cx, cz = 0, 0
+        local cx, _, cz = 0, 0, 0
         local TheSim = g("TheSim")
         if TheSim ~= nil then
             local portal = TheSim:FindFirstEntityWithTag("multiplayer_portal")

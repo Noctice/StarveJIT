@@ -3,9 +3,19 @@
 */
 
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#define sj_test_getcwd _getcwd
+#define sj_test_chdir  _chdir
+#else
+#include <unistd.h>
+#define sj_test_getcwd getcwd
+#define sj_test_chdir  chdir
+#endif
 
 #include "lua.h"
 #include "lauxlib.h"
@@ -285,6 +295,15 @@ int main(int argc, char **argv)
     "assert(not ok_trav and tostring(err_trav):find('invalid filepath', 1, true))\n"
     "local ok_wbad, err_wbad = pcall(io.open, 'scripts/evil.txt', 'w')\n"
     "assert(not ok_wbad and tostring(err_wbad):find('invalid filepath', 1, true))\n"
+    "-- Overlong paths (> PATH_MAX) must fail cleanly instead of silently truncating\n"
+    "local overlong_w = 'unsafedata/' .. string.rep('./', 2100) .. 'overlong.txt'\n"
+    "local ok_olw, err_olw = pcall(io.open, overlong_w, 'w')\n"
+    "assert(not ok_olw and tostring(err_olw):find('invalid filepath', 1, true))\n"
+    "local overlong_r = 'scripts/' .. string.rep('./', 2100) .. 'hello.lua'\n"
+    "local ok_olr, err_olr = pcall(io.open, overlong_r, 'r')\n"
+    "assert(not ok_olr and tostring(err_olr):find('invalid filepath', 1, true))\n"
+    "assert(kleifileexists(overlong_r) == false)\n"
+    "assert(kleiloadlua(overlong_r) == nil)\n"
     "\n"
     "-- Allowed read in data_root & allowed write in unsafedata/\n"
     "local rf = assert(io.open('scripts/hello.lua', 'r'))\n"
@@ -545,6 +564,123 @@ int main(int argc, char **argv)
       fprintf(stderr, "preload_verify failed: %s\n", lua_tostring(L, -1));
       return 1;
     }
+  }
+
+  /* 7. B20/B21/2B-12: Verify starvejit_dst_open() is idempotent, defaults NULL
+        cfg/mods_root to "../mods", and preserves explicit cfg->mods_root = ""
+        as the ../mods/ mapping disable sentinel. */
+  {
+    assert(starvejit_dst_open(L, &cfg) == 0);
+    rc = luaL_dostring(L,
+      "local rf = assert(io.open('scripts/hello.lua', 'r'))\n"
+      "local content = rf:read('*a'); rf:close()\n"
+      "assert(#content > 0)\n"
+      "local ok_abs, err_abs = pcall(io.open, '/etc/passwd', 'r')\n"
+      "assert(not ok_abs and tostring(err_abs):find('invalid filepath', 1, true))\n"
+    );
+    if (rc != 0) {
+      fprintf(stderr, "idempotent starvejit_dst_open failed: %s\n", lua_tostring(L, -1));
+      return 1;
+    }
+
+    {
+      char saved_cwd[PATH_MAX];
+      assert(sj_test_getcwd(saved_cwd, sizeof(saved_cwd)) != NULL);
+      assert(sj_test_chdir(data_root) == 0);
+
+      lua_State *L_def = luaL_newstate();
+      assert(L_def != NULL);
+      luaL_openlibs(L_def);
+      assert(starvejit_dst_open(L_def, NULL) == 0);
+      rc = luaL_dostring(L_def,
+        "assert(kleifileexists('scripts/hello.lua') == true)\n"
+        "assert(kleifileexists('../mods/testmod/modmain.lua') == true)\n"
+      );
+      if (rc != 0) {
+        sj_test_chdir(saved_cwd);
+        fprintf(stderr, "NULL cfg default mods_root failed: %s\n", lua_tostring(L_def, -1));
+        return 1;
+      }
+
+      StarveJITDSTConfig null_mods_cfg;
+      memset(&null_mods_cfg, 0, sizeof(null_mods_cfg));
+      null_mods_cfg.data_root = "";
+      null_mods_cfg.mods_root = NULL;
+      null_mods_cfg.sandbox_io_os = 1;
+      assert(starvejit_dst_open(L_def, &null_mods_cfg) == 0);
+      rc = luaL_dostring(L_def,
+        "assert(kleifileexists('scripts/hello.lua') == true)\n"
+        "assert(kleifileexists('../mods/testmod/modmain.lua') == true)\n"
+        "local rf = assert(io.open('scripts/hello.lua', 'r'))\n"
+        "assert(#rf:read('*a') > 0); rf:close()\n"
+      );
+      if (rc != 0) {
+        sj_test_chdir(saved_cwd);
+        fprintf(stderr, "NULL mods_root default failed: %s\n", lua_tostring(L_def, -1));
+        return 1;
+      }
+
+      StarveJITDSTConfig disabled_mods_cfg;
+      memset(&disabled_mods_cfg, 0, sizeof(disabled_mods_cfg));
+      disabled_mods_cfg.data_root = "";
+      disabled_mods_cfg.mods_root = "";
+      disabled_mods_cfg.sandbox_io_os = 1;
+      assert(starvejit_dst_open(L_def, &disabled_mods_cfg) == 0);
+      rc = luaL_dostring(L_def,
+        "assert(kleifileexists('scripts/hello.lua') == true)\n"
+        "assert(kleifileexists('../mods/testmod/modmain.lua') == false)\n"
+        "assert(kleiloadlua('../mods/testmod/modmain.lua') == nil)\n"
+        "local rf = assert(io.open('scripts/hello.lua', 'r'))\n"
+        "assert(#rf:read('*a') > 0); rf:close()\n"
+      );
+      if (rc != 0) {
+        sj_test_chdir(saved_cwd);
+        fprintf(stderr, "empty mods_root disable sentinel failed: %s\n", lua_tostring(L_def, -1));
+        return 1;
+      }
+      lua_close(L_def);
+      assert(sj_test_chdir(saved_cwd) == 0);
+    }
+  }
+
+  /* 8. Verify l_dst_errhandler uses rawget for debug/traceback so a throwing
+        _G.__index or debug.__index never causes LUA_ERRERR and skips crash_handler. */
+  {
+    lua_State *L_err = luaL_newstate();
+    CrashRecord err_rec;
+    StarveJITDSTConfig err_cfg;
+    assert(L_err != NULL);
+    luaL_openlibs(L_err);
+    memset(&err_rec, 0, sizeof(err_rec));
+    memset(&err_cfg, 0, sizeof(err_cfg));
+    err_cfg.data_root = data_root;
+    err_cfg.mods_root = mods_root;
+    err_cfg.sandbox_io_os = 1;
+    err_cfg.crash_handler = test_crash_cb;
+    err_cfg.crash_userdata = &err_rec;
+    assert(starvejit_dst_open(L_err, &err_cfg) == 0);
+
+    assert(luaL_dostring(L_err,
+      "rawset(_G, 'debug', nil)\n"
+      "setmetatable(_G, { __index = function() error('STRICT_G_INDEX_BOOM') end })\n"
+    ) == 0);
+    assert(luaL_loadstring(L_err, "error('RAWGET_ERRHANDLER_MARKER')") == 0);
+    rc = starvejit_dst_pcall(L_err, 0, 0);
+    assert(rc == LUA_ERRRUN);
+    assert(err_rec.called == 1);
+    assert(strstr(err_rec.err, "RAWGET_ERRHANDLER_MARKER") != NULL);
+    lua_pop(L_err, 1);
+
+    assert(luaL_dostring(L_err,
+      "rawset(_G, 'debug', setmetatable({}, { __index = function() error('DEBUG_INDEX_BOOM') end }))\n"
+    ) == 0);
+    assert(luaL_loadstring(L_err, "error('RAWGET_DEBUG_MARKER')") == 0);
+    rc = starvejit_dst_pcall(L_err, 0, 0);
+    assert(rc == LUA_ERRRUN);
+    assert(err_rec.called == 2);
+    assert(strstr(err_rec.err, "RAWGET_DEBUG_MARKER") != NULL);
+    lua_pop(L_err, 1);
+    lua_close(L_err);
   }
 
   lua_close(L);

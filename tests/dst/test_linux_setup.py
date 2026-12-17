@@ -39,7 +39,7 @@ def package(root):
     root.mkdir(parents=True, exist_ok=True)
     shutil.copy(INSTALL, root / "install_linux.sh")
     for cmd in ("install", "uninstall"):
-        shutil.copy(REPO / "dst" / ("starvejit-dst-win64-" + cmd), root / (cmd + "_proton.sh"))
+        shutil.copy(REPO / "dst" / "scripts" / ("starvejit-dst-win64-" + cmd), root / (cmd + "_proton.sh"))
     write(root / "bin64/dbghelp.dll", PROXY)
     write(root / "linux64/starvejit-dst-launch", '#!/bin/sh\n# libstarvejit_dst.so\n')
     for so in ("libstarvejit.so", "libstarvejit_dst.so"):
@@ -395,9 +395,9 @@ class Setup(unittest.TestCase):
         self.invoke("--server", "--uninstall", script=repo / "bin/install_linux.sh")
         self.assertFalse(dest.exists())
 
-        # Also test fallback to dst/starvejit-dst-launch when bin/ launcher is absent.
+        # Also test fallback to dst/scripts/starvejit-dst-launch when bin/ launcher is absent.
         (repo / "bin/starvejit-dst-launch").unlink()
-        write(repo / "dst/starvejit-dst-launch", "#!/bin/sh\n# libstarvejit_dst.so\n")
+        write(repo / "dst/scripts/starvejit-dst-launch", "#!/bin/sh\n# libstarvejit_dst.so\n")
         self.invoke("--server", "--server-dir", server, script=repo / "bin/install_linux.sh")
         self.assertTrue((dest / "starvejit-dst-launch").is_file())
         self.invoke("--server", "--uninstall", script=repo / "bin/install_linux.sh")

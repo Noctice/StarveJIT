@@ -64,10 +64,10 @@ vm:
 dst: vm
 	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT)
 	@mkdir -p $(BIN_DIR) $(LIB_DIR)
-	$(call atomic_install,$(DST_DIR)/libstarvejit_dst.so,$(STARVEJIT_DST_SO))
-	$(call atomic_install,$(DST_DIR)/libstarvejit_dst_bindings.a,$(LIB_DIR)/libstarvejit_dst_bindings.a)
+	$(call atomic_install,$(ROOT)/build/dst/linux/libstarvejit_dst.so,$(STARVEJIT_DST_SO))
+	$(call atomic_install,$(ROOT)/build/dst/linux/libstarvejit_dst_bindings.a,$(LIB_DIR)/libstarvejit_dst_bindings.a)
 	$(call atomic_install_exec,$(ROOT)/tools/install.sh,$(BIN_DIR)/install_linux.sh)
-	$(call atomic_install_exec,$(DST_DIR)/starvejit-dst-launch,$(BIN_DIR)/starvejit-dst-launch)
+	$(call atomic_install_exec,$(DST_DIR)/scripts/starvejit-dst-launch,$(BIN_DIR)/starvejit-dst-launch)
 	@echo "Built $(STARVEJIT_DST_SO), $(LIB_DIR)/libstarvejit_dst_bindings.a, $(BIN_DIR)/starvejit-dst-launch"
 
 vm-win64:
@@ -83,17 +83,17 @@ vm-win64:
 	@mkdir -p $(BIN_DIR) $(LIB_DIR)
 	$(call atomic_install,$(VM_DIR)/luajit.exe,$(STARVEJIT_WIN64_EXE))
 	$(call atomic_install,$(VM_DIR)/libluajit.a,$(STARVEJIT_WIN64_A))
-	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(STARVEJIT_WIN64_EXE)"'
+	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/release/stage_reporter.sh" && check_windows_imports "$(STARVEJIT_WIN64_EXE)"'
 	@echo "Built $(STARVEJIT_WIN64_EXE), $(STARVEJIT_WIN64_A)"
 
 dst-win64: vm-win64
 	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) WIN64_CC=$(WIN64_CROSS)gcc WIN64_CXX=$(WIN64_CROSS)g++ win64
 	@mkdir -p $(BIN_DIR) $(LIB_DIR)/win64
-	$(call atomic_install,$(DST_DIR)/win64_out/dbghelp.dll,$(STARVEJIT_WIN64_DLL))
+	$(call atomic_install,$(ROOT)/build/dst/win64/dbghelp.dll,$(STARVEJIT_WIN64_DLL))
 	$(call atomic_install_exec,$(ROOT)/tools/install.sh,$(BIN_DIR)/install_linux.sh)
-	$(call atomic_install_exec,$(DST_DIR)/starvejit-dst-win64-install,$(BIN_DIR)/starvejit-dst-win64-install)
-	$(call atomic_install_exec,$(DST_DIR)/starvejit-dst-win64-uninstall,$(BIN_DIR)/starvejit-dst-win64-uninstall)
-	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(STARVEJIT_WIN64_DLL)" && check_windows_imports "$(LIB_DIR)/win64/StarveJIT/StarveJITReporter.exe"'
+	$(call atomic_install_exec,$(DST_DIR)/scripts/starvejit-dst-win64-install,$(BIN_DIR)/starvejit-dst-win64-install)
+	$(call atomic_install_exec,$(DST_DIR)/scripts/starvejit-dst-win64-uninstall,$(BIN_DIR)/starvejit-dst-win64-uninstall)
+	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/release/stage_reporter.sh" && check_windows_imports "$(STARVEJIT_WIN64_DLL)" && check_windows_imports "$(LIB_DIR)/win64/StarveJIT/StarveJITReporter.exe"'
 	@echo "Built $(STARVEJIT_WIN64_DLL), $(BIN_DIR)/starvejit-dst-win64-install, $(BIN_DIR)/starvejit-dst-win64-uninstall"
 
 dst-oracle:
@@ -102,7 +102,7 @@ dst-oracle:
 
 dst-oracle-win64:
 	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) WIN64_CC=$(WIN64_CROSS)gcc dst-oracle-win64
-	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(ROOT)/build/win64/dbghelp_oracle.dll"'
+	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/release/stage_reporter.sh" && check_windows_imports "$(ROOT)/build/win64/dbghelp_oracle.dll"'
 	@echo "Built $(ROOT)/build/win64/dbghelp_oracle.dll"
 
 dst-trace: vm
@@ -111,7 +111,7 @@ dst-trace: vm
 
 dst-trace-win64: vm-win64
 	$(MAKE) -C $(DST_DIR) ROOT=$(ROOT) WIN64_CC=$(WIN64_CROSS)gcc dst-trace-win64
-	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/stage_reporter.sh" && check_windows_imports "$(ROOT)/build/win64/dbghelp_trace.dll"'
+	@WIN64_OBJDUMP="$(WIN64_CROSS)objdump" bash -c 'source "$(ROOT)/tools/release/stage_reporter.sh" && check_windows_imports "$(ROOT)/build/win64/dbghelp_trace.dll"'
 	@echo "Built $(ROOT)/build/win64/dbghelp_trace.dll"
 
 test-invariants:
@@ -126,7 +126,7 @@ verify-vm-build:
 		need=0; \
 		if [ ! -x "$(VERIFIER_BIN)" ] || [ ! -f "$(VERIFIER_A)" ]; then \
 			need=1; \
-		elif [ -n "$$(find "$(VM_DIR)" -maxdepth 2 \( -name "*.c" -o -name "*.h" -o -name "*.dasc" -o -name "Makefile" \) -newer "$(VERIFIER_BIN)" -print -quit)" ]; then \
+		elif [ -n "$$(find "$(VM_DIR)" "$(ROOT)/vm/dynasm" -maxdepth 3 \( -name "*.c" -o -name "*.h" -o -name "*.inc" -o -name "*.dasc" -o -name "*.lua" -o -name "Makefile" -o -name "Makefile.dep" \) -newer "$(VERIFIER_BIN)" -print -quit)" ]; then \
 			need=1; \
 		fi; \
 		if [ "$$need" -eq 0 ]; then exit 0; fi; \
@@ -156,30 +156,34 @@ verify-vm: verify-vm-build
 	@bash -euo pipefail -c ' \
 		export STARVEJIT_REPORTS=0 SJ_MCODE_VERIFY=1 SJ_GC_VERIFY=1 SJ_IR_VERIFY=1 SJ_BC_VERIFY=1 SJ_FORCE_HIGH_VA=1; \
 		cnt1=0; \
-		for f in "$(ROOT)"/tests/conformance/*.lua; do \
+		while IFS= read -r f; do \
 			STARVEJIT_MJIT=1 "$(VERIFIER_BIN)" "$$f" >/dev/null; \
 			cnt1=$$((cnt1+1)); \
-		done; \
+		done < <(find "$(ROOT)/tests/conformance" -name 'test_*.lua' | sort); \
 		cnt0=0; \
-		for f in "$(ROOT)"/tests/conformance/*.lua; do \
+		while IFS= read -r f; do \
 			case "$$(basename "$$f")" in test_mjit_rearm.lua) continue ;; esac; \
 			STARVEJIT_MJIT=0 "$(VERIFIER_BIN)" "$$f" >/dev/null; \
 			cnt0=$$((cnt0+1)); \
-		done; \
+		done < <(find "$(ROOT)/tests/conformance" -name 'test_*.lua' | sort); \
 		echo "[OK] verify-vm conformance: MJIT=1 ($$cnt1/$$cnt1) + MJIT=0 ($$cnt0/$$cnt0) passed (MCode+GC+IR+BC verifiers ON)"; \
 		python3 "$(ROOT)/tests/fuzz/test_malformed_bc.py" --sj "$(VERIFIER_BIN)"; \
 		td=$$(mktemp -d "$${TMPDIR:-/tmp}/sj_ver_capi_XXXXXX"); \
 		trap "rm -rf \"$$td\"" EXIT; \
 		gcc -O2 -g -Wall -Wextra -Werror -DSTARVEJIT=1 -DSJ_VERIFIER=1 -I"$(VERIFIER_DIR)/vm/src" -I"$(VM_DIR)" \
-			"$(ROOT)/tests/c_api/test_verifiers_c.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_verifiers_c"; \
+			"$(ROOT)/tests/c_api/vm/test_verifiers_c.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_verifiers_c"; \
 		"$$td/test_verifiers_c" >/dev/null; \
 		echo "[OK] verify-vm test_verifiers_c (Verifiers #5/#6/#7 0%-FP + 100%-recall self-test) passed"; \
-		gcc -O2 -g -I"$(VERIFIER_DIR)/vm/src" -I"$(VM_DIR)" "$(ROOT)/tests/c_api/test_vm_direct_reentry.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_vm_direct_reentry"; \
+		gcc -O2 -g -I"$(VERIFIER_DIR)/vm/src" -I"$(VM_DIR)" "$(ROOT)/tests/c_api/vm/test_vm_direct_reentry.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_vm_direct_reentry"; \
 		STARVEJIT_MJIT=1 "$$td/test_vm_direct_reentry" >/dev/null; \
 		STARVEJIT_MJIT=0 "$$td/test_vm_direct_reentry" >/dev/null; \
 		echo "[OK] verify-vm test_vm_direct_reentry (MJIT=1,0) passed"; \
-		gcc -O2 -g -DSTARVEJIT=1 -I"$(VERIFIER_DIR)/vm/src" -I"$(VM_DIR)" -I"$(DST_DIR)" \
-			"$(DST_DIR)/sj_dst_plugins.c" "$(ROOT)/tests/c_api/test_dst_plugins.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_dst_plugins"; \
+		gcc -O2 -g -Wall -Wextra -Werror -I"$(VERIFIER_DIR)/vm/src" -I"$(VM_DIR)" "$(ROOT)/tests/c_api/vm/test_vm_r6_audit.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_vm_r6_audit"; \
+		STARVEJIT_MJIT=1 "$$td/test_vm_r6_audit" >/dev/null; \
+		STARVEJIT_MJIT=0 "$$td/test_vm_r6_audit" >/dev/null; \
+		echo "[OK] verify-vm test_vm_r6_audit (MJIT=1,0) passed"; \
+		gcc -O2 -g -DSTARVEJIT=1 -I"$(VERIFIER_DIR)/vm/src" -I"$(VM_DIR)" -I"$(DST_DIR)/plugins" \
+			"$(DST_DIR)/plugins/sj_dst_plugins.c" "$(ROOT)/tests/c_api/plugins/test_dst_plugins.c" "$(VERIFIER_A)" -lm -ldl -o "$$td/test_dst_plugins"; \
 		STARVEJIT_MJIT=1 "$$td/test_dst_plugins" >/dev/null; \
 		STARVEJIT_MJIT=0 "$$td/test_dst_plugins" >/dev/null; \
 		echo "[OK] verify-vm test_dst_plugins (MJIT=1,0) passed"; \
@@ -190,7 +194,7 @@ verify-san-build:
 		need=0; \
 		if [ ! -x "$(SAN_BIN)" ] || [ ! -f "$(SAN_A)" ]; then \
 			need=1; \
-		elif [ -n "$$(find "$(VM_DIR)" -maxdepth 2 \( -name "*.c" -o -name "*.h" -o -name "*.dasc" -o -name "Makefile" \) -newer "$(SAN_BIN)" -print -quit)" ]; then \
+		elif [ -n "$$(find "$(VM_DIR)" "$(ROOT)/vm/dynasm" -maxdepth 3 \( -name "*.c" -o -name "*.h" -o -name "*.inc" -o -name "*.dasc" -o -name "*.lua" -o -name "Makefile" -o -name "Makefile.dep" \) -newer "$(SAN_BIN)" -print -quit)" ]; then \
 			need=1; \
 		fi; \
 		if [ "$$need" -eq 0 ]; then exit 0; fi; \
@@ -226,9 +230,9 @@ verify-san: verify-san-build
 		export ASAN_OPTIONS="$${ASAN_OPTIONS:-detect_leaks=1:abort_on_error=1:quarantine_size_mb=2}"; \
 		export UBSAN_OPTIONS="$${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}"; \
 		cnt=0; \
-		for f in test_edge_cases.lua test_encrypted_mod_quirks.lua test_lua51_core.lua \
-		         test_dst_quirks.lua test_dst_engine_quirks.lua test_gc_track_a.lua \
-		         test_gc_generational.lua test_r34_vm_opt.lua; do \
+		for f in core/test_edge_cases.lua core/test_encrypted_mod_quirks.lua core/test_lua51_core.lua \
+		         core/test_dst_quirks.lua core/test_dst_engine_quirks.lua gc/test_gc_track_a.lua \
+		         gc/test_gc_generational.lua rounds/test_r34_vm_opt.lua; do \
 			"$(SAN_BIN)" -joff "$(ROOT)/tests/conformance/$$f" >/dev/null; \
 			cnt=$$((cnt+1)); \
 		done; \
@@ -236,20 +240,20 @@ verify-san: verify-san-build
 		python3 "$(ROOT)/tests/fuzz/test_malformed_bc.py" --sj "$(SAN_BIN)" --joff; \
 		td=$$(mktemp -d "$${TMPDIR:-/tmp}/sj_san_capi_XXXXXX"); \
 		trap "rm -rf \"$$td\"" EXIT; \
-		gcc $(SAN_C_CFLAGS) -Wall -Wextra -DSTARVEJIT=1 -I"$(SAN_DIR)/vm/src" -I"$(VM_DIR)" -I"$(DST_DIR)" \
-			"$(DST_DIR)/sj_dst_plugins.c" "$(ROOT)/tests/c_api/test_dst_plugins.c" "$(SAN_A)" -lm -ldl -o "$$td/test_dst_plugins"; \
+		gcc $(SAN_C_CFLAGS) -Wall -Wextra -DSTARVEJIT=1 -I"$(SAN_DIR)/vm/src" -I"$(VM_DIR)" -I"$(DST_DIR)/plugins" \
+			"$(DST_DIR)/plugins/sj_dst_plugins.c" "$(ROOT)/tests/c_api/plugins/test_dst_plugins.c" "$(SAN_A)" -lm -ldl -o "$$td/test_dst_plugins"; \
 		STARVEJIT_MJIT=1 "$$td/test_dst_plugins" >/dev/null; \
 		STARVEJIT_MJIT=0 "$$td/test_dst_plugins" >/dev/null; \
 		echo "[OK] verify-san test_dst_plugins (MJIT=1,0; strict ASan+UBSan+LSan) passed"; \
 		printf "local s=0; for i=1,10 do s=s+i end; return s\n" > "$$td/sum10.lua"; \
 		luac5.1 -o "$$td/sum10.luac" "$$td/sum10.lua"; \
 		gcc $(SAN_C_CFLAGS) -I"$(SAN_DIR)/vm/src" -I"$(VM_DIR)" \
-			"$(ROOT)/tests/c_api/test_embed.c" "$(SAN_A)" -lm -ldl -o "$$td/test_embed"; \
+			"$(ROOT)/tests/c_api/vm/test_embed.c" "$(SAN_A)" -lm -ldl -o "$$td/test_embed"; \
 		"$$td/test_embed" "$$td/sum10.luac" >/dev/null; \
 		c_cnt=1; \
-		for ctest in test_gc_track_a_c test_r1_vm_c test_r13_core_fast_c test_vm_direct_reentry test_r28_bridge_c test_r32_vm_c; do \
+		for ctest in test_gc_track_a_c test_r1_vm_c test_r13_core_fast_c test_vm_direct_reentry test_vm_r6_audit test_r28_bridge_c test_r32_vm_c; do \
 			gcc $(SAN_C_CFLAGS) -DSTARVEJIT=1 -I"$(SAN_DIR)/vm/src" -I"$(VM_DIR)" \
-				"$(ROOT)/tests/c_api/$$ctest.c" "$(SAN_A)" -lm -ldl -o "$$td/$$ctest"; \
+				"$(ROOT)/tests/c_api/vm/$$ctest.c" "$(SAN_A)" -lm -ldl -o "$$td/$$ctest"; \
 			"$$td/$$ctest" >/dev/null; \
 			c_cnt=$$((c_cnt+1)); \
 		done; \
@@ -273,14 +277,14 @@ test-dst-opt: vm
 		td=$$(mktemp -d "$${TMPDIR:-/tmp}/sj_dst_opt_test_XXXXXX"); \
 		trap "rm -rf \"$$td\"" EXIT; \
 		gcc -O2 -fno-strict-aliasing -DSTARVEJIT=1 -DSTARVEJIT_OPT_UNIT_TEST=1 \
-			-I"$(VM_DIR)" -I"$(DST_DIR)" -c "$(DST_DIR)/sj_dst_opt_linux.c" -o "$$td/opt_linux.o"; \
-		gcc -O2 -I"$(VM_DIR)" -I"$(DST_DIR)" "$(ROOT)/tests/c_api/test_dst_opt_win64_r12.c" -lm -o "$$td/test_win64_r12"; \
+			-I"$(VM_DIR)" -I"$(DST_DIR)/opt" -I"$(DST_DIR)/inject" -c "$(DST_DIR)/opt/sj_dst_opt_linux.c" -o "$$td/opt_linux.o"; \
+		gcc -O2 -I"$(VM_DIR)" -I"$(DST_DIR)/opt" -I"$(DST_DIR)/inject" "$(ROOT)/tests/c_api/dst_win64/test_dst_opt_win64_r12.c" -lm -o "$$td/test_win64_r12"; \
 		STARVEJIT_REPORTS=0 "$$td/test_win64_r12"; \
 		cnt=1; \
-		for src in "$(ROOT)"/tests/c_api/test_dst_opt_linux_r*.c; do \
+		for src in "$(ROOT)"/tests/c_api/dst_linux/test_dst_opt_linux_r*.c; do \
 			base=$$(basename "$$src" .c); \
 			gcc -O2 -fno-strict-aliasing -DSTARVEJIT=1 -DSTARVEJIT_OPT_UNIT_TEST=1 \
-				-I"$(VM_DIR)" -I"$(DST_DIR)" "$$src" "$$td/opt_linux.o" "$(STARVEJIT_A)" -lm -ldl -o "$$td/$$base"; \
+				-I"$(VM_DIR)" -I"$(DST_DIR)/opt" -I"$(DST_DIR)/inject" "$$src" "$$td/opt_linux.o" "$(STARVEJIT_A)" -lm -ldl -o "$$td/$$base"; \
 			STARVEJIT_REPORTS=0 "$$td/$$base" >/dev/null; \
 			cnt=$$((cnt+1)); \
 		done; \
@@ -305,10 +309,10 @@ bench: vm
 	@python3 $(ROOT)/benchmarks/run_bench.py
 
 package-release:
-	@$(ROOT)/tools/package_release.sh $(VERSION)
+	@$(ROOT)/tools/release/package_release.sh $(VERSION)
 
 package-workshop:
-	@$(ROOT)/tools/package_workshop.sh
+	@$(ROOT)/tools/release/package_workshop.sh
 
 clean:
 	$(MAKE) -C $(VM_DIR) clean

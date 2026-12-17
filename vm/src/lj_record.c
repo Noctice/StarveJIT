@@ -4098,6 +4098,7 @@ void lj_record_ins(jit_State *J)
           bc_op(*J->pc) == BC_JITERL || bc_op(*J->pc) == BC_JLOOP ||
           bc_op(*J->pc) == BC_JFUNCF || bc_op(*J->pc) == BC_JFUNCV) {
         J2G(J)->sj_recording_ccall = 0;
+        J->sj_ccall_fn_tr = 0;
         J->postproc = LJ_POST_NONE;
         sj_ccall_blacklist(J->L, J->sj_ccall_fn);
         lj_trace_err(J, LJ_TRERR_CJITOFF);
@@ -4413,7 +4414,13 @@ void lj_record_ins(jit_State *J)
     if (rc >= J->maxslot) J->maxslot = rc+1;
     break;
   case BC_KEXT0: case BC_KEXT1: case BC_KEXT2: case BC_KEXT3:
-  case BC_KEXT4: case BC_KEXT5: case BC_KEXT6: case BC_KEXT7: {
+  case BC_KEXT4: case BC_KEXT5: case BC_KEXT6: case BC_KEXT7:
+  case BC_KEXT8: case BC_KEXT9: case BC_KEXT10: case BC_KEXT11:
+  case BC_KEXT12: case BC_KEXT13: case BC_KEXT14: case BC_KEXT15:
+  case BC_KEXT16: case BC_KEXT17: case BC_KEXT18: case BC_KEXT19:
+  case BC_KEXT20: case BC_KEXT21: case BC_KEXT22: case BC_KEXT23:
+  case BC_KEXT24: case BC_KEXT25: case BC_KEXT26: case BC_KEXT27:
+  case BC_KEXT28: case BC_KEXT29: case BC_KEXT30: case BC_KEXT31: {
 #ifdef STARVEJIT
     uint32_t kidx = ((uint32_t)(op - BC_KEXT0) << 16) + rc;
     cTValue *tv = &J->pt->kext[kidx];
@@ -4686,6 +4693,14 @@ void lj_record_ins(jit_State *J)
   case BC_IITERL:
 #endif
   case BC_ILOOP:
+#ifdef STARVEJIT
+    if (J->framedepth > 0 && J->pt &&
+        !(J->pt->flags & PROTO_VARARG) &&
+        !(J->pt->sj_mjit_flags & (SJ_MJIT_F_NO_BRIDGE | SJ_MJIT_F_DISABLED)))
+      J->pt->sj_mjit_flags |= (uint16_t)SJ_MJIT_F_BRIDGE_ME;
+#endif
+    lj_trace_err(J, LJ_TRERR_BLACKL);
+    break;
   case BC_IFUNCF:
 #ifdef STARVEJIT
     if (lj_ffrecord_mjitcall(J))
@@ -4895,6 +4910,9 @@ void lj_record_setup(jit_State *J)
 #ifdef STARVEJIT
   memset(J->sj_preclosed_uv, 0, sizeof(J->sj_preclosed_uv));
   J->sj_pic_entry_fn_ref = 0;
+  J->sj_ccall_fn = NULL;
+  J->sj_ccall_fn_tr = 0;
+  J->sj_ccall_last_safe_ofs = 0;
   J->sj_ret_pt = NULL;
   J->sj_last_ccall_ref = 0;
   J->sj_last_callxs_mut_ref = 0;

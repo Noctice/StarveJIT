@@ -47,7 +47,7 @@ Boolean toggles generally treat `"0"` (or case-insensitive `0`/`false`/`off`/`no
 
 ## 3. DST Engine Optimization Toggles (`dst/`)
 
-### Win64 Client-Exclusive (`dst/sj_dst_opt_win64.c`)
+### Win64 Client-Exclusive (`dst/opt/sj_dst_opt_win64.c`)
 
 | Variable | Default | Description |
 |---|---|---|
@@ -69,6 +69,8 @@ Boolean toggles generally treat `"0"` (or case-insensitive `0`/`false`/`off`/`no
 The Win64 client logs `RenderbufferRelease=ON` when the fix is active. DST's resource manager owns the GL renderbuffers, including the shared depth/stencil buffer. The fix skips two early deletions that use manager indices as GL names. It preserves deferred cleanup, shutdown and framebuffer status checks. A signature mismatch leaves both calls unchanged and logs `SKIP`. The fix does not address unrelated loading delays or other causes of `GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT`.
 
 When enabled, StarveJIT skips native FastAnim lookup and construction. It copies the primary vertex stream when DST uploads a Build, even if DST keeps no CPU copy. The first eligible draw bakes a local-space mesh for that Build and animation frame. Subsequent instances reuse the GPU buffer with their own world transform and colour. This reduces submissions within one instance. It does not batch separate entities.
+
+The v1.2.7 client plugin host yields `DrawAnimFrame` before dispatching a `plugin.json` entry such as `dst_animation_tween`. This also restores the child call, re-enables native FastAnim and releases CPU Build copies. BoneTrim and the mesh cache stay off for the rest of that process. Existing GPU buffers are released at renderer shutdown. Look for `yielded DrawAnimFrame` after the initial startup log. Ordinary Lua mods using only `modmain.lua` do not trigger this handoff.
 
 Ordinary world frames with 2–512 elements are eligible. The baker can read up to 65,532 input vertices. Each mesh must fit in 8,190 output vertices after simplification, including any grouped children. The non-skinned world and bloom shaders share geometry and keep their own render state. The cache accepts up to 32 sorted hidden layer hashes (including SNOW) and 32 symbol map entries. It compares hidden layers, hidden symbols and `OverrideSymbol` replacements (Build and symbol) on every lookup. Hidden elements and missing symbol frames are skipped before assigning texture pages. At least two drawable elements must remain.
 
@@ -104,7 +106,7 @@ After 60 seconds without a hit, frame entries expire on the renderer thread. Cle
 
 For a local comparison, set `STARVEJIT_REPORTS=0`, restart with the mesh switch set to `0` and then `1`, and compare the same camera and animation. Check `starvejit.log` for `AnimMeshCache=ON` and the first successful upload. Renderer shutdown logs peak source bytes, skipped allocations, hits, uploads, rejected frames, budget deferrals and estimated saved submissions relative to the per-element loop. Verify layering, opacity, snow and symbol changes before evaluating frame times.
 
-### Win64 Unified Dual-Profile Engine (`dst/sj_dst_opt_win64_server.c`)
+### Win64 Unified Dual-Profile Engine (`dst/opt/sj_dst_opt_win64_server.c`)
 
 Master switch is `STARVEJIT_DST_ENGINE_OPT=0`. Individual subsystem switches (all default `1`, set `0` to disable):
 
@@ -113,13 +115,13 @@ Master switch is `STARVEJIT_DST_ENGINE_OPT=0`. Individual subsystem switches (al
 - **Assets / Anim:** `STARVEJIT_DST_LOADLUA_OPT`, `STARVEJIT_DST_ANIM_CACHE_OPT`.
 - **Networking / RM3 / NetVars:** `STARVEJIT_DST_RM3_CLEAN_OPT` (master), `STARVEJIT_DST_RM3_SER_V3_OPT`, `STARVEJIT_DST_RM3_FULL_OPT`, `STARVEJIT_DST_RM3_VISMASK_OPT`, `STARVEJIT_DST_RM3_PRESER_OPT`, `STARVEJIT_DST_CLIENT_VIS_OPT`, `STARVEJIT_DST_NV_SET_FAST_OPT`.
 
-### Linux Dedicated Server (`dst/sj_dst_opt_linux.c`)
+### Linux Dedicated Server (`dst/opt/sj_dst_opt_linux.c`)
 
 Master switch is `STARVEJIT_DST_ENGINE_OPT=0`. Individual optimizations follow two legacy naming conventions (checked via `env_opt_enabled(opt_var, no_var)`):
 - Descriptive toggle: `STARVEJIT_DST_OPT_<FEATURE>=0` (e.g. `STARVEJIT_DST_OPT_PHYS_SLEEP_SKIP=0`, `STARVEJIT_DST_OPT_MULTITAG_FAST=0`, `STARVEJIT_DST_OPT_PREFAULT_IDLE_R33=0`).
 - Historical per-round kill switch: `STARVEJIT_NO_OPT<NN><LETTER>=1` (covering Rounds 19–34 / Opts `60A`–`75D`, plus `STARVEJIT_NO_PREFAULT_IDLE=1`).
 
-To list every active toggle for a specific optimization, grep `env_opt_enabled` in `dst/sj_dst_opt_linux.c`.
+To list every active toggle for a specific optimization, grep `env_opt_enabled` in `dst/opt/linux/`.
 
 ---
 
@@ -130,8 +132,8 @@ To list every active toggle for a specific optimization, grep `env_opt_enabled` 
 | `SENTRY_DSN` | Reporter & `diagnose.bat` | Fallback DSN when `dsn.txt` is absent (or override in test fixtures). **Test builds reject non-`127.0.0.1` endpoints.** Never pass an auth token as a DSN. |
 | `SENTRY_ENVIRONMENT` | Reporter & `diagnose.bat` | Set to `development` for local test captures (default: `production`). |
 | `SJ_DIAG_LANG`, `SJ_DIAG_KLEI_DIR`, `SJ_DIAG_STEAM_ROOT`, `SJ_DIAG_INSTALL_LOG`, `SJ_DIAG_FB_URL` | `diagnose.bat` | Override language (`en`/`zh-CN`), Klei log dir, Steam root, installer log path, or fallback upload URL in automated tests. |
-| `SJ_REPORTER_DIR` / `SJ_REPORTER_LINUX_DIR` | `tools/stage_reporter.sh` | Override production reporter staging directories (`lib/win64/StarveJIT` / `lib/StarveJIT`) during `package_release.sh` / `package_workshop.sh`. |
-| `STARVEJIT_DST_BIN_DIR` / `STARVEJIT_PGO_EXTRA_LUA` | `tools/build_pgo.sh` | Override Linux DST Dedicated Server `bin64/` path or add extra Lua training scripts during 3-stage PGO+LTO builds. |
+| `SJ_REPORTER_DIR` / `SJ_REPORTER_LINUX_DIR` | `tools/release/stage_reporter.sh` | Override production reporter staging directories (`lib/win64/StarveJIT` / `lib/StarveJIT`) during `package_release.sh` / `package_workshop.sh`. |
+| `STARVEJIT_DST_BIN_DIR` / `STARVEJIT_PGO_EXTRA_LUA` | `tools/release/build_pgo.sh` | Override Linux DST Dedicated Server `bin64/` path or add extra Lua training scripts during 3-stage PGO+LTO builds. |
 | `STARVEJIT_SERVER_DIR` | `tools/install.sh` | Override Linux dedicated server install directory. |
 | `DST_WIN64_SERVER` / `DST_WIN64_CLIENT` | `tools/verify_win64_rvas.py`, `tests/dst/test_win64_rvas.py` | Paths to Build 765779 Win64 Server and Client executables for PE64 RVA & disassembly verification. |
 | `STARVEJIT_WINE` | `tests/run_tests_win64.py` | Explicit path to `wine64`/`wine` binary for standalone Win64 VM smoke tests. |

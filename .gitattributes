@@ -1,0 +1,11 @@
+# Keep Workshop descriptions within Steam's 8,000-byte UTF-8 limit on Windows.
+workshop/description_*.txt text eol=lf
+
+# Keep release scripts executable by bash after a Windows checkout.
+*.sh text eol=lf
+dst/scripts/starvejit-dst-launch text eol=lf
+dst/scripts/starvejit-dst-win64-install text eol=lf
+dst/scripts/starvejit-dst-win64-uninstall text eol=lf
+
+# The tracked launchers already contain the exact CRLF bytes required by cmd.
+dst/scripts/*.bat -text

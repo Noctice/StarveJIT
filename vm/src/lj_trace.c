@@ -136,7 +136,11 @@ GCtrace * LJ_FASTCALL lj_trace_alloc(lua_State *L, GCtrace *T)
   size_t szins = (T->nins-T->nk)*sizeof(IRIns);
   size_t sz = sztr + szins +
 	      T->nsnap*sizeof(SnapShot) +
-	      T->nsnapmap*sizeof(SnapEntry);
+	      T->nsnapmap*sizeof(SnapEntry)
+#ifdef STARVEJIT
+	      + T->sj_tc_ovf_len*sizeof(SJSnapTcOvf)
+#endif
+	      ;
   GCtrace *T2 = lj_mem_newt_t(L, (MSize)sz, GCtrace, SJ_PROF_ALLOC_TRACE);
   char *p = (char *)T2 + sztr;
   T2->gct = ~LJ_TTRACE;
@@ -154,6 +158,8 @@ GCtrace * LJ_FASTCALL lj_trace_alloc(lua_State *L, GCtrace *T)
   T2->sj_mcode_alloc_sz = 0;
   T2->sj_mcode_kbot = NULL;
   T2->sj_mcode_kbot_sz = 0;
+  T2->sj_tc_ovf = NULL;
+  T2->sj_tc_ovf_len = T->sj_tc_ovf_len;
 #endif
   memcpy(p, T->ir + T->nk, szins);
   return T2;
@@ -177,6 +183,16 @@ static void trace_save(jit_State *J, GCtrace *T)
   p += szins;
   TRACE_APPENDVEC(snap, nsnap, SnapShot)
   TRACE_APPENDVEC(snapmap, nsnapmap, SnapEntry)
+#ifdef STARVEJIT
+  if (J->cur.sj_tc_ovf_len > 0) {
+    T->sj_tc_ovf = (SJSnapTcOvf *)p;
+    memcpy(p, J->cur.sj_tc_ovf, J->cur.sj_tc_ovf_len * sizeof(SJSnapTcOvf));
+    p += J->cur.sj_tc_ovf_len * sizeof(SJSnapTcOvf);
+  } else {
+    T->sj_tc_ovf = NULL;
+  }
+  J->cur.sj_tc_ovf_len = 0;
+#endif
   J->cur.traceno = 0;
   J->cur.sj_pic = NULL;
   J->curfinal = NULL;
@@ -238,7 +254,11 @@ void LJ_FASTCALL lj_trace_free(global_State *g, GCtrace *T)
   }
   lj_mem_free(g, T,
     ((sizeof(GCtrace)+7)&~7) + (T->nins-T->nk)*sizeof(IRIns) +
-    T->nsnap*sizeof(SnapShot) + T->nsnapmap*sizeof(SnapEntry));
+    T->nsnap*sizeof(SnapShot) + T->nsnapmap*sizeof(SnapEntry)
+#ifdef STARVEJIT
+    + T->sj_tc_ovf_len*sizeof(SJSnapTcOvf)
+#endif
+    );
 }
 
 /* Re-enable compiling a prototype by unpatching any modified bytecode. */
@@ -1755,6 +1775,10 @@ void lj_trace_freestate(global_State *g)
 #endif
   lj_mem_freevec(g, J->snapmapbuf, J->sizesnapmap, SnapEntry);
   lj_mem_freevec(g, J->snapbuf, J->sizesnap, SnapShot);
+#ifdef STARVEJIT
+  if (J->sj_tc_ovfbuf)
+    lj_mem_freevec(g, J->sj_tc_ovfbuf, J->sj_sizetcovf, SJSnapTcOvf);
+#endif
   lj_mem_freevec(g, J->irbuf + J->irbotlim, J->irtoplim - J->irbotlim, IRIns);
   lj_mem_freevec(g, J->trace, J->sizetrace, GCRef);
 #ifdef STARVEJIT
@@ -1912,6 +1936,10 @@ static void trace_start(jit_State *J)
   J->cur.ir = J->irbuf;
   J->cur.snap = J->snapbuf;
   J->cur.snapmap = J->snapmapbuf;
+#ifdef STARVEJIT
+  J->cur.sj_tc_ovf = J->sj_tc_ovfbuf;
+  J->cur.sj_tc_ovf_len = 0;
+#endif
   J->mergesnap = 0;
   J->needsnap = 0;
   J->bcskip = 0;
@@ -2844,7 +2872,11 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
 {
   GCtrace *P = traceref(J, J->parent);
   SnapShot *snap = &P->snap[J->exitno];
-  if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0))
+  if (LJ_UNLIKELY(J2G(J)->sj_ccall_depth > 0
+#ifdef STARVEJIT
+                  || J2GG(J)->sj_def_stack_n != 0
+#endif
+     ))
     return;
 #ifdef STARVEJIT
   if (snap->count == SNAPCOUNT_DONE) {
@@ -3018,6 +3050,55 @@ void LJ_FASTCALL lj_trace_stitch(jit_State *J, const BCIns *pc)
 
 
 #ifdef STARVEJIT
+/* Unpatch all active PIC hubs and direct side-trace exits back to exit stubs
+** when deferred resizestack transitions 0 -> 1, making T_parent -> T_side
+** unreachable while a suspended trace may still hold REF_BASE in oldst.
+*/
+void sj_trace_unpatch_all_exits(jit_State *J)
+{
+#if LJ_TARGET_X86ORX64
+  MSize N = J->sizetrace;
+  TraceNo i;
+  for (i = 1; i < N; i++) {
+    GCtrace *P = traceref(J, i);
+    if (!P || P == &J->cur || !P->mcode)
+      continue;
+#if LJ_TARGET_X64 && LJ_GC64
+    {
+      SJPIC *pic;
+      for (pic = P->sj_pic; pic != NULL; pic = pic->next) {
+        if (pic->exitno < P->nsnap) {
+          MCode *oldtarget = pic->stub ? pic->stub : pic->first_mcode;
+          if (oldtarget)
+            lj_asm_repatchexit(J, P, oldtarget, exitstub_addr(J, pic->exitno));
+        }
+      }
+    }
+#endif
+  }
+  for (i = 1; i < N; i++) {
+    GCtrace *C = traceref(J, i);
+    if (C && C != &J->cur && C->root != 0 && C->mcode) {
+      TraceNo pno = (TraceNo)C->ir[REF_BASE].op1;
+      ExitNo exitno = (ExitNo)C->ir[REF_BASE].op2;
+      if (pno && pno < N) {
+        GCtrace *P = traceref(J, pno);
+        if (P && P != &J->cur && P->mcode && exitno < P->nsnap) {
+#if LJ_TARGET_X64 && LJ_GC64
+          SJPIC *pic = sj_pic_find(P, exitno);
+          if (pic && (pic->stub || pic->first_mcode))
+            continue;
+#endif
+          lj_asm_repatchexit(J, P, C->mcode, exitstub_addr(J, exitno));
+        }
+      }
+    }
+  }
+#else
+  UNUSED(J);
+#endif
+}
+
 /* Execute deferred lj_trace_flushall once safely back in the interpreter.
 ** vm_exit_interp does not maintain L->top, so raise L->top safely above the
 ** caller frame and any live multres values before lj_trace_flushall (which
@@ -3026,26 +3107,31 @@ void LJ_FASTCALL lj_trace_stitch(jit_State *J, const BCIns *pc)
 void LJ_FASTCALL sj_trace_flush_deferred(lua_State *L, int32_t multres)
 {
   global_State *g = G(L);
-  if (g->sj_ccall_need_flush && g->sj_ccall_depth == 0 &&
-      tvref(g->jit_base) == NULL) {
-    ptrdiff_t old_top = savestack(L, L->top);
-    MSize cur_top_ofs = (L->top > L->base) ? (MSize)(L->top - L->base) : 0;
-    MSize frame_slots = curr_funcisL(L) ? (MSize)curr_proto(L)->framesize : 0;
-    MSize res_slots = (multres > 0) ? (MSize)multres : 0;
-    MSize safe_slots = frame_slots + res_slots;
-    if (cur_top_ofs > safe_slots)
-      safe_slots = cur_top_ofs;
-    if (L->base + safe_slots + LUA_MINSTACK >= tvref(L->maxstack)) {
-      if (L->top < L->base)
-        L->top = L->base;
-      lj_state_growstack(L, safe_slots + LUA_MINSTACK);
+  if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0))
+    sj_state_sync_and_relocate_deferred(L);
+  if (g->sj_ccall_depth == 0 && tvref(g->jit_base) == NULL) {
+    if (LJ_UNLIKELY(G2GG(g)->sj_def_stack_n != 0))
+      sj_state_drain_deferred_stacks(g);
+    if (g->sj_ccall_need_flush) {
+      ptrdiff_t old_top = savestack(L, L->top);
+      MSize cur_top_ofs = (L->top > L->base) ? (MSize)(L->top - L->base) : 0;
+      MSize frame_slots = curr_funcisL(L) ? (MSize)curr_proto(L)->framesize : 0;
+      MSize res_slots = (multres > 0) ? (MSize)multres : 0;
+      MSize safe_slots = frame_slots + res_slots;
+      if (cur_top_ofs > safe_slots)
+        safe_slots = cur_top_ofs;
+      if (L->base + safe_slots + LUA_MINSTACK >= tvref(L->maxstack)) {
+        if (L->top < L->base)
+          L->top = L->base;
+        lj_state_growstack(L, safe_slots + LUA_MINSTACK);
+      }
+      L->top = L->base + safe_slots;
+      g->sj_ccall_need_flush = 0;
+      if (LJ_UNLIKELY(sj_prof_vm_flag))
+        sj_prof_set_flush_reason_default(G2J(g), SJ_PROF_FLUSH_CCALL_DEFER);
+      lj_trace_flushall(L);
+      L->top = restorestack(L, old_top);
     }
-    L->top = L->base + safe_slots;
-    g->sj_ccall_need_flush = 0;
-    if (LJ_UNLIKELY(sj_prof_vm_flag))
-      sj_prof_set_flush_reason_default(G2J(g), SJ_PROF_FLUSH_CCALL_DEFER);
-    lj_trace_flushall(L);
-    L->top = restorestack(L, old_top);
   }
 }
 #endif
@@ -3126,6 +3212,10 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
     J->exitcode = 0;
     copyTV(L, &exiterr, L->top-1);
   }
+#ifdef STARVEJIT
+  if (LJ_UNLIKELY(L2GG(L)->sj_def_stack_n != 0))
+    sj_state_sync_and_relocate_deferred(L);
+#endif
 
 #ifdef EXITSTATE_PCREG
   J->parent = trace_exit_find(J, (MCode *)(intptr_t)ex->gpr[EXITSTATE_PCREG]);
@@ -3250,6 +3340,9 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
     G(L)->sj_ccall_poly_nwant = 0;
     G(L)->sj_ccall_poly_multres = 0;
     G(L)->sj_ccall_grow_need = 0;
+    if (LJ_UNLIKELY(L2GG(L)->sj_def_stack_n != 0 && G(L)->sj_ccall_depth == 0 &&
+                    tvref(G(L)->jit_base) == NULL))
+      sj_state_drain_deferred_stacks(G(L));
     if (LJ_UNLIKELY(G(L)->sj_ccall_need_flush && G(L)->sj_ccall_depth == 0)) {
       G(L)->sj_ccall_need_flush = 0;
       if (LJ_UNLIKELY(sj_prof_vm_flag))
@@ -3323,6 +3416,9 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
       if (is_m)
         L->top = L->base + cb + nw;
     }
+    if (LJ_UNLIKELY(L2GG(L)->sj_def_stack_n != 0 && G(L)->sj_ccall_depth == 0 &&
+                    tvref(G(L)->jit_base) == NULL))
+      sj_state_drain_deferred_stacks(G(L));
     if (LJ_UNLIKELY(G(L)->sj_ccall_need_flush && G(L)->sj_ccall_depth == 0)) {
       G(L)->sj_ccall_need_flush = 0;
       sj_was_poly = 1;

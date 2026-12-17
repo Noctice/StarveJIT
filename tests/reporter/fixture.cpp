@@ -1,5 +1,5 @@
 // This disposable process exercises the observer without a game or a network DSN.
-#include "../../dst/sj_telemetry.h"
+#include "../../dst/telemetry/sj_telemetry.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -8,7 +8,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
-#include "../../dst/sj_win_crash.h"
+#include "../../dst/telemetry/sj_win_crash.h"
 static bool no_dump;
 static const wchar_t *dump_path=L"donotstarvetogether_client.dmp";
 #define NOINLINE __declspec(noinline)
@@ -63,7 +63,7 @@ static LONG WINAPI write_dump(EXCEPTION_POINTERS *error)
 }
 static void delay(unsigned ms) { Sleep(ms); }
 #else
-#include "../../dst/sj_linux_crash.h"
+#include "../../dst/telemetry/sj_linux_crash.h"
 #include <sys/mman.h>
 #include <poll.h>
 #include <sys/resource.h>
@@ -139,7 +139,18 @@ int main(int argc, char **argv)
     for (unsigned i=1;i<=4;++i) sj_telemetry_add_range(page,0x10000000+i*0x1000000,4096,i);
     printf("%u\n",unsigned(pid));
     fflush(stdout);
-#ifndef _WIN32
+#ifdef _WIN32
+    {
+        HANDLE in_h = GetStdHandle(STD_INPUT_HANDLE);
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(in_h, nullptr, 0, nullptr, &avail, nullptr)) break;
+            if (avail > 0) break;
+            Sleep(60);
+            ++page->tick_count;
+        }
+    }
+#else
     pollfd input{STDIN_FILENO,POLLIN,0};
     while (poll(&input,1,60)==0) ++page->tick_count;
 #endif
@@ -153,7 +164,7 @@ int main(int argc, char **argv)
     if (mode=="exit_one") return 1;
     if (mode=="hang" || mode=="paused" || mode=="assert") {
 #ifdef _WIN32
-        if (mode=="hang") CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"SJTest",
+        if (mode=="hang" && page->is_client) CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"SJTest",
             WS_POPUP|WS_VISIBLE,-100,-100,1,1,nullptr,nullptr,nullptr,nullptr);
 #endif
         delay(2350);

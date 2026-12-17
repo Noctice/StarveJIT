@@ -472,8 +472,19 @@ if ($LocalPackage) {
     $script:installTarget = Join-Path $targets[0] 'bin64'
     $srcDll = Join-Path $LocalPackage 'bin64\dbghelp.dll'
     if (-not [IO.File]::Exists($srcDll)) { $srcDll = Join-Path $LocalPackage 'dbghelp.dll' }
-    if (-not [IO.File]::Exists($srcDll) -and (Split-Path $LocalPackage -Leaf) -eq 'dst') {
-        $srcDll = Join-Path $LocalPackage '..\lib\win64\dbghelp.dll'
+    if (-not [IO.File]::Exists($srcDll)) {
+        $pkgLeaf = Split-Path $LocalPackage -Leaf
+        $pkgParent = Split-Path $LocalPackage -Parent
+        if ($pkgLeaf -in @('dst', 'scripts') -and $pkgParent) {
+            if ($pkgLeaf -eq 'dst') {
+                $srcDll = Join-Path $pkgParent 'lib\win64\dbghelp.dll'
+            } elseif ((Split-Path $pkgParent -Leaf) -eq 'dst') {
+                $repoRoot = Split-Path $pkgParent -Parent
+                if ($repoRoot) { $srcDll = Join-Path $repoRoot 'lib\win64\dbghelp.dll' }
+            }
+        } elseif ([IO.File]::Exists((Join-Path $LocalPackage 'lib\win64\dbghelp.dll'))) {
+            $srcDll = Join-Path $LocalPackage 'lib\win64\dbghelp.dll'
+        }
     }
     Test-Package $srcDll
     Update-StarveJit $targets[0] $srcDll

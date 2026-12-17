@@ -414,6 +414,11 @@ TRef LJ_FASTCALL lj_opt_narrow_convert(jit_State *J)
       nc.mode = IRCONV_TOBIT;  /* Used only in the backpropagation cache. */
     } else {
       nc.mode = fins->op2;
+#ifdef STARVEJIT
+      if (fins->o == IR_CONV && !irt_isguard(fins->t) &&
+          (nc.mode & IRCONV_CONVMASK) == IRCONV_ANY)
+        return NEXTFOLD;
+#endif
     }
     if (narrow_conv_backprop(&nc, fins->op1, 0) <= 1)
       return narrow_conv_emit(J, &nc);
@@ -516,7 +521,7 @@ static TRef conv_str_tonum(jit_State *J, TRef tr, TValue *o)
   if (tref_isstr(tr)) {
     tr = emitir(IRTG(IR_STRTO, IRT_NUM), tr, 0);
     /* Would need an inverted STRTO for this rare and useless case. */
-    if (!lj_strscan_num(strV(o), o))  /* Convert in-place. Value used below. */
+    if (!lj_strscan_numL(J->L, strV(o), o))  /* Convert in-place. Value used below. */
       lj_trace_err(J, LJ_TRERR_BADTYPE);  /* Punt if non-numeric. */
   }
   return tr;

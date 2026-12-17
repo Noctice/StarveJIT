@@ -463,6 +463,7 @@ struct WinProcess final : Process {
     fs::path telemetry_file;
     ULONGLONG next_sample=0;
     ULONGLONG next_dll_sample=0;
+    uint64_t last_tick=0;
     std::map<uint64_t,DebugImage> images;
 
     void sample_third_party_dlls(Diagnostics &s) {
@@ -657,7 +658,13 @@ struct WinProcess final : Process {
             s.cpu_seconds=unsigned((ticks(kernel)+ticks(user))/10000000);
         }
     }
-    bool stalled(const Diagnostics &) override {
+    bool stalled(const Diagnostics &s) override {
+        if (!client) {
+            auto tick = s.telemetry.tick_count;
+            bool stuck = s.ready && !s.paused && s.telemetry.valid && tick && last_tick == tick;
+            last_tick = tick;
+            return stuck;
+        }
         struct Search { DWORD pid; HWND hwnd; } query{pid,nullptr};
         EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
             auto &q=*reinterpret_cast<Search *>(data);

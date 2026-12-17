@@ -104,9 +104,9 @@ make -C vm/src clean
 make VM_XCFLAGS="-DLUAJIT_DISABLE_FFI -DSTARVEJIT=1 -DSTARVEJIT_MCODE_DIAGNOSTICS=1" vm
 work=$(mktemp -d)
 STARVEJIT_MCODE_LOG="$work/methods.bin" STARVEJIT_MJIT=1 \
-  bin/starvejit tests/conformance/test_mjit_tree.lua
+  bin/starvejit tests/conformance/mjit/test_mjit_tree.lua
 python3 tools/sjcode.py "$work/methods.bin" test_mjit_tree.lua --kind method \
-  --summary --source tests/conformance/test_mjit_tree.lua --limit 1
+  --summary --source tests/conformance/mjit/test_mjit_tree.lua --limit 1
 python3 tools/sjcode.py "$work/methods.bin" --kind trace --limit 5
 ```
 

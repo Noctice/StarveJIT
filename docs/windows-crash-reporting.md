@@ -34,7 +34,7 @@
 
 ### Windows 诊断工具（`diagnose_windows.bat`）
 
-Windows 安装包与发布页均附带 `diagnose_windows.bat`（源码位于 `dst/starvejit-dst-win64-diagnose.bat`），用于排查安装失败、启动闪退、杀软拦截或代理 DLL 加载异常：
+Windows 安装包与发布页均附带 `diagnose_windows.bat`（源码位于 `dst/scripts/starvejit-dst-win64-diagnose.bat`），用于排查安装失败、启动闪退、杀软拦截或代理 DLL 加载异常：
 
 - **默认行为**：双击运行后采集系统/显卡/PowerShell 信息、DST 目录与 `dbghelp.dll` 状态（含 MOTW 标记）、安装日志、过滤后的 Windows 事件日志（Event `1000`/`1001`/`1026`，按 EXE PE `TimeDateStamp` / Event `1001` `P3:` 剔除旧版本残留记录）及近期日志，并自动上传至 Sentry 后输出一行诊断编号（Report ID）。上传前会对 SteamID、聊天记录、HostUrl 等敏感字段做脱敏处理，但仍可能包含本机路径与环境信息。
 - **仅本地保存不上传**：`diagnose_windows.bat --no-upload`（可配合 `--out <文件>`、`--note "症状"`、`--no-pause`）。开发测试时**禁止**在未加 `--no-upload` 且未指向 `127.0.0.1` 本地接收器的情况下运行。
@@ -54,13 +54,13 @@ On Windows the observer checks the logged dump name and the client or Master/Cav
 
 ### Windows diagnostic script (`diagnose_windows.bat`)
 
-`diagnose_windows.bat` (`dst/starvejit-dst-win64-diagnose.bat`) collects installation state, `dbghelp.dll` MOTW/import diagnostics, redacted DST/installer logs, and Windows Application/WER Event Log entries (`1000`/`1001`/`1026`, filtering stale Event `1001` `APPCRASH` entries via PE `TimeDateStamp` / `P3:` even when `dbghelp.dll` is absent). By default it uploads to Sentry and prints a one-line Report ID; pass `--no-upload` (optionally with `--out <file>`, `--note "<text>"`, `--no-pause`) for local-only diagnostics. Keep the `.bat` file strictly CRLF (no BOM) with an ASCII-only `cmd.exe` launcher preamble before `#__STARVEJIT_PS__`.
+`diagnose_windows.bat` (`dst/scripts/starvejit-dst-win64-diagnose.bat`) collects installation state, `dbghelp.dll` MOTW/import diagnostics, redacted DST/installer logs, and Windows Application/WER Event Log entries (`1000`/`1001`/`1026`, filtering stale Event `1001` `APPCRASH` entries via PE `TimeDateStamp` / `P3:` even when `dbghelp.dll` is absent). By default it uploads to Sentry and prints a one-line Report ID; pass `--no-upload` (optionally with `--out <file>`, `--note "<text>"`, `--no-pause`) for local-only diagnostics. Keep the `.bat` file strictly CRLF (no BOM) with an ASCII-only `cmd.exe` launcher preamble before `#__STARVEJIT_PS__`.
 
 A visible client window must stop responding for 60 seconds after a 90-second startup grace period. A ready, unpaused Linux server must have a valid heartbeat that stops advancing for 90 seconds. A long load can look like a hang. The reporter does not terminate the game. Live dump capture or reading Linux kernel stacks can fail under platform restrictions. Linux stack depth depends on available unwind information and frame pointers. Static symbol files cannot resolve dynamically compiled Lua to source automatically.
 
 ## Build and verify
 
-Use C++17. Linux uses dynamically loaded libcurl 4 for HTTPS. The x86-64 signal recorder loads libunwind.so.8 at runtime, including when built without development headers. If the runtime is missing, only the fault PC and a best-effort frame-pointer walk are available. MinGW builds use static C++ runtime libraries and system WinHTTP. Windows builds can also use Visual Studio 2022 x64, CMake 3.24+ and `./tools/build_reporter.ps1`. No Sentry SDK download is needed.
+Use C++17. Linux uses dynamically loaded libcurl 4 for HTTPS. The x86-64 signal recorder loads libunwind.so.8 at runtime, including when built without development headers. If the runtime is missing, only the fault PC and a best-effort frame-pointer walk are available. MinGW builds use static C++ runtime libraries and system WinHTTP. Windows builds can also use Visual Studio 2022 x64, CMake 3.24+ and `./tools/release/build_reporter.ps1`. No Sentry SDK download is needed.
 
 ```sh
 make dst
@@ -76,9 +76,9 @@ The standalone targets are `make reporter-linux` and `make reporter-win64`. Pack
 Generate one Breakpad symbol file per matching DLL or ELF build with LLVM tools. Preserve the original unstripped binaries. Stripped shared objects may expose only dynamic symbols.
 
 ```sh
-python3 tools/reporter_symbols.py lib/win64/dbghelp.dll build/dbghelp.sym
-python3 tools/reporter_symbols.py lib/libstarvejit.so build/starvejit.sym
-python3 tools/reporter_symbols.py lib/libstarvejit_dst.so build/starvejit_dst.sym
+python3 tools/release/reporter_symbols.py lib/win64/dbghelp.dll build/dbghelp.sym
+python3 tools/release/reporter_symbols.py lib/libstarvejit.so build/starvejit.sym
+python3 tools/release/reporter_symbols.py lib/libstarvejit_dst.so build/starvejit_dst.sym
 ```
 
 The integration suite uses disposable child processes and an isolated `127.0.0.1` loopback HTTP receiver. Never distribute fixture builds, and **never run `diagnose_windows.bat` during development without `--no-upload` or a `127.0.0.1` `SENTRY_DSN`**.

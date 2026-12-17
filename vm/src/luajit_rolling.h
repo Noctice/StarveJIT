@@ -128,6 +128,9 @@ LUA_API int starvejit_table_nested_has_key(lua_State *L, int map_idx,
 LUA_API void *starvejit_newuserdata_mt_nothrow(lua_State *L, size_t sz,
                                                int mt_ref, void **payload_out);
 LUA_API void *starvejit_newuserdata_mt_push(lua_State *L, size_t sz, int mt_ref);
+#define SJ_COMP_MT_SAFE   1u
+#define SJ_COMP_MT_UNSAFE 2u
+#define SJ_COMP_MT_PROP   3u
 LUA_API int starvejit_check_components_no_field(lua_State *L, int ents_idx,
                                                 uint32_t guid,
                                                 const char *field_name,
@@ -148,6 +151,23 @@ LUA_API int starvejit_filter_dirty_events(lua_State *L, int ents_idx,
                                           const uint32_t *ev_lens,
                                           size_t ev_count,
                                           uint8_t *skip_mask);
+#define STARVEJIT_HAS_R6_VM_HELPERS 1
+LUA_API int starvejit_filter_dirty_events_ex(lua_State *L, int ents_idx,
+                                             uint32_t guid, int sg_brain_ok,
+                                             const void *stock_sg_mt,
+                                             const void *stock_sg_islist_fn,
+                                             const void *stock_brain_push_fn,
+                                             const void **brain_mt_cache,
+                                             uint8_t *brain_mt_state,
+                                             uint32_t brain_mt_mask,
+                                             const char *const *ev_ptrs,
+                                             const uint32_t *ev_lens,
+                                             size_t ev_count,
+                                             uint8_t *skip_mask,
+                                             const void *expected_es_mt);
+LUA_API const void *starvejit_find_interned_str_pin(lua_State *L,
+                                                    const char *str,
+                                                    size_t len);
 LUA_API int starvejit_read_dense_u16_array(lua_State *L, int idx,
                                            uint16_t *out, int max_n);
 LUA_API int starvejit_read_dense_u16_table(void *tab_ptr,
@@ -293,6 +313,11 @@ LUA_API int luaSJ_find_trace_by_pc(lua_State *L, uintptr_t pc,
 /* Lock-free check: returns 1 if a JIT trace is active (jit_base != NULL). */
 #define STARVEJIT_HAS_IN_JIT 1
 LUA_API int luaSJ_in_jit(lua_State *L);
+
+/* Cold-path diagnostic hook fired once on unexpected Direct-Bridge C-API re-entry. */
+#define STARVEJIT_HAS_DIRECT_REENTRY_CB 1
+typedef void (*SJDirectReentryCB)(lua_State *L, void *retaddr);
+LUA_API void starvejit_set_direct_reentry_cb(lua_State *L, SJDirectReentryCB cb);
 
 /* Gate FFI numeric literal suffixes (1LL/1ULL/1i) to plugin chunk imports only. */
 #define STARVEJIT_HAS_FFI_LEX_ALLOW 1

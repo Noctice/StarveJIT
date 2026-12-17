@@ -5,10 +5,10 @@ StarveJIT Win64 Dual-Profile RVA Verifier (Build 765779)
 Reads BOTH build 765779 Win64 DST executables:
   - dontstarve_dedicated_server_nullrenderer_x64.exe
   - dontstarve_steam_x64.exe
-and checks the RVAs in dst/sj_dst_win64_rvas.h:
+and checks the RVAs in dst/opt/sj_dst_win64_rvas.h:
   1. PE64 header identity (TimeDateStamp, SizeOfImage, EntryPoint)
   2. Exact PE section placement (.text / .rdata / .data) & zero RVA collisions
-  3. Profile field references in dst/sj_dst_opt_win64_server.c
+  3. Profile field references in dst/opt/sj_dst_opt_win64_server.c
   4. Prologue byte verification for all hooked/verified functions & mid-function
      patch sites (including explicit client KLEI_ASSERT prologue checks)
   5. Cross-EXE .pdata function boundary & normalized instruction fingerprint
@@ -40,9 +40,9 @@ DEFAULT_CLI = (
 )
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_HDR = os.path.join(REPO_ROOT, "dst", "sj_dst_win64_rvas.h")
-DEFAULT_SRV_C = os.path.join(REPO_ROOT, "dst", "sj_dst_opt_win64_server.c")
-DEFAULT_INJ_C = os.path.join(REPO_ROOT, "dst", "sj_dst_inject_win64.c")
+DEFAULT_HDR = os.path.join(REPO_ROOT, "dst", "opt", "sj_dst_win64_rvas.h")
+DEFAULT_SRV_C = os.path.join(REPO_ROOT, "dst", "opt", "sj_dst_opt_win64_server.c")
+DEFAULT_INJ_C = os.path.join(REPO_ROOT, "dst", "inject", "sj_dst_inject_win64.c")
 
 LUNA_THUNK_SIG = bytes([
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83,
@@ -96,6 +96,33 @@ KNOWN_CLIENT_BODY_DIFF = {
 NON_RVA_FIELDS = {
     "timestamp", "size_of_image", "is_client", "island_anchor", "np_is_hosting_off"
 }
+
+_LOCAL_INC_RE = re.compile(
+    r'^\s*#\s*include\s+"([^"]+\.inc)"\s*(?:/\*.*?\*/\s*|//[^\n]*)?$'
+)
+
+
+def read_c_with_includes(path, _seen=None):
+    """Read a C/H source file, recursively expanding local `#include \"*.inc\"` slices."""
+    abs_path = os.path.realpath(path)
+    seen = set() if _seen is None else _seen
+    if abs_path in seen:
+        raise ValueError(f"Circular .inc include detected: {path}")
+    next_seen = seen | {abs_path}
+    base_dir = os.path.dirname(os.path.abspath(path))
+    out = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = _LOCAL_INC_RE.match(line.rstrip("\r\n"))
+            if m:
+                inc_path = os.path.normpath(os.path.join(base_dir, m.group(1)))
+                child = read_c_with_includes(inc_path, next_seen)
+                out.append(child)
+                if child and not child.endswith("\n"):
+                    out.append("\n")
+            else:
+                out.append(line)
+    return "".join(out)
 
 
 class PE64:
@@ -253,8 +280,7 @@ def named_calls(pe, profile, instructions):
 
 def parse_rva_header(hdr_path):
     """Parse struct definitions & both static const profiles directly from C header."""
-    with open(hdr_path) as f:
-        src = f.read()
+    src = read_c_with_includes(hdr_path)
 
     # Parse sub-struct field names
     substructs = {}
@@ -361,12 +387,11 @@ def parse_rva_header(hdr_path):
 
 def parse_srv_c_metadata(srv_c_path, header_path):
     """Read the same profile fields, expected bytes and masks as the installer."""
-    with open(srv_c_path) as f:
-        src = re.sub(r"/\*.*?\*/|//[^\n]*", "", f.read(), flags=re.S)
-    with open(header_path) as f:
-        indices = {name: int(idx) for name, idx in re.findall(
-            r"(SJ_WIN64_LUNA_\w+)\s*=\s*(\d+)", f.read()
-        )}
+    src = re.sub(r"/\*.*?\*/|//[^\n]*", "", read_c_with_includes(srv_c_path), flags=re.S)
+    hdr_src = read_c_with_includes(header_path)
+    indices = {name: int(idx) for name, idx in re.findall(
+        r"(SJ_WIN64_LUNA_\w+)\s*=\s*(\d+)", hdr_src
+    )}
     refs = set(re.findall(r"g_srv_rvas->(\w+\.\w+)", src))
     specs = re.findall(r'\{\s*(SJ_WIN64_LUNA_\w+)\s*,\s*"([^"]+)"', src)
     fast = re.findall(r'luna\[(SJ_WIN64_LUNA_\w+)\]\.reg_table_rva\s*,\s*"([^"]+)"', src)
@@ -417,8 +442,7 @@ def parse_srv_c_metadata(srv_c_path, header_path):
 
 def parse_inject_c_metadata(inj_c_path):
     """Read stdlib RVA references and prologue signatures from sj_dst_inject_win64.c."""
-    with open(inj_c_path) as f:
-        src = re.sub(r"/\*.*?\*/|//[^\n]*", "", f.read(), flags=re.S)
+    src = re.sub(r"/\*.*?\*/|//[^\n]*", "", read_c_with_includes(inj_c_path), flags=re.S)
     refs = set(re.findall(r"g_rvas->(\w+\.\w+)", src))
     signatures = {}
     for m in re.finditer(

@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import threading
@@ -99,7 +100,7 @@ def native(path):
 @unittest.skipUnless(os.name == "nt", "Windows batch diagnostics")
 class TestDiagnose(unittest.TestCase):
     def test_ascii_launcher(self):
-        script = (ROOT / "dst/starvejit-dst-win64-diagnose.bat").read_bytes()
+        script = (ROOT / "dst/scripts/starvejit-dst-win64-diagnose.bat").read_bytes()
         launcher, marker, _ = script.partition(b"\n#__STARVEJIT_PS__")
         self.assertTrue(marker and launcher.isascii())
 
@@ -131,7 +132,7 @@ class TestDiagnose(unittest.TestCase):
                    SJ_DIAG_KLEI_DIR=str(root), STARVEJIT_DST_LOG=str(injector),
                    SENTRY_ENVIRONMENT="development", SJ_DIAG_FB_URL="")
         report = root / "report.txt"
-        args = ["cmd.exe", "/d", "/c", r"dst\starvejit-dst-win64-diagnose.bat", root,
+        args = ["cmd.exe", "/d", "/c", r"dst\scripts\starvejit-dst-win64-diagnose.bat", root,
                 "--no-pause", "--note", "诊断 test", "--out", report]
         offline = subprocess.run([*args, "--no-upload"], cwd=ROOT, env=dict(env, SJ_DIAG_LANG="en"),
                                  capture_output=True, timeout=60, check=True)
@@ -218,7 +219,7 @@ P7: c0000374</Message></RenderingInfo>
         base_env = dict(os.environ, SENTRY_DSN=f"http://abc@127.0.0.1:{httpd.server_port}/1",
                         SJ_DIAG_KLEI_DIR=str(root), STARVEJIT_DST_LOG=str(root / "missing.log"),
                         SENTRY_ENVIRONMENT="development", SJ_DIAG_FB_URL="", SJ_DIAG_LANG="en")
-        args = ["cmd.exe", "/d", "/c", r"dst\starvejit-dst-win64-diagnose.bat", str(root), "--no-pause"]
+        args = ["cmd.exe", "/d", "/c", r"dst\scripts\starvejit-dst-win64-diagnose.bat", str(root), "--no-pause"]
         subprocess.run(args, cwd=ROOT, env=dict(base_env, SJ_DIAG_WER_XML=str(wer_stale)),
                        capture_output=True, timeout=60, check=True)
         ev, files = unpack(httpd.received[-1][2])
@@ -271,7 +272,7 @@ P7: c0000374</Message></RenderingInfo>
                    SJ_DIAG_STEAM_ROOT=str(steam), SJ_DIAG_KLEI_DIR=str(klei),
                    STARVEJIT_DST_LOG=str(root / "missing.log"),
                    SENTRY_ENVIRONMENT="development", SJ_DIAG_FB_URL="", SJ_DIAG_LANG="en")
-        args = ["cmd.exe", "/d", "/c", r"dst\starvejit-dst-win64-diagnose.bat", "--no-pause"]
+        args = ["cmd.exe", "/d", "/c", r"dst\scripts\starvejit-dst-win64-diagnose.bat", "--no-pause"]
         subprocess.run(args, cwd=ROOT, env=env, capture_output=True, timeout=60, check=True)
         ev, files = unpack(httpd.received[-1][2])
         self.assertEqual(ev["tags"]["dst.build"], "765779")
@@ -328,7 +329,7 @@ class TestReporter(unittest.TestCase):
 
     def run_case(self, mode="clean", body="", role=ROLE, stale=False, later=None, enabled=None,
                  prefix=START, no_page=False, expected=0, during=None, shard=None, parallel=False,
-                 coarse=False, fixture_bin=None):
+                 coarse=False, fixture_bin=None, monitor_bin=None):
         work = self.cwd / shard if shard else self.cwd
         work.mkdir(exist_ok=True)
         if not parallel:
@@ -354,7 +355,7 @@ class TestReporter(unittest.TestCase):
                 (work / "injector.log").write_text(
                     f"[StarveJIT pid={pid+1}] other process\n" +
                     f"[StarveJIT pid={pid}] native bridge ready\n" * 3, encoding="utf8")
-                cmd = [*PREFIX, MONITOR, "--watch", str(pid), native(log), role, "on"]
+                cmd = [*PREFIX, monitor_bin or MONITOR, "--watch", str(pid), native(log), role, "on"]
                 if not no_page:
                     cmd.append(native(page))
                 watcher = subprocess.Popen(cmd, cwd=work, env=env, stdout=output, stderr=output)
@@ -893,6 +894,324 @@ scripts/widgets/widget.lua:364 in (method) Kill (Lua) <352-375>
         e_sep, _ = self.single("LuaError", body=unstamped_sep)
         self.assertEqual(e_sep["exception"]["values"][0]["value"], "Lua runtime error")
 
+    def test_console_typo_noise_filter(self):
+        # ExecuteConsoleCommand() runs pcall(fn) + nolineprint(r) with NO
+        # "LUA ERROR stack traceback:" block. Suppress header-only remote console
+        # errors (same timestamp as ReceiveRemoteExecute / Remote execute:) and
+        # local inline [string "..."]:1 snippets, while preserving real load-time
+        # .lua errors and all errors with a stack traceback.
+
+        # 1a. Remote console typo with inline snippet + intermediate print line
+        #     on same timestamp, followed by a later stamped line -> suppressed.
+        remote_inline = (
+            '[00:08:21]: [(KU_abc12345) PlayerName] ReceiveRemoteExecute(c_findnext("pond",10):Remove())\n'
+            "[00:08:21]: Could not find any objects matching 'pond'.\n"
+            '[00:08:21]: [string "c_findnext("pond",10):Remove()"]:1: attempt to index a nil value\n'
+            "[00:08:22]: Sim unpaused\n"
+        )
+        self.assertEqual(self.run_case(body=remote_inline), [])
+
+        # 1b. Remote console calling into a .lua mod file (STARVEJIT-85) with NO
+        #     traceback on same timestamp -> suppressed BOTH with a following line
+        #     on a different second AND at EOF (very last line of log).
+        remote_lua_eof = (
+            "[00:05:12]: [(KU_abc12345) PlayerName] ReceiveRemoteExecute("
+            "TheSim:FindEntities(c.Transform:GetWorldPosition(),30,{'_combat'}))\n"
+            '[00:05:12]: [string "../mods/workshop-3193922031/postinit/sim.lua"]:175: '
+            "bad argument #3 to '_FindEntities' (number expected, got table)\n"
+        )
+        self.assertEqual(self.run_case(body=remote_lua_eof), [])
+        self.assertEqual(self.run_case(body=remote_lua_eof + "[00:05:13]: next tick\n"), [])
+
+        # Also cover "Remote execute:" prefix + command text containing ".lua:1:"
+        remote_prefix = (
+            '[00:05:14]: Remote execute: print("foo.lua:1: test")\n'
+            '[00:05:14]: [string "../mods/workshop-3193922031/postinit/sim.lua"]:175: '
+            "bad argument #3 to '_FindEntities' (number expected, got table)\n"
+        )
+        self.assertEqual(self.run_case(body=remote_prefix), [])
+
+        # 1c. Local client inline console typos (STARVEJIT-8Z / 8B / 7S) with NO
+        #     traceback -> suppressed BOTH at EOF and followed by a stamped line.
+        local_eof = '[00:12:34]: [string "DMJ_State()"]:1: variable \'DMJ_State\' is not declared\n'
+        self.assertEqual(self.run_case(body=local_eof), [])
+        local_multi = (
+            '[00:12:35]: [string "c_select()：Remove()"]:1: variable \'：Remove\' is not declared\n'
+            '[00:12:36]: [string "·print(ThePlayer)"]:1: variable \'·print\' is not declared\n'
+            "[00:12:37]: ordinary diagnostic line\n"
+        )
+        self.assertEqual(self.run_case(body=local_multi), [])
+
+        # 2a. Negative: real load-time .lua syntax error (NO traceback) MUST report
+        #     (including full mod path, bare .lua filename, and truncated path with /).
+        load_err = '[00:00:05]: [string "../mods/workshop-123/modmain.lua"]:1: unexpected symbol near \'=\'\n'
+        e_load, _ = self.single("LuaError", body=load_err)
+        ex_load = e_load["exception"]["values"][0]
+        self.assertEqual(ex_load["value"], "unexpected symbol near '='")
+        self.assertEqual(ex_load["stacktrace"]["frames"][-1]["filename"], "../mods/workshop-123/modmain.lua")
+
+        bare_lua_err = '[00:00:05]: [string "modmain.lua"]:1: unexpected symbol near \'=\'\n[00:00:06]: next\n'
+        e_bare, _ = self.single("LuaError", body=bare_lua_err)
+        self.assertEqual(e_bare["exception"]["values"][0]["stacktrace"]["frames"][-1]["filename"], "modmain.lua")
+
+        trunc_path_err = (
+            '[00:00:05]: [string "../mods/workshop-123/scripts/very_long_file_..."]:1: unexpected symbol\n'
+        )
+        e_trunc, _ = self.single("LuaError", body=trunc_path_err)
+        self.assertEqual(e_trunc["exception"]["values"][0]["value"], "unexpected symbol")
+
+        # 2b. Negative: real crash WITH "LUA ERROR stack traceback:" on the EXACT
+        #     SAME timestamp as ReceiveRemoteExecute MUST STILL REPORT!
+        remote_with_tb = (
+            '[00:08:21]: [(KU_abc12345) PlayerName] ReceiveRemoteExecute(c_spawn("broken_prefab"))\n'
+            '[00:08:21]: [string "../mods/workshop-123/prefabs/broken.lua"]:42: '
+            "attempt to index field 'foo' (a nil value)\n"
+            "LUA ERROR stack traceback:\n"
+            "../mods/workshop-123/prefabs/broken.lua:42 in (local) fn (Lua) <30-50>\n"
+        )
+        e_tb, _ = self.single("LuaError", body=remote_with_tb)
+        ex_tb = e_tb["exception"]["values"][0]
+        self.assertEqual(ex_tb["value"], "attempt to index field 'foo' (a nil value)")
+        self.assertEqual(ex_tb["stacktrace"]["frames"][-1]["filename"], "../mods/workshop-123/prefabs/broken.lua")
+
+        # Inline [string "..."]:1 WITH a stack traceback MUST ALSO STILL REPORT!
+        inline_with_tb = (
+            '[00:08:21]: [string "DMJ_State()"]:1: variable \'DMJ_State\' is not declared\n'
+            "LUA ERROR stack traceback:\n"
+            '[string "DMJ_State()"]:1 in main chunk\n'
+            "../mods/workshop-123/modmain.lua:50 in (local) eval (Lua) <45-55>\n"
+        )
+        e_in_tb, _ = self.single("LuaError", body=inline_with_tb)
+        self.assertEqual(e_in_tb["exception"]["values"][0]["value"], "variable 'DMJ_State' is not declared")
+
+        # 2c. Negative: real .lua error on a DIFFERENT timestamp after
+        #     ReceiveRemoteExecute MUST STILL REPORT!
+        diff_stamp = (
+            '[00:08:21]: [(KU_abc12345) PlayerName] ReceiveRemoteExecute(print("ok"))\n'
+            '[00:08:22]: [string "../mods/workshop-3193922031/postinit/sim.lua"]:175: '
+            "bad argument #3 to '_FindEntities' (number expected, got table)\n"
+        )
+        e_diff, _ = self.single("LuaError", body=diff_stamp)
+        ex_diff = e_diff["exception"]["values"][0]
+        self.assertEqual(ex_diff["value"], "bad argument #3 to '_FindEntities' (number expected, got table)")
+        self.assertEqual(ex_diff["stacktrace"]["frames"][-1]["filename"], "../mods/workshop-3193922031/postinit/sim.lua")
+
+        # 2d. B01: An unstamped header following ReceiveRemoteExecute MUST NOT inherit
+        #     the stale remote-exec timestamp and MUST still report.
+        unstamped_after_remote = (
+            '[00:08:21]: [(KU_abc12345) PlayerName] ReceiveRemoteExecute(print("ok"))\n'
+            "[00:08:21]: MOD ERROR: mymod: Error loading mod!\n"
+            '[string "../mods/mymod/modmain.lua"]:10: real unstamped load error\n'
+        )
+        e_unst, _ = self.single("LuaError", body=unstamped_after_remote)
+        self.assertEqual(e_unst["exception"]["values"][0]["value"], "real unstamped load error")
+
+        # 2e. B01: Crash-logger wrapped headers (ERROR\t and Insight Text:\t) MUST bypass
+        #     Rule A / Rule B console suppression.
+        wrapped_remote = (
+            '[00:08:21]: [(KU_abc12345) PlayerName] ReceiveRemoteExecute(print("ok"))\n'
+            '[00:08:21]: ERROR\t[string "../mods/mymod/modmain.lua"]:10: wrapped remote crash\n'
+        )
+        e_wrap1, _ = self.single("LuaError", body=wrapped_remote)
+        self.assertEqual(e_wrap1["exception"]["values"][0]["value"], "wrapped remote crash")
+
+        wrapped_inline = (
+            '[00:08:21]: [workshop-2189004162 (Insight)]:\t\tText:\t[string "expr"]:1: wrapped inline crash\n'
+        )
+        e_wrap2, _ = self.single("LuaError", body=wrapped_inline)
+        self.assertEqual(e_wrap2["exception"]["values"][0]["value"], "wrapped inline crash")
+
+        # 2f. B02: Rule A consumes last_remote_exec_stamp after ONE suppression so a
+        #     second unrelated .lua error later in the same second is NOT swallowed.
+        one_shot_remote = (
+            '[00:08:21]: [(KU_abc12345) PlayerName] ReceiveRemoteExecute(bad())\n'
+            '[00:08:21]: [string "bad()"]:1: attempt to call global \'bad\' (a nil value)\n'
+            '[00:08:21]: [string "../mods/workshop-123/real.lua"]:42: real same-second mod error\n'
+        )
+        e_oneshot, _ = self.single("LuaError", body=one_shot_remote)
+        self.assertEqual(e_oneshot["exception"]["values"][0]["value"], "real same-second mod error")
+        self.assertEqual(
+            e_oneshot["exception"]["values"][0]["stacktrace"]["frames"][-1]["filename"],
+            "../mods/workshop-123/real.lua",
+        )
+
+        # 2g. B18: Consecutive unstamped headers (not chained via "Error in modimport")
+        #     MUST commit the first header rather than silently dropping it.
+        consec_unstamped = (
+            '[00:09:00]: MOD ERROR: batch load\n'
+            '[string "../mods/mod_a/a.lua"]:10: first unstamped error\n'
+            '[string "../mods/mod_b/b.lua"]:20: second unstamped error\n'
+        )
+        ev_consec = self.run_case(body=consec_unstamped)
+        self.assertEqual(len(ev_consec), 2)
+        self.assertEqual(
+            [ev["exception"]["values"][0]["value"] for ev, _ in ev_consec],
+            ["first unstamped error", "second unstamped error"],
+        )
+
+        # 2h. 2B-08: Wrapped outer Error in modimport header chained to an inline
+        #     [string "bootstrap"]:1 inner error (no traceback) MUST preserve
+        #     header_wrapped provenance and still report (both unstamped & stamped).
+        wrapped_modimport_unstamped = (
+            '[00:08:21]: ERROR\t[string "scripts/mods.lua"]:310: Error in modimport: mymod importing bootstrap!\n'
+            '[string "bootstrap"]:1: attempt to index a nil value\n'
+        )
+        e_wmi1, _ = self.single("LuaError", body=wrapped_modimport_unstamped)
+        self.assertEqual(e_wmi1["exception"]["values"][0]["value"], "attempt to index a nil value")
+
+        wrapped_modimport_stamped = (
+            '[00:08:21]: ERROR\t[string "scripts/mods.lua"]:310: Error in modimport: mymod importing bootstrap!\n'
+            '[00:08:21]: [string "bootstrap"]:1: stamped nested modimport failure\n'
+        )
+        e_wmi2, _ = self.single("LuaError", body=wrapped_modimport_stamped)
+        self.assertEqual(e_wmi2["exception"]["values"][0]["value"], "stamped nested modimport failure")
+
+        # 2i. 2B-09: Genuine Lua error quoting [(KU_abc) Player] ReceiveRemoteExecute(...)
+        #     inside the error message MUST NOT be swallowed as a remote-exec banner.
+        quoted_remote_str = (
+            '[00:08:21]: [string "../mods/workshop-123/modmain.lua"]:42: '
+            'failed on [(KU_abc12345) PlayerName] ReceiveRemoteExecute(foo())\n'
+        )
+        e_qr1, _ = self.single("LuaError", body=quoted_remote_str)
+        self.assertEqual(
+            e_qr1["exception"]["values"][0]["value"],
+            "failed on [(KU_abc12345) PlayerName] ReceiveRemoteExecute(foo())",
+        )
+
+        quoted_remote_path = (
+            '[00:08:21]: scripts/networkclientrpc.lua:99: '
+            'unexpected [(KU_abc12345) PlayerName] ReceiveRemoteExecute(bar())\n'
+        )
+        e_qr2, _ = self.single("LuaError", body=quoted_remote_path)
+        self.assertEqual(
+            e_qr2["exception"]["values"][0]["value"],
+            "unexpected [(KU_abc12345) PlayerName] ReceiveRemoteExecute(bar())",
+        )
+
+    def test_plain_debug_traceback_and_unstamped_header_in_collecting(self):
+        # P1-3: Ordinary print(debug.traceback()) with 8 Lua 5.1 stack frames
+        # MUST produce 0 LuaErrors (never spam Sentry or burn quota).
+        diag_tb = (
+            "[00:01:20]: stack traceback:\n"
+            "\tscripts/foo.lua:42: in function 'update'\n"
+            '\t[string "../mods/mod_a/main.lua"]:18: in function \'tick\'\n'
+            "\t[C]: in function 'xpcall'\n"
+            "\t(tail call): ?\n"
+            "\tscripts/bar.lua:99: in function <scripts/bar.lua:80>\n"
+            "\tscripts/baz.lua:12: in ?\n"
+            "\tscripts/util.lua:50: in (local) helper (Lua)\n"
+            "\tscripts/main.lua:10: in main chunk\n"
+        )
+        self.assertEqual(self.run_case(body=diag_tb), [])
+
+        # Diagnostic print(debug.traceback("note")) and stamped per-line frames -> 0 LuaErrors.
+        diag_note_tb = (
+            "[00:01:20]: diagnostic trace note\n"
+            "stack traceback:\n"
+            "\tscripts/foo.lua:42: in function 'update'\n"
+            "\tscripts/main.lua:10: in main chunk\n"
+            "[00:01:21]: stack traceback:\n"
+            "[00:01:21]: \tscripts/foo.lua:42: in function 'update'\n"
+            "[00:01:21]: scripts/main.lua:10: in main chunk\n"
+        )
+        self.assertEqual(self.run_case(body=diag_note_tb), [])
+
+        # Genuine error header followed by plain "stack traceback:" -> 1 LuaError with full traceback.
+        real_plain_tb = (
+            '[00:01:22]: [string "../mods/mymod/modmain.lua"]:42: attempt to index a nil value\n'
+            "stack traceback:\n"
+            "\t../mods/mymod/modmain.lua:42: in function 'broken'\n"
+            "\t[C]: in function 'xpcall'\n"
+            "\tscripts/main.lua:10: in main chunk\n"
+        )
+        e_real, _ = self.single("LuaError", body=real_plain_tb)
+        ex_real = e_real["exception"]["values"][0]
+        self.assertEqual(ex_real["value"], "attempt to index a nil value")
+        frames_real = [f["filename"] for f in ex_real["stacktrace"]["frames"]]
+        self.assertEqual(frames_real, ["scripts/main.lua", "[C]", "../mods/mymod/modmain.lua"])
+        self.assertEqual(ex_real["stacktrace"]["frames"][-1]["function"], "broken")
+
+        # P2-9: A genuine non-indented unstamped error header arriving right after
+        # traceback frames while collecting MUST commit the prior trace and capture the new error.
+        back_to_back = (
+            '[00:02:00]: [string "../mods/mod_a/a.lua"]:10: first trace error\n'
+            "LUA ERROR stack traceback:\n"
+            "../mods/mod_a/a.lua:10 in (local) fn_a (Lua) <8-14>\n"
+            '[string "../mods/mod_b/b.lua"]:20: second unstamped error\n'
+            "LUA ERROR stack traceback:\n"
+            "../mods/mod_b/b.lua:20 in (local) fn_b (Lua) <18-24>\n"
+        )
+        ev_b2b = self.run_case(body=back_to_back)
+        self.assertEqual(len(ev_b2b), 2)
+        self.assertEqual(
+            [ev["exception"]["values"][0]["value"] for ev, _ in ev_b2b],
+            ["first trace error", "second unstamped error"],
+        )
+
+    def test_dev_sentry_dsn_precedence(self):
+        # B11: In development mode, an explicit non-empty SENTRY_DSN MUST take
+        # precedence over a staged dsn.txt alongside the reporter executable.
+        staged_dir = self.cwd / "staged_dev"
+        staged_dir.mkdir()
+        staged_mon = staged_dir / MONITOR.name
+        shutil.copy2(MONITOR, staged_mon)
+        (staged_dir / "dsn.txt").write_text("https://deadbeef@example.invalid/999\n", encoding="utf8")
+        e, _ = self.single("LuaError", body=LUA, monitor_bin=staged_mon)
+        self.assertEqual(e["exception"]["values"][0]["value"], MSG)
+
+        # When SENTRY_DSN is empty, fall back to dsn.txt (invalid DSN -> exit 3).
+        (staged_dir / "dsn.txt").write_text("not-a-valid-dsn\n", encoding="utf8")
+        saved_dsn = self.env["SENTRY_DSN"]
+        self.env["SENTRY_DSN"] = ""
+        try:
+            self.assertEqual(self.run_case(body=LUA, expected=3, monitor_bin=staged_mon), [])
+        finally:
+            self.env["SENTRY_DSN"] = saved_dsn
+
+    @unittest.skipIf(WINDOWS, "Linux signal exit decoding")
+    def test_linux_signal_exit_decoding(self):
+        # B16: Decode WIFSIGNALED -> 128 + WTERMSIG(status) for unexpected fatal
+        # signals like SIGKILL (OOM), while keeping SIGTERM/SIGINT excluded.
+        def run_signal_case(sig):
+            self.http.received.clear()
+            log = self.cwd / "server_log.txt"
+            page = self.cwd / "telemetry.bin"
+            with tempfile.TemporaryFile() as output, subprocess.Popen(
+                    [FIXTURE, "hang", "server"], cwd=self.cwd, env=self.env,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=output) as child:
+                try:
+                    pid = int(child.stdout.readline().strip())
+                    log.write_text(START, encoding="utf8")
+                    watcher = subprocess.Popen(
+                        [MONITOR, "--watch", str(pid), str(log), "server", "on", str(page)],
+                        cwd=self.cwd, env=self.env, stdout=output, stderr=output,
+                    )
+                    try:
+                        time.sleep(0.25)
+                        os.kill(pid, sig)
+                        # Let watcher observe zombie status before parent reaps child.
+                        watcher.wait(timeout=20)
+                        output.seek(0)
+                        self.assertEqual(watcher.returncode, 0, output.read()[:500])
+                    finally:
+                        if watcher.poll() is None:
+                            watcher.kill()
+                        watcher.wait()
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait()
+            return [unpack(data) for _, _, data in self.http.received]
+
+        killed = run_signal_case(signal.SIGKILL)
+        self.assertEqual(len(killed), 1, [ev["tags"]["fault"] for ev, _ in killed])
+        ev_kill, _ = killed[0]
+        self.assertEqual(ev_kill["tags"]["fault"], "UnexpectedExit")
+        self.assertEqual(ev_kill["contexts"]["dst"]["exit_code"], "0x00000089")
+        self.assertEqual(ev_kill["fingerprint"], ["UnexpectedExit", "server:in-game:exit-00000089"])
+
+        self.assertEqual(run_signal_case(signal.SIGTERM), [])
+
     def test_exit_minus_one_is_unexpected_exit(self):
         # STARVEJIT-50/51: external TerminateProcess(-1) (0xffffffff) with no dump
         # and no recorded native crash must classify as UnexpectedExit, NOT NativeCrash.
@@ -1015,6 +1334,14 @@ scripts/widgets/widget.lua:364 in (method) Kill (Lua) <352-375>
         if WINDOWS:
             self.assertEqual(e["tags"]["minidump"],"captured")
             self.assertTrue(files["dst.dmp"].startswith(b"MDMP"))
+            # B03: Headless Windows Dedicated Server hang detection via telemetry tick heartbeat.
+            e_srv, files_srv = self.single("GameHang", "hang", role="server")
+            self.assertEqual(e_srv["tags"]["dst.role"], "server")
+            self.assertEqual(e_srv["tags"]["minidump"], "captured")
+            self.assertTrue(files_srv["dst.dmp"].startswith(b"MDMP"))
+            self.assertEqual(self.run_case("paused", "[00:00:05]: Sim paused\n", role="server"), [])
+            self.assertEqual(self.run_case("ticks", role="server"), [])
+            self.assertEqual(self.run_case("hang", no_page=True, role="server"), [])
         else:
             self.assertIn(b"Thread ",files["linux-threads.txt"])
             self.assertIn(b"sj_report_fixture",files["linux-threads.txt"])
@@ -1153,6 +1480,23 @@ scripts/widgets/widget.lua:364 in (method) Kill (Lua) <352-375>
                 self.assertEqual(e["debug_meta"]["images"][0]["code_file"].lower(),"sjreportfixture.exe")
         self.assertEqual(self.run_case(during=lambda:os.utime(self.cwd/"donotstarvetogether_client.dmp")),[])
 
+    @unittest.skipUnless(WINDOWS, "Windows pre-exit dump wait")
+    def test_win64_dump_written_waits_for_exit(self):
+        # P1-4: When ".dmp written" is logged while the crashing process stays alive
+        # past the grace window before flushing/exiting, the reporter MUST wait for
+        # exit instead of prematurely emitting a bare "DST crash dump" event.
+        marker = "[00:00:06]: donotstarvetogether_client.dmp written\n"
+        e_dmp, files_dmp = self.single("NativeCrash", "av", body=marker, later="")
+        self.assertEqual(e_dmp["tags"]["minidump"], "attached")
+        self.assertEqual(files_dmp["dst.dmp"], (self.cwd / "donotstarvetogether_client.dmp").read_bytes())
+        self.assertIn("0xc0000005", e_dmp["message"])
+
+        e_veh, files_veh = self.single("NativeCrash", "nodump", body=marker, later="")
+        self.assertNotIn("dst.dmp", files_veh)
+        ex_veh = e_veh["exception"]["values"][0]
+        self.assertEqual(ex_veh["value"], "0xc0000005")
+        self.assertEqual(ex_veh["stacktrace"]["frames"][-1]["package"].lower(), "sjreportfixture.exe")
+
     @unittest.skipUnless(WINDOWS,"Windows crash telemetry and proxy scan")
     def test_win64_crash_telemetry_and_jit_live_dump(self):
         e, files = self.single("NativeCrash", "nodump")
@@ -1260,7 +1604,7 @@ scripts/widgets/widget.lua:364 in (method) Kill (Lua) <352-375>
         self.assertNotIn("jit_flags",e["contexts"]["starvejit"])
 
     def test_retry(self):
-        for code in (None,429,503):
+        for code in (None,408,429,503):
             with self.subTest(code=code):
                 self.http.code=code
                 self.single("LuaError",body=LUA)

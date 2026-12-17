@@ -4,7 +4,7 @@ StarveJIT includes an isolated, C-level differential tracing and forensics suite
 
 ## Architecture & Guarantees
 
-- **Zero production overhead:** Production `make dst`, `make dst-win64`, and `tools/build_pgo.sh` never define `STARVEJIT_ORACLE_TRACE` and contain zero extra instructions or bytes. All oracle/trace binaries compile exclusively into `build/` and are never packaged into `dist/release` or `dist/workshop`.
+- **Zero production overhead:** Production `make dst`, `make dst-win64`, and `tools/release/build_pgo.sh` never define `STARVEJIT_ORACLE_TRACE` and contain zero extra instructions or bytes. All oracle/trace binaries compile exclusively into `build/` and are never packaged into `dist/release` or `dist/workshop`.
 - **100% invisible to Lua obfuscators by default:**
   - The Vanilla Oracle (`build/libdst_oracle.so` / `build/win64/dbghelp_oracle.dll`) uses verified stolen-prologue trampolines to pass straight through to Klei's unmodified PUC-Rio Lua 5.1.4 VM — never replacing the VM, never wrapping Lua functions in Lua, never mutating `_G` / metatables / C closure identities.
   - `lua_sethook` is **never installed** unless explicitly opted in via `STARVEJIT_ORACLE_HOOK=1` (so `debug.gethook()` returns `nil`, `debug.getinfo(pcall).what == "C"`, and `pcall(string.dump, pcall)` fails identically).

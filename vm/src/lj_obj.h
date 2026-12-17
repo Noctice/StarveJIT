@@ -985,6 +985,9 @@ typedef struct global_State {
   GCGenState gcgen;	/* Generational GC state. */
 #ifdef STARVEJIT
   uint32_t sj_deep_active;        /* Exact count of threads with L->stacksize >= 32768. */
+  uint32_t sj_nccalls;            /* Active C-call / coroutine.resume nesting depth. */
+  uint32_t sj_nccalls_lim;        /* Active C-call limit (LUAI_MAXCCALLS or LUAI_MAXCCALLS_ERR). */
+  uint32_t sj_mjit_cdepth;        /* Active MJIT -> lj_vm_call C-helper nesting depth. */
   uint8_t sj_recording_ccall;     /* Currently recording C call via LJ_POST_CCALL. */
   uint8_t sj_ccall_reentered;     /* C call re-entered Lua/GC/hook during recording. */
   uint8_t sj_in_jit_ccall;        /* Currently inside C fn->c.f(L) in sj_jit_ccall(). */
@@ -996,6 +999,7 @@ typedef struct global_State {
   uint8_t sj_ccall_poly_multres;  /* Whether to set L->top = L->base + cbase + nwant. */
   uint32_t sj_ccall_poly_nwant;   /* Number of results to copy in lj_trace_exit. */
   uint32_t sj_ccall_grow_need;    /* Stack headroom needed after -1 exit in lj_trace_exit. */
+  uint32_t sj_ccall_traceno;      /* Active trace number across sj_ccall_reenter_begin. */
   struct SJCCallFrame *sj_ccall_prev; /* C-stack saved outer sj_jit_ccall frame (depth >= 2). */
   GCfunc *sj_active_ccall_fn;     /* Active C function being recorded or executed. */
   GCRef sj_active_ccall_L;        /* Active lua_State executing sj_jit_ccall. */

@@ -51,7 +51,7 @@ jobs:
         run: |
           make vm-win64
           make dst-win64
-          source tools/stage_reporter.sh
+          source tools/release/stage_reporter.sh
           check_windows_imports bin/starvejit.exe
           check_windows_imports lib/win64/dbghelp.dll
           check_windows_imports lib/win64/StarveJIT/StarveJITReporter.exe
@@ -60,25 +60,25 @@ jobs:
           mkdir -p build/ci-win64/pkg/StarveJIT
           cp -f lib/win64/dbghelp.dll build/ci-win64/pkg/dbghelp.dll
           cp -f tools/install.ps1 build/ci-win64/pkg/install.ps1
-          cp -f dst/starvejit-dst-win64-install.bat build/ci-win64/pkg/install_windows.bat
-          cp -f dst/starvejit-dst-win64-uninstall.bat build/ci-win64/pkg/uninstall_windows.bat
+          cp -f dst/scripts/starvejit-dst-win64-install.bat build/ci-win64/pkg/install_windows.bat
+          cp -f dst/scripts/starvejit-dst-win64-uninstall.bat build/ci-win64/pkg/uninstall_windows.bat
           cp -f lib/win64/StarveJIT/* build/ci-win64/pkg/StarveJIT/
 
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -fno-strict-aliasing \
             -DSTARVEJIT=1 -Ivm/src \
-            tests/c_api/test_win64_seh_av.c lib/libstarvejit_win64.a \
+            tests/c_api/dst_win64/test_win64_seh_av.c lib/libstarvejit_win64.a \
             -static -static-libgcc -lm -o build/ci-win64/test_win64_seh_av.exe
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -fno-strict-aliasing \
-            -DSTARVEJIT=1 -Ivm/src -Idst \
-            tests/c_api/test_dst_opt_win64_client.c lib/libstarvejit_win64.a \
+            -DSTARVEJIT=1 -Ivm/src -Idst/opt -Idst/inject \
+            tests/c_api/dst_win64/test_dst_opt_win64_client.c lib/libstarvejit_win64.a \
             -static -static-libgcc -lm -o build/ci-win64/test_dst_opt_win64_client.exe
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -fno-strict-aliasing \
             -DSTARVEJIT=1 -DSTARVEJIT_WIN64_SRV_UNIT_TEST=1 \
-            -Ivm/src -Idst dst/sj_dst_opt_win64_server.c tests/c_api/test_dst_opt_win64_server.c \
+            -Ivm/src -Idst/opt -Idst/inject dst/opt/sj_dst_opt_win64_server.c tests/c_api/dst_win64/test_dst_opt_win64_server.c \
             lib/libstarvejit_win64.a -static -static-libgcc -lm \
             -o build/ci-win64/test_dst_opt_win64_server.exe
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror \
-            -DSTARVEJIT=1 -Ivm/src -Idst dst/sj_dst_plugins.c tests/c_api/test_dst_plugins.c \
+            -DSTARVEJIT=1 -Ivm/src -Idst/plugins dst/plugins/sj_dst_plugins.c tests/c_api/plugins/test_dst_plugins.c \
             lib/libstarvejit_win64.a -static -static-libgcc -lm \
             -o build/ci-win64/test_dst_plugins.exe
 
