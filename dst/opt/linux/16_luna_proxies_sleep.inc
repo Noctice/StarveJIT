@@ -2132,16 +2132,20 @@ SJ_OPT_API int sj_wake_should_predefer_heavy(int fifo_active, int sim_playing,
 
 #if defined(STARVEJIT_HAS_TABLE_HELPERS)
 
-static lua_State  *g_pw_L = NULL;
-static const void *g_pw_stock_fn_ptr = NULL;
-static int         g_pw_class_idx_found = 0;
-static int         g_pw_class_idx_ref = LUA_NOREF;
-static const void *g_pw_class_idx_ptr = NULL;
-static int         g_pw_str_onpw_ref = LUA_NOREF;
-static int         g_pw_str_comps_ref = LUA_NOREF;
-static int         g_pw_str_index_ref = LUA_NOREF;
-static int         g_pw_str_under_ref = LUA_NOREF;
-static int         g_pw_str_metatable_ref = LUA_NOREF;
+static lua_State    *g_pw_L = NULL;
+static global_State *g_pw_g = NULL;
+static const void   *g_pw_stock_fn_ptr = NULL;
+static int           g_pw_class_idx_found = 0;
+static int           g_pw_class_idx_ref = LUA_NOREF;
+static const void   *g_pw_class_idx_ptr = NULL;
+static int           g_pw_str_onpw_ref = LUA_NOREF;
+static int           g_pw_str_onps_ref = LUA_NOREF;
+static int           g_pw_str_ents_ref = LUA_NOREF;
+static int           g_pw_str_comps_ref = LUA_NOREF;
+static int           g_pw_str_index_ref = LUA_NOREF;
+static int           g_pw_str_under_ref = LUA_NOREF;
+static int           g_pw_str_metatable_ref = LUA_NOREF;
+static int           g_pw_str_refs_ready = 0;
 static lua_State    *g_flush_ents_L = NULL;
 static global_State *g_flush_ents_g = NULL;
 static const void   *g_flush_ents_ptr = NULL;
@@ -2149,46 +2153,85 @@ static int           g_flush_ents_ref = LUA_NOREF;
 static const GCstr  *g_flush_str_ents = NULL;
 static int           g_flush_str_ents_ref = LUA_NOREF;
 
+static void sj_pw_reset_state(void)
+{
+  g_pw_L = NULL; g_pw_g = NULL;
+  g_pw_stock_fn_ptr = NULL; g_pw_class_idx_ptr = NULL;
+  g_pw_class_idx_found = 0; g_pw_class_idx_ref = LUA_NOREF;
+  g_pw_str_onpw_ref = LUA_NOREF; g_pw_str_onps_ref = LUA_NOREF;
+  g_pw_str_ents_ref = LUA_NOREF; g_pw_str_comps_ref = LUA_NOREF;
+  g_pw_str_index_ref = LUA_NOREF; g_pw_str_under_ref = LUA_NOREF;
+  g_pw_str_metatable_ref = LUA_NOREF; g_pw_str_refs_ready = 0;
+  sj_pw_mt_cache_invalidate_global();
+#ifdef STARVEJIT_HAS_DIRECT_CFUNC
+  g_pw_ro_L = NULL; g_pw_ro_ents = NULL;
+  g_pw_ro_str_ents = NULL; g_pw_ro_str_onpw = NULL; g_ps_ro_str_onps = NULL;
+  g_pw_ro_str_comps = NULL; g_pw_ro_str_index = NULL;
+  g_pw_ro_str_under = NULL; g_pw_ro_str_metatable = NULL;
+  g_pw_ro_stock_fn = NULL; g_ps_ro_stock_fn = NULL; g_pw_ro_class_idx = NULL;
+  g_pw_ro_ents_ref = LUA_NOREF; g_pw_ro_s_ents_ref = LUA_NOREF;
+  g_pw_ro_s_onpw_ref = LUA_NOREF; g_ps_ro_s_onps_ref = LUA_NOREF;
+  g_pw_ro_s_comps_ref = LUA_NOREF; g_pw_ro_s_index_ref = LUA_NOREF;
+  g_pw_ro_s_under_ref = LUA_NOREF; g_pw_ro_s_metatable_ref = LUA_NOREF;
+  memset(g_ps_ro_mt_states, 0, sizeof(g_ps_ro_mt_states));
+#endif
+}
+
 static void sj_pw_ensure_state(lua_State *L)
 {
-  if (L != g_pw_L) {
+  global_State *g = L ? G(L) : NULL;
+  if (L != g_pw_L || g != g_pw_g) {
+    sj_pw_reset_state();
     g_pw_L = L;
-    g_pw_stock_fn_ptr = NULL;
-    g_pw_class_idx_found = 0;
-    g_pw_class_idx_ref = LUA_NOREF;
-    g_pw_class_idx_ptr = NULL;
-    g_pw_str_onpw_ref = LUA_NOREF;
-    g_pw_str_comps_ref = LUA_NOREF;
-    g_pw_str_index_ref = LUA_NOREF;
-    g_pw_str_under_ref = LUA_NOREF;
-    g_pw_str_metatable_ref = LUA_NOREF;
-    sj_pw_mt_cache_invalidate_global();
+    g_pw_g = g;
   }
 }
 
-static void sj_pw_ensure_str_refs(lua_State *L)
+static int sj_pw_ensure_str_refs(lua_State *L)
 {
-  if (g_pw_str_onpw_ref == LUA_NOREF) {
-    lua_pushliteral(L, "OnPhysicsWake");
-    g_pw_str_onpw_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  static const char *const k_names[7] = {
+    "OnPhysicsWake", "OnPhysicsSleep", "Ents",
+    "components", "__index", "_", "__metatable"
+  };
+  int *const refs[7] = {
+    &g_pw_str_onpw_ref, &g_pw_str_onps_ref, &g_pw_str_ents_ref,
+    &g_pw_str_comps_ref, &g_pw_str_index_ref, &g_pw_str_under_ref,
+    &g_pw_str_metatable_ref
+  };
+  SjFlushWakeBatch *saved_b;
+  int i;
+  sj_pw_ensure_state(L);
+  if (g_pw_str_refs_ready)
+    return 1;
+  if (!lua_checkstack(L, 4))
+    return 0;
+  saved_b = g_flush_wake_batch;
+  g_flush_wake_batch = NULL;
+  for (i = 0; i < 7; i++) {
+    if (*refs[i] == LUA_NOREF) {
+      lua_pushstring(L, k_names[i]);
+      *refs[i] = luaL_ref(L, LUA_REGISTRYINDEX);
+    }
   }
-  if (g_pw_str_comps_ref == LUA_NOREF) {
-    lua_pushliteral(L, "components");
-    g_pw_str_comps_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-  }
-  if (g_pw_str_index_ref == LUA_NOREF) {
-    lua_pushliteral(L, "__index");
-    g_pw_str_index_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-  }
-  if (g_pw_str_under_ref == LUA_NOREF) {
-    lua_pushliteral(L, "_");
-    g_pw_str_under_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-  }
-  if (g_pw_str_metatable_ref == LUA_NOREF) {
-    lua_pushliteral(L, "__metatable");
-    g_pw_str_metatable_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-  }
+  g_flush_wake_batch = saved_b;
+  if (saved_b)
+    sj_flush_batch_invalidate_lua();
+  g_pw_str_refs_ready = 1;
+  return 1;
 }
+
+#ifdef STARVEJIT_HAS_DIRECT_CFUNC
+static const GCstr *sj_pw_reg_str(lua_State *L, int ref)
+{
+  const GCstr *s;
+  if (ref == LUA_NOREF)
+    return NULL;
+  lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+  s = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
+  lua_pop(L, 1);
+  return s;
+}
+#endif
 
 /* Opt 46A: Verify inst.components has no OnPhysicsWake using the per-component
    metatable cache (g_pw_mt_cache) so each component class metatable is checked
@@ -2217,7 +2260,10 @@ static int sj_pw_check_components_cached(lua_State *L, int ents_idx,
 
   top = lua_gettop(L);
 
-  sj_pw_ensure_str_refs(L);
+  if (!sj_pw_ensure_str_refs(L)) {
+    lua_settop(L, top);
+    return -1;
+  }
 
   if (guid <= (uint32_t)INT32_MAX) {
     lua_rawgeti(L, ents_idx, (int)guid);
@@ -2632,39 +2678,10 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
 
   top = lua_gettop(L);
 
-  if (L != g_pw_L) {
-    g_pw_L = L;
-    g_pw_stock_fn_ptr = NULL;
-    g_pw_class_idx_found = 0;
-    g_pw_class_idx_ref = LUA_NOREF;
-    g_pw_class_idx_ptr = NULL;
-    g_pw_str_onpw_ref = LUA_NOREF;
-    g_pw_str_comps_ref = LUA_NOREF;
-    g_pw_str_index_ref = LUA_NOREF;
-    g_pw_str_under_ref = LUA_NOREF;
-    g_pw_str_metatable_ref = LUA_NOREF;
-    sj_pw_mt_cache_invalidate_global();
-#ifdef STARVEJIT_HAS_DIRECT_CFUNC
-    g_pw_ro_L = NULL;
-    g_pw_ro_ents = NULL;
-    g_pw_ro_str_onpw = NULL;
-    g_ps_ro_str_onps = NULL;
-    g_pw_ro_str_comps = NULL;
-    g_pw_ro_str_index = NULL;
-    g_pw_ro_str_under = NULL;
-    g_pw_ro_str_metatable = NULL;
-    g_pw_ro_stock_fn = NULL;
-    g_ps_ro_stock_fn = NULL;
-    g_pw_ro_class_idx = NULL;
-    g_pw_ro_ents_ref = LUA_NOREF;
-    g_pw_ro_s_onpw_ref = LUA_NOREF;
-    g_ps_ro_s_onps_ref = LUA_NOREF;
-    g_pw_ro_s_comps_ref = LUA_NOREF;
-    g_pw_ro_s_index_ref = LUA_NOREF;
-    g_pw_ro_s_under_ref = LUA_NOREF;
-    g_pw_ro_s_metatable_ref = LUA_NOREF;
-    memset(g_ps_ro_mt_states, 0, sizeof(g_ps_ro_mt_states));
-#endif
+  sj_pw_ensure_state(L);
+  if (!sj_pw_ensure_str_refs(L) || !lua_checkstack(L, 6)) {
+    lua_settop(L, top);
+    goto run_lua;
   }
 
   /* Opt 46A + Opt 51A: Verify _G.OnPhysicsWake ONCE per FlushPendingEntities
@@ -2674,7 +2691,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
     if (b->pw_verified < 0)
       goto run_lua;
     if (b->pw_recheck) {
-      lua_pushliteral(L, "OnPhysicsWake");
+      lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_onpw_ref);
       lua_rawget(L, LUA_GLOBALSINDEX);
       {
         const void *fn_ptr = (lua_isfunction(L, -1) &&
@@ -2689,7 +2706,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
       b->pw_recheck = 0;
     }
   } else {
-    lua_pushliteral(L, "OnPhysicsWake");
+    lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_onpw_ref);
     lua_rawget(L, LUA_GLOBALSINDEX);
     if (!lua_isfunction(L, -1) ||
         tabref(funcV(L->top - 1)->c.env) != tabref(L->env)) {
@@ -2718,7 +2735,7 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
         }
       }
     }
-    if (b) { b->L = (void *)L; b->pw_verified = 1; }
+    if (b) { b->L = (void *)L; b->pw_verified = 1; b->pw_recheck = 0; }
   }
 
   if (!sj_flush_push_ents(L)) {
@@ -2737,17 +2754,14 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
     if (tabref(ents_t->metatable) == NULL) {
       lua_pushvalue(L, ents_idx);
       g_pw_ro_ents_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-      lua_pushliteral(L, "Ents");
-      g_pw_ro_str_ents = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
-      g_pw_ro_s_ents_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-      lua_pushliteral(L, "OnPhysicsWake");
-      g_pw_ro_str_onpw = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
-      g_pw_ro_s_onpw_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-      lua_pushliteral(L, "OnPhysicsSleep");
-      g_ps_ro_str_onps = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
-      g_ps_ro_s_onps_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+      g_pw_ro_str_ents = sj_pw_reg_str(L, g_pw_str_ents_ref);
+      g_pw_ro_s_ents_ref = g_pw_str_ents_ref;
+      g_pw_ro_str_onpw = sj_pw_reg_str(L, g_pw_str_onpw_ref);
+      g_pw_ro_s_onpw_ref = g_pw_str_onpw_ref;
+      g_ps_ro_str_onps = sj_pw_reg_str(L, g_pw_str_onps_ref);
+      g_ps_ro_s_onps_ref = g_pw_str_onps_ref;
       g_ps_ro_stock_fn = NULL;
-      lua_pushliteral(L, "OnPhysicsSleep");
+      lua_rawgeti(L, LUA_REGISTRYINDEX, g_pw_str_onps_ref);
       lua_rawget(L, LUA_GLOBALSINDEX);
       if (lua_isfunction(L, -1) &&
           tabref(funcV(L->top - 1)->c.env) == tabref(L->env)) {
@@ -2761,18 +2775,14 @@ static int sj_try_skip_on_physics_wake(void *phys_comp)
       } else {
         lua_pop(L, 1);
       }
-      lua_pushliteral(L, "components");
-      g_pw_ro_str_comps = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
-      g_pw_ro_s_comps_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-      lua_pushliteral(L, "__index");
-      g_pw_ro_str_index = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
-      g_pw_ro_s_index_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-      lua_pushliteral(L, "_");
-      g_pw_ro_str_under = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
-      g_pw_ro_s_under_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-      lua_pushliteral(L, "__metatable");
-      g_pw_ro_str_metatable = tvisstr(L->top - 1) ? strV(L->top - 1) : NULL;
-      g_pw_ro_s_metatable_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+      g_pw_ro_str_comps = sj_pw_reg_str(L, g_pw_str_comps_ref);
+      g_pw_ro_s_comps_ref = g_pw_str_comps_ref;
+      g_pw_ro_str_index = sj_pw_reg_str(L, g_pw_str_index_ref);
+      g_pw_ro_s_index_ref = g_pw_str_index_ref;
+      g_pw_ro_str_under = sj_pw_reg_str(L, g_pw_str_under_ref);
+      g_pw_ro_s_under_ref = g_pw_str_under_ref;
+      g_pw_ro_str_metatable = sj_pw_reg_str(L, g_pw_str_metatable_ref);
+      g_pw_ro_s_metatable_ref = g_pw_str_metatable_ref;
       g_pw_ro_ents = ents_t;
       g_pw_ro_stock_fn = g_pw_stock_fn_ptr;
       g_pw_ro_L = L;

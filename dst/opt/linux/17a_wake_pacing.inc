@@ -459,7 +459,6 @@ static void sj_wk_keys_ensure(lua_State *L)
     return;
   {
     SjFlushWakeBatch *saved_b = g_flush_wake_batch;
-    uint32_t seq0 = g_ew_es_lua_ran_seq + g_pw_lua_ran_seq;
     g_flush_wake_batch = NULL;
     for (i = 0; i < SJ_WKK_COUNT; i++) {
       lua_pushstring(L, k_names[i]);
@@ -467,7 +466,7 @@ static void sj_wk_keys_ensure(lua_State *L)
       g_wk_key_refs[i] = luaL_ref(L, LUA_REGISTRYINDEX);
     }
     g_flush_wake_batch = saved_b;
-    if ((g_ew_es_lua_ran_seq + g_pw_lua_ran_seq) != seq0)
+    if (saved_b)
       sj_flush_batch_invalidate_lua();
   }
   g_wk_keys_ready = 1;
@@ -574,7 +573,7 @@ static int sj_wk_check_comp_no_method_gctab(const GCtab *comp,
         cur_mt = tabref(it->metatable);
         continue;
       }
-      if (tvisfunc(idx_tv) && class_idx_ptr != NULL &&
+      if (depth == 0 && tvisfunc(idx_tv) && class_idx_ptr != NULL &&
           (const void *)funcV(idx_tv) == class_idx_ptr) {
         const GCstr *s_mtbl = g_wk_key_gstrs[SJ_WKK_METATABLE];
         cTValue *mv;

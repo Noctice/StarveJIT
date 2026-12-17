@@ -125,6 +125,19 @@ extern int      sj_opt_ut_call_ent_intercept_in_batch(void *ent, int is_sleep,
                                                       int *saw_batch_in_lua);
 extern int      sj_opt_ut_flush_push_ents(lua_State *L);
 extern int      sj_opt_ut_pw_discover_class_index(lua_State *L, int ents_idx, uint32_t guid);
+extern void     sj_opt_ut_r5_pw_reset_state(void);
+extern int      sj_opt_ut_r5_pw_ensure_state_ro_matches(lua_State *L);
+extern void     sj_opt_ut_r5_shared_batch_begin(lua_State *L);
+extern void     sj_opt_ut_r5_shared_batch_end(int *ents_v_out, int *pw_v_out,
+                                              int *pw_rc_out, int *ew_v_out);
+extern int      sj_opt_ut_r5_try_skip_pw_in_shared_batch(void *phys_comp,
+                                                         int phase_a_r28,
+                                                         int flush_fast,
+                                                         int empu_v2);
+extern int      sj_opt_ut_r5_try_skip_ew_in_shared_batch(const uint8_t *sim,
+                                                         uint32_t guid,
+                                                         int empu_v4,
+                                                         int reset_wk_keys);
 extern int      sj_opt_ut_try_skip_pw_capi_only(void *phys_comp, int in_batch,
                                                 int pw_verified, int pw_recheck,
                                                 int flush_fast, int empu_v2,
@@ -2211,6 +2224,241 @@ static void test_round4_dst_engine_linux(void)
   lua_close(L);
 }
 
+/* =========================================================================
+** Round-5 Convergence Regression Tests (Linux DST):
+**   1. [R5-DST-1] sj_try_skip_on_physics_wake, sj_pw_ensure_str_refs, and
+**      sj_pw_ensure_state:
+**      - Cold sj_pw_ensure_str_refs suspends g_flush_wake_batch == NULL across
+**        string interning and invalidates batch on restore so pure-Lua __gc
+**        mutations to _G.Ents / _G.OnPhysicsWake / component MTs are observed.
+**      - Warm sj_try_skip_on_physics_wake executes ZERO lj_gc_check across
+**        first-of-batch (!b->pw_verified), Opt 61B g_pw_ro_* pinning,
+**        b->pw_recheck, and !g_opt_empu_v2 sj_pw_check_components_cached.
+**      - sj_pw_ensure_state unifies G(L) + g_pw_ro_L reset.
+**   2. [R5-DST-2] sj_wk_keys_ensure unconditional batch invalidation on
+**      pure-Lua __gc mutations + sj_wk_check_comp_no_method_gctab depth == 0
+**      guard when Class(props) __index is reached via table __index chain.
+** ========================================================================= */
+static int g_r5_gc_mode = 0;
+
+static int r5_gc_finalizer_c(lua_State *L)
+{
+  g_r4_gc_ran++;
+  g_r4_gc_saw_batch = sj_opt_ut_batch_is_active();
+  if (g_r5_gc_mode == 1) {
+    (void)luaL_dostring(L,
+      "MT_R5_COMP.OnEntityWake = function() end\n"
+      "Ents = {\n"
+      "  [5001] = Ents[5001],\n"
+      "  [5002] = setmetatable({ sleepstatepending = true, OnPhysicsWake = function() end, components = { c = setmetatable({}, MT_R5_COMP) } }, EntityScript),\n"
+      "  [5003] = setmetatable({ sleepstatepending = true, components = { c = setmetatable({}, MT_R5_COMP) } }, EntityScript),\n"
+      "}\n");
+  } else if (g_r5_gc_mode == 2) {
+    (void)luaL_dostring(L,
+      "Ents = {\n"
+      "  [5010] = setmetatable({ sleepstatepending = true, OnEntityWake = function() end, components = {} }, EntityScript),\n"
+      "  [5011] = setmetatable({ sleepstatepending = true, OnPhysicsWake = function() end, components = {} }, EntityScript),\n"
+      "}\n"
+      "R5_SAVED_ONPW = OnPhysicsWake\n"
+      "OnPhysicsWake = function(guid) end\n");
+  }
+  return 0;
+}
+
+static void r5_arm_hair_trigger_gc(lua_State *L, int mode)
+{
+  g_r4_gc_ran = 0;
+  g_r4_gc_saw_batch = -1;
+  g_r5_gc_mode = mode;
+  lua_pushcfunction(L, r5_gc_finalizer_c);
+  lua_setglobal(L, "R5_GC_FIN");
+  CHECK(luaL_dostring(L,
+      "do\n"
+      "  local u = newproxy(true)\n"
+      "  getmetatable(u).__gc = R5_GC_FIN\n"
+      "end\n") == 0,
+      "R5: create unreachable newproxy(true) with __gc");
+  G(L)->gc.stepmul = 0u;
+  G(L)->gc.threshold = 0u;
+}
+
+static void test_round5_dst_engine_linux(void)
+{
+  lua_State *L = luaL_newstate();
+  CHECK(L != NULL, "luaL_newstate for Round-5 Linux DST tests");
+  if (!L)
+    return;
+  luaL_openlibs(L);
+
+  CHECK(r2_load_chunk_named(L,
+      "Ents = {}\n"
+      "function OnPhysicsWake(guid) end\n"
+      "function OnPhysicsSleep(guid) end\n"
+      "function OnEntityWake(guid) end\n"
+      "function OnEntitySleep(guid) end\n",
+      "@scripts/mainfunctions.lua"),
+      "R5: load stock mainfunctions.lua");
+  CHECK(r2_load_chunk_named(L,
+      "EntityScript = {}\n"
+      "EntityScript.__index = EntityScript\n"
+      "setmetatable(EntityScript, { __call = function() end })\n"
+      "function EntityScript:PushEvent(ev, data) end\n"
+      "function EntityScript:PushEvent_Internal(ev, data) end\n"
+      "function EntityScript:_EnableBrain_Internal() end\n"
+      "function EntityScript:_DisableBrain_Internal() end\n"
+      "function EntityScript:IsInLimbo() return false end\n",
+      "@scripts/entityscript.lua"),
+      "R5: load stock entityscript.lua");
+  CHECK(r2_load_chunk_named(L,
+      "\n\n\n\n\n\n\n\n\n\n"
+      "\n\n\n\n\n\n\n\n\n\n"
+      "\n\n\n\n\n\n\n"
+      "function R5StockClassIndex(t, k)\n"
+      "  local p = rawget(t, '_')[k]\n"
+      "  if p ~= nil then return p[1] end\n"
+      "  return getmetatable(t)[k]\n"
+      "end\n",
+      "@scripts/class.lua"),
+      "R5: load stock scripts/class.lua line-28 __index");
+
+  {
+    uint8_t sim[0x100], ent_p[0x240], comp_p[0x100];
+    memset(sim, 0, sizeof(sim));
+    memset(ent_p, 0, sizeof(ent_p));
+    memset(comp_p, 0, sizeof(comp_p));
+    *(lua_State **)(sim + 0xd8) = L;
+    *(void **)(ent_p + 0xc8) = sim;
+    *(void **)(comp_p + 0x18) = ent_p;
+
+    /* [R5-DST-1] Cold sj_pw_ensure_str_refs + warm ZERO lj_gc_check + sj_pw_ensure_state */
+    CHECK(luaL_dostring(L,
+        "MT_R5_COMP = {}; MT_R5_COMP.__index = MT_R5_COMP\n"
+        "Ents[5001] = setmetatable({ sleepstatepending = true, components = { c = setmetatable({}, MT_R5_COMP) } }, EntityScript)\n"
+        "Ents[5002] = setmetatable({ sleepstatepending = true, components = { c = setmetatable({}, MT_R5_COMP) } }, EntityScript)\n"
+        "Ents[5003] = setmetatable({ sleepstatepending = true, components = { c = setmetatable({}, MT_R5_COMP) } }, EntityScript)\n") == 0,
+        "R5-DST-1: setup entities 5001..5003");
+
+    CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, 5001u, 0, 0, 1, 1, 0, 1, NULL) == 1,
+          "R5-DST-1(a): warm wk_keys outside batch");
+    CHECK(luaL_dostring(L, "Ents[5001].sleepstatepending = true") == 0, "re-arm 5001");
+
+    sj_opt_ut_r5_shared_batch_begin(L);
+    CHECK(sj_opt_ut_r5_try_skip_ew_in_shared_batch(sim, 5001u, 1, 0) == 1,
+          "R5-DST-1(a): populate batch.ents_verified/ew_verified & MT_R5_COMP SAFE cache on 5001");
+    sj_opt_ut_r5_pw_reset_state();
+    r5_arm_hair_trigger_gc(L, 1);
+    *(uint32_t *)(ent_p + 0x08) = 5002u;
+    CHECK(sj_opt_ut_r5_try_skip_pw_in_shared_batch(comp_p, 1, 1, 1) == 0,
+          "R5-DST-1(a): cold PW sees __gc-replaced Ents[5002].OnPhysicsWake and does NOT skip");
+    CHECK(g_r4_gc_ran == 1 && g_r4_gc_saw_batch == 0,
+          "R5-DST-1(a): cold sj_pw_ensure_str_refs ran __gc with g_flush_wake_batch == NULL");
+    CHECK(sj_opt_ut_r5_try_skip_ew_in_shared_batch(sim, 5003u, 1, 0) == 0,
+          "R5-DST-1(a): invalidated batch & MT epoch observe __gc-installed MT_R5_COMP.OnEntityWake");
+    sj_opt_ut_r5_shared_batch_end(NULL, NULL, NULL, NULL);
+    r4_disarm_gc(L);
+
+    CHECK(luaL_dostring(L,
+        "MT_R5_COMP.OnEntityWake = nil\n"
+        "Ents[5002].OnPhysicsWake = nil\n") == 0,
+        "R5-DST-1(b): clear 5002 OnPhysicsWake");
+    sj_opt_ut_pw_ro_setup(NULL, NULL, NULL, NULL);
+    r5_arm_hair_trigger_gc(L, 0);
+    sj_opt_ut_r5_shared_batch_begin(L);
+    *(uint32_t *)(ent_p + 0x08) = 5002u;
+    CHECK(sj_opt_ut_r5_try_skip_pw_in_shared_batch(comp_p, 0, 1, 1) == 1 && g_r4_gc_ran == 0,
+          "R5-DST-1(b): warm first-of-batch (!pw_verified) + Opt 61B pinning executes ZERO lj_gc_check");
+    sj_opt_ut_r5_shared_batch_end(NULL, NULL, NULL, NULL);
+
+    {
+      int pw_v = 0;
+      CHECK(sj_opt_ut_try_skip_pw_capi_only(comp_p, 1, 1, 1, 1, 1, &pw_v) == 1 &&
+            pw_v == 1 && g_r4_gc_ran == 0,
+            "R5-DST-1(b): warm b->pw_recheck executes ZERO lj_gc_check");
+      CHECK(sj_opt_ut_try_skip_pw_capi_only(comp_p, 1, 0, 0, 1, 0, &pw_v) == 1 &&
+            pw_v == 1 && g_r4_gc_ran == 0,
+            "R5-DST-1(b): warm !empu_v2 sj_pw_check_components_cached executes ZERO lj_gc_check");
+      lua_pushliteral(L, "__r5_dst1_gc_control__");
+      lua_pop(L, 1);
+      CHECK(g_r4_gc_ran == 1, "R5-DST-1(b): control lua_pushliteral confirms hair-trigger __gc was armed");
+    }
+    r4_disarm_gc(L);
+
+    CHECK(sj_opt_ut_r5_pw_ensure_state_ro_matches(L) == 1,
+          "R5-DST-1(c): g_pw_ro_L == L after Opt 61B pinning");
+    {
+      lua_State *co = lua_newthread(L);
+      CHECK(sj_opt_ut_r5_pw_ensure_state_ro_matches(co) == 0,
+            "R5-DST-1(c): sj_pw_ensure_state(co) resets g_pw_ro_L so g_pw_L and g_pw_ro_L never desync");
+      lua_pop(L, 1);
+    }
+
+    /* [R5-DST-2(a)] sj_wk_keys_ensure unconditional batch invalidation */
+    CHECK(luaL_dostring(L,
+        "Ents = {\n"
+        "  [5010] = setmetatable({ sleepstatepending = true, components = {} }, EntityScript),\n"
+        "  [5011] = setmetatable({ sleepstatepending = true, components = {} }, EntityScript),\n"
+        "}\n") == 0,
+        "R5-DST-2(a): setup initial clean Ents[5010..5011]");
+    sj_opt_ut_r5_shared_batch_begin(L);
+    *(uint32_t *)(ent_p + 0x08) = 5011u;
+    CHECK(sj_opt_ut_r5_try_skip_pw_in_shared_batch(comp_p, 0, 1, 1) == 1,
+          "R5-DST-2(a): physics wake caches initial Ents & pw_verified=1 in batch");
+    r5_arm_hair_trigger_gc(L, 2);
+    CHECK(sj_opt_ut_r5_try_skip_ew_in_shared_batch(sim, 5010u, 1, 1) == 0,
+          "R5-DST-2(a): cold sj_wk_keys_ensure invalidates batch so new Ents[5010].OnEntityWake is NOT skipped");
+    CHECK(g_r4_gc_ran == 1 && g_r4_gc_saw_batch == 0,
+          "R5-DST-2(a): cold sj_wk_keys_ensure ran __gc with g_flush_wake_batch == NULL");
+    CHECK(sj_opt_ut_r5_try_skip_pw_in_shared_batch(comp_p, 0, 1, 1) == 0,
+          "R5-DST-2(a): subsequent physics wake in same batch catches __gc-replaced OnPhysicsWake/Ents");
+    sj_opt_ut_r5_shared_batch_end(NULL, NULL, NULL, NULL);
+    r4_disarm_gc(L);
+    CHECK(luaL_dostring(L, "OnPhysicsWake = R5_SAVED_ONPW; R5_SAVED_ONPW = nil") == 0,
+          "R5-DST-2(a): restore stock OnPhysicsWake");
+
+    /* [R5-DST-2(b)] sj_wk_check_comp_no_method_gctab depth == 0 guard */
+    CHECK(luaL_dostring(L,
+        "MT_R5_PROP = { __index = R5StockClassIndex }\n"
+        "R5_PROXY_TARGET = setmetatable({\n"
+        "  _ = {\n"
+        "    OnEntityWake = { function() return 'woke_via_target' end },\n"
+        "    OnEntitySleep = { function() return 'slept_via_target' end },\n"
+        "  }\n"
+        "}, MT_R5_PROP)\n"
+        "MT_R5_CHAIN = { __index = R5_PROXY_TARGET }\n"
+        "R5_CHAIN_COMP = setmetatable({ _ = {} }, MT_R5_CHAIN)\n"
+        "assert(type(R5_CHAIN_COMP.OnEntityWake) == 'function')\n"
+        "assert(type(R5_CHAIN_COMP.OnEntitySleep) == 'function')\n"
+        "Ents[5020] = setmetatable({ sleepstatepending = true, components = { p = setmetatable({ _ = {} }, MT_R5_PROP) } }, EntityScript)\n"
+        "Ents[5021] = setmetatable({ sleepstatepending = true, components = { c = R5_CHAIN_COMP } }, EntityScript)\n") == 0,
+        "R5-DST-2(b): setup depth-1 table __index -> Class(props) component");
+    sj_opt_ut_flush_batch_invalidate_lua(1, NULL, NULL, NULL);
+    {
+      const GCtab *chain_comp;
+      const void *class_idx_fn;
+      uint8_t st1 = 0u, st2 = 0u;
+      lua_getglobal(L, "R5_CHAIN_COMP");     chain_comp = tabV(L->top - 1); lua_pop(L, 1);
+      lua_getglobal(L, "R5StockClassIndex"); class_idx_fn = lua_topointer(L, -1); lua_pop(L, 1);
+
+      CHECK(sj_opt_ut_wk_check_comp_ew(L, chain_comp, class_idx_fn, 1, &st1) == 0 && st1 == 2u,
+            "R5-DST-2(b): sj_wk_check_comp_no_method_gctab rejects depth>0 Class(props) as UNSAFE(2) on miss");
+      CHECK(sj_opt_ut_wk_check_comp_ew(L, chain_comp, class_idx_fn, 1, &st2) == 0 && st2 == 2u,
+            "R5-DST-2(b): sj_wk_check_comp_no_method_gctab rejects depth>0 Class(props) on cache hit");
+
+      CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, 5020u, 0, 1, 1, 1, 1, 0, NULL) == 1,
+            "R5-DST-2(b): depth-0 clean Class(props) entity 5020 skips OnEntityWake");
+      CHECK(sj_opt_ut_try_skip_on_entity_mode(sim, 5021u, 0, 1, 1, 1, 0, 0, NULL) == 0 &&
+            sj_opt_ut_try_skip_on_entity_mode(sim, 5021u, 1, 1, 1, 1, 0, 0, NULL) == 0 &&
+            sj_opt_ut_try_skip_on_entity_mode(sim, 5021u, 0, 1, 0, 1, 0, 0, NULL) == 0 &&
+            sj_opt_ut_try_skip_on_entity_mode(sim, 5021u, 1, 1, 0, 1, 0, 0, NULL) == 0,
+            "R5-DST-2(b): depth-1 chained Class(props) entity 5021 never skips wake/sleep on V4 or !V4");
+    }
+  }
+
+  sj_opt_ut_pw_ro_setup(NULL, NULL, NULL, NULL);
+  sj_dst_opt_on_lua_close(L);
+  lua_close(L);
+}
+
 int main(void)
 {
   test_retire_phys_waker_linux();
@@ -2224,6 +2472,7 @@ int main(void)
   test_round2_track2a_linux();
   test_round3_dst_engine_linux();
   test_round4_dst_engine_linux();
+  test_round5_dst_engine_linux();
   if (g_fail) {
     fprintf(stderr, "FAILED: %d assertion(s)\n", g_fail);
     return 1;

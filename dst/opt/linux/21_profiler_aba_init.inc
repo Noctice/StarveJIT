@@ -775,10 +775,15 @@ SJ_OPT_API int sj_opt_ut_call_ent_intercept_in_batch(void *ent, int is_sleep,
   uint32_t seq0;
   int skipped;
 
+  const uint8_t *e_p = (const uint8_t *)ent;
+  const uint8_t *s_p = e_p ? *(const uint8_t *const *)(e_p + 0xc8) : NULL;
+  lua_State *L = s_p ? *(lua_State *const *)(s_p + 0xd8) : NULL;
   memset(&batch, 0, sizeof(batch));
   batch.ents_verified = ents_v_inout ? *ents_v_inout : 1;
   batch.ew_verified = ew_v_inout ? *ew_v_inout : 1;
   batch.es_verified = es_v_inout ? *es_v_inout : 1;
+  if (L && (batch.ew_verified > 0 || batch.es_verified > 0))
+    sj_wk_keys_ensure(L);
   g_flush_wake_batch = &batch;
   g_opt_event_wake_skip = 1;
   g_opt_spawn_entity_v2 = 1;
@@ -827,6 +832,90 @@ SJ_OPT_API int sj_opt_ut_pw_discover_class_index(lua_State *L, int ents_idx, uin
   sj_pw_discover_class_index(L, ents_idx, guid);
   return g_pw_class_idx_found;
 }
+
+static SjFlushWakeBatch g_ut_r5_shared_batch;
+static SjFlushWakeBatch *g_ut_r5_saved_batch = NULL;
+
+SJ_OPT_API void sj_opt_ut_r5_pw_reset_state(void)
+{
+  sj_pw_reset_state();
+}
+
+SJ_OPT_API int sj_opt_ut_r5_pw_ensure_state_ro_matches(lua_State *L)
+{
+  sj_pw_ensure_state(L);
+#ifdef STARVEJIT_HAS_DIRECT_CFUNC
+  return (g_pw_ro_L != NULL && g_pw_ro_L == L) ? 1 : 0;
+#else
+  return 0;
+#endif
+}
+
+SJ_OPT_API void sj_opt_ut_r5_shared_batch_begin(lua_State *L)
+{
+  g_ut_r5_saved_batch = g_flush_wake_batch;
+  memset(&g_ut_r5_shared_batch, 0, sizeof(g_ut_r5_shared_batch));
+  g_ut_r5_shared_batch.L = (void *)L;
+  g_flush_wake_batch = &g_ut_r5_shared_batch;
+  sj_pw_mt_cache_invalidate_global();
+}
+
+SJ_OPT_API void sj_opt_ut_r5_shared_batch_end(int *ents_v_out, int *pw_v_out,
+                                              int *pw_rc_out, int *ew_v_out)
+{
+  if (ents_v_out) *ents_v_out = g_ut_r5_shared_batch.ents_verified;
+  if (pw_v_out)   *pw_v_out   = g_ut_r5_shared_batch.pw_verified;
+  if (pw_rc_out)  *pw_rc_out  = g_ut_r5_shared_batch.pw_recheck;
+  if (ew_v_out)   *ew_v_out   = g_ut_r5_shared_batch.ew_verified;
+  g_flush_wake_batch = g_ut_r5_saved_batch;
+  g_ut_r5_saved_batch = NULL;
+}
+
+SJ_OPT_API int sj_opt_ut_r5_try_skip_pw_in_shared_batch(void *phys_comp,
+                                                        int phase_a_r28,
+                                                        int flush_fast,
+                                                        int empu_v2)
+{
+  int saved_r28 = g_opt_empu_phase_a_r28;
+  int saved_ff = g_opt_flush_fast;
+  int saved_v2 = g_opt_empu_v2;
+  SjFlushWakeBatch *cur_b = g_flush_wake_batch;
+  int rc;
+  g_opt_empu_phase_a_r28 = phase_a_r28;
+  g_opt_flush_fast = flush_fast;
+  g_opt_empu_v2 = empu_v2;
+  rc = sj_try_skip_on_physics_wake(phys_comp);
+  if (!rc && cur_b == &g_ut_r5_shared_batch) {
+    g_flush_wake_batch = cur_b;
+    sj_flush_batch_invalidate_lua();
+  }
+  g_opt_empu_phase_a_r28 = saved_r28;
+  g_opt_flush_fast = saved_ff;
+  g_opt_empu_v2 = saved_v2;
+  return rc;
+}
+
+#if defined(STARVEJIT_HAS_ENTITY_SKIP_PROBES) && defined(STARVEJIT_HAS_R12_TABLE_HELPERS)
+SJ_OPT_API int sj_opt_ut_r5_try_skip_ew_in_shared_batch(const uint8_t *sim,
+                                                        uint32_t guid,
+                                                        int empu_v4,
+                                                        int reset_wk_keys)
+{
+  int saved_v4 = g_opt_empu_v4;
+  int rc;
+  if (reset_wk_keys) {
+    g_wk_keys_L = NULL;
+    g_wk_keys_g = NULL;
+    g_wk_keys_ready = 0;
+    g_es_verified_ok = 0;
+    g_ew_verified_ok = 0;
+  }
+  g_opt_empu_v4 = empu_v4;
+  rc = sj_try_skip_on_entity_wake(sim, guid);
+  g_opt_empu_v4 = saved_v4;
+  return rc;
+}
+#endif
 #endif
 
 void sj_dst_opt_on_lua_close(struct lua_State *L)
@@ -924,19 +1013,13 @@ void sj_dst_opt_on_lua_close(struct lua_State *L)
 
   /* 6. PhysicsWake / FlushEnts caches */
 #ifdef STARVEJIT_HAS_TABLE_HELPERS
-  g_pw_L = NULL;
-  g_pw_stock_fn_ptr = NULL;
-  g_pw_class_idx_found = 0;
-  g_pw_class_idx_ref = LUA_NOREF;
-  g_pw_class_idx_ptr = NULL;
-  g_pw_str_onpw_ref = LUA_NOREF;
-  g_pw_str_comps_ref = LUA_NOREF;
-  g_pw_str_index_ref = LUA_NOREF;
-  g_pw_str_under_ref = LUA_NOREF;
-  g_pw_str_metatable_ref = LUA_NOREF;
+  sj_pw_reset_state();
   g_flush_ents_L = NULL;
+  g_flush_ents_g = NULL;
   g_flush_ents_ptr = NULL;
   g_flush_ents_ref = LUA_NOREF;
+  g_flush_str_ents = NULL;
+  g_flush_str_ents_ref = LUA_NOREF;
 #endif
 
   /* 7. EntityWake / EntitySleep verification & GCstr key caches */
@@ -989,19 +1072,13 @@ void sj_dst_opt_on_lua_close(struct lua_State *L)
   g_ce_ent_str_ref = LUA_NOREF;
 #else
 #ifdef STARVEJIT_HAS_TABLE_HELPERS
-  g_pw_L = NULL;
-  g_pw_stock_fn_ptr = NULL;
-  g_pw_class_idx_found = 0;
-  g_pw_class_idx_ref = LUA_NOREF;
-  g_pw_class_idx_ptr = NULL;
-  g_pw_str_onpw_ref = LUA_NOREF;
-  g_pw_str_comps_ref = LUA_NOREF;
-  g_pw_str_index_ref = LUA_NOREF;
-  g_pw_str_under_ref = LUA_NOREF;
-  g_pw_str_metatable_ref = LUA_NOREF;
+  sj_pw_reset_state();
   g_flush_ents_L = NULL;
+  g_flush_ents_g = NULL;
   g_flush_ents_ptr = NULL;
   g_flush_ents_ref = LUA_NOREF;
+  g_flush_str_ents = NULL;
+  g_flush_str_ents_ref = LUA_NOREF;
 #endif
 #ifdef STARVEJIT_HAS_ENTITY_SKIP_PROBES
   g_wk_keys_L = NULL;

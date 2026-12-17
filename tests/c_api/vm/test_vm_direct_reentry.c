@@ -2497,6 +2497,440 @@ static void test_r4_dst_p12_class_props_metatable_guard(void)
   printf("  [PASS] test_r4_dst_p12_class_props_metatable_guard\n");
 }
 
+/* =========================================================================
+** Round-5 P1 Regression Suite (Strictly Bounded Memory Allocator):
+**   1. [R5-VM-1] lj_state_cpgrowstack preserves active FRAME_C when
+**      g->sj_in_jit_ccall == 1 across both OOM and LJ_STACK_MAX overflow.
+**   2. [R5-VM-2] Shared bounded frameless-cpcall L->top guard in lj_err_mem
+**      (never clamping downward when L->top > maxst) and lj_state_growstack
+**      n >= LJ_STACK_MAX overflow branch (never truncating API/trace slots).
+**   3. [R5-VM-3] lua_resume(cur_L) checks sj_direct_reentry_guard_top_cp_slow
+**      LUA_ERRMEM return and pre-pins LJ_ERR_COSUSP in cpluaopen (0 throw).
+** ========================================================================= */
+#define R5_OOM_CAP_BYTES   (16u * 1024u * 1024u)
+#define R5_STKOV_CAP_BYTES (38u * 1024u * 1024u)
+
+typedef struct R5BoundedAlloc {
+  size_t cur_bytes;
+  size_t cap_bytes;
+  size_t fail_min_sz; /* 0 = disabled, >0 = fail growth >= fail_min_sz */
+  int failed_cnt;
+} R5BoundedAlloc;
+
+static void *r5_bounded_allocf(void *ud, void *ptr, size_t osize, size_t nsize)
+{
+  R5BoundedAlloc *st = (R5BoundedAlloc *)ud;
+  if (nsize == 0) {
+    if (ptr && osize <= st->cur_bytes)
+      st->cur_bytes -= osize;
+    free(ptr);
+    return NULL;
+  }
+  if (!ptr)
+    osize = 0;
+  if (nsize > osize) {
+    size_t add = nsize - osize;
+    if ((st->fail_min_sz > 0 && nsize >= st->fail_min_sz) ||
+        st->cur_bytes + add > st->cap_bytes) {
+      st->failed_cnt++;
+      return NULL;
+    }
+    void *np = realloc(ptr, nsize);
+    if (!np) {
+      st->failed_cnt++;
+      return NULL;
+    }
+    st->cur_bytes += add;
+    return np;
+  } else {
+    void *np = realloc(ptr, nsize);
+    if (np && (osize - nsize) <= st->cur_bytes)
+      st->cur_bytes -= (osize - nsize);
+    return np ? np : ptr;
+  }
+}
+
+static R5BoundedAlloc *g_r5_oom = NULL;
+static lua_State *g_r5_dead_co = NULL;
+static int g_r5_events = 0;
+
+static int l_r5_jit_ccall_probe(lua_State *L)
+{
+  int step = (int)lua_tointeger(L, 1);
+  int tag = (int)lua_tointeger(L, 2);
+  int mode = (int)lua_tointeger(L, 3);
+  assert(tag == 987654);
+  if (mode == 1 && step == 5 && g_r5_oom) {
+    /* [R5-VM-1] OOM inside Tier-2 vm_jit_ccall lua_checkstack */
+    lua_pushinteger(L, 424242);
+    assert(lua_gettop(L) == 4);
+    g_r5_oom->fail_min_sz = 256;
+    assert(lua_checkstack(L, 2048) == 0);
+    g_r5_oom->fail_min_sz = 0;
+    assert(lua_gettop(L) == 4);
+    assert(lua_tointeger(L, 1) == 5 && lua_tointeger(L, 2) == 987654);
+    assert(lua_tointeger(L, 4) == 424242);
+    lua_pop(L, 1);
+    g_r5_events |= 1;
+  } else if (mode == 2 && step == 5) {
+    /* [R5-VM-1] LJ_STACK_MAX overflow inside Tier-2 vm_jit_ccall lua_checkstack */
+    lua_pushinteger(L, 535353);
+    assert(lua_gettop(L) == 4);
+    assert(lua_checkstack(L, 4000) == 0);
+    assert(lua_gettop(L) == 4);
+    assert(lua_tointeger(L, 1) == 5 && lua_tointeger(L, 2) == 987654);
+    assert(lua_tointeger(L, 4) == 535353);
+    lua_pop(L, 1);
+    g_r5_events |= 2;
+  }
+  lua_pushinteger(L, step + 1);
+  return 1;
+}
+
+static int32_t nat_r5_direct_leaf(int32_t step, int32_t mode)
+{
+  lua_State *L = g_L;
+  if (mode == 10 && step == 5) {
+    /* [R5-VM-2] LJ_STACK_MAX overflow inside Direct-Bridge lua_checkstack */
+    int t0 = lua_gettop(L);
+    lua_pushinteger(L, 701);
+    lua_pushinteger(L, 702);
+    lua_pushinteger(L, 703);
+    assert(lua_gettop(L) == t0 + 3);
+    assert(lua_checkstack(L, 4000) == 0);
+    assert(lua_gettop(L) == t0 + 3);
+    assert(lua_tointeger(L, -3) == 701);
+    assert(lua_tointeger(L, -2) == 702);
+    assert(lua_tointeger(L, -1) == 703);
+    lua_settop(L, t0);
+    g_r5_events |= 4;
+  } else if (mode == 20 && step == 5 && g_r5_oom) {
+    /* [R5-VM-3(a)] lua_resume(cur_L) when safe_top >= maxstack fails with LUA_ERRMEM
+    ** (do NOT call lua_gettop(L) before arming OOM, or lua_gettop grows L->stack first!) */
+    g_r5_oom->fail_min_sz = 256;
+    int st = lua_resume(L, 0);
+    g_r5_oom->fail_min_sz = 0;
+    assert(st == LUA_ERRMEM);
+    assert(lua_isstring(L, -1) && strstr(lua_tostring(L, -1), "not enough memory") != NULL);
+    lua_pop(L, 1);
+    assert(!lua_isstring(L, -1)); /* verify LJ_ERR_COSUSP was NOT also pushed! */
+    g_r5_events |= 8;
+  } else if (mode == 30 && step == 5 && g_r5_oom) {
+    /* [R5-VM-3(b)] lua_resume(cur_L) & lua_resume(dead_co) under total OOM (fail_min_sz=1)
+    ** on a fresh VM that has never called lua_resume before (verifies pre-pinned LJ_ERR_COSUSP). */
+    g_r5_oom->fail_min_sz = 1;
+    int st1 = lua_resume(L, 0);
+    int st2 = g_r5_dead_co ? lua_resume(g_r5_dead_co, 0) : -1;
+    g_r5_oom->fail_min_sz = 0;
+    assert(st1 == LUA_ERRRUN);
+    assert(lua_isstring(L, -1) &&
+           strcmp(lua_tostring(L, -1), "cannot resume non-suspended coroutine") == 0);
+    lua_pop(L, 1);
+    assert(st2 == LUA_ERRRUN);
+    assert(lua_isstring(g_r5_dead_co, -1) &&
+           strcmp(lua_tostring(g_r5_dead_co, -1), "cannot resume non-suspended coroutine") == 0);
+    lua_pop(g_r5_dead_co, 1);
+    g_r5_events |= 16;
+  }
+  return 0;
+}
+
+static int l_r5_direct_leaf(lua_State *L)
+{
+  (void)nat_r5_direct_leaf((int32_t)luaL_checknumber(L, 1),
+                           (int32_t)luaL_checknumber(L, 2));
+  return 0;
+}
+
+static void r5_lua_frame_stkov_hook(lua_State *L, lua_Debug *ar)
+{
+  (void)ar;
+  lua_sethook(L, NULL, 0, 0);
+  int t0 = lua_gettop(L);
+  lua_pushinteger(L, 811);
+  lua_pushinteger(L, 812);
+  lua_pushinteger(L, 813);
+  lua_pushinteger(L, 814);
+  assert(lua_gettop(L) == t0 + 4);
+  assert(lua_checkstack(L, 4000) == 0);
+  assert(lua_gettop(L) == t0 + 4);
+  assert(lua_tointeger(L, -4) == 811 && lua_tointeger(L, -3) == 812 &&
+         lua_tointeger(L, -2) == 813 && lua_tointeger(L, -1) == 814);
+  lua_settop(L, t0);
+  g_r5_events |= 32;
+}
+
+static int l_r5_fill_near_maxstack(lua_State *L)
+{
+  int rem = (int)lua_tointeger(L, 1);
+  assert(lua_checkstack(L, 6020) == 1);
+  for (int i = 0; i < 6000; i++)
+    lua_pushnil(L);
+  if (rem > 1) {
+    lua_pushcfunction(L, l_r5_fill_near_maxstack);
+    lua_pushinteger(L, rem - 1);
+    lua_call(L, 1, 0);
+    return 0;
+  }
+  /* At depth 349 (~2,094,700 slots used out of LUAI_MAXSTACK=2,097,152, ~2,450 avail):
+  ** 1) Tier-2 vm_jit_ccall probe (mode=2) hitting LJ_STACK_MAX overflow.
+  ** 2) Direct-Bridge probe (mode=10) hitting LJ_STACK_MAX overflow.
+  ** 3) Pure Lua frame (curr_funcisL==1, jit_base==NULL) via LUA_MASKCALL hook. */
+  lua_getglobal(L, "r5_ccall_loop");
+  lua_pushinteger(L, 10);
+  lua_pushinteger(L, 2);
+  lua_call(L, 2, 1);
+  assert(lua_tointeger(L, -1) == 65);
+  lua_pop(L, 1);
+
+  lua_getglobal(L, "r5_direct_loop");
+  lua_pushinteger(L, 10);
+  lua_pushinteger(L, 10);
+  lua_call(L, 2, 1);
+  assert(lua_tointeger(L, -1) == 55 + 10 * 111);
+  lua_pop(L, 1);
+
+  lua_sethook(L, r5_lua_frame_stkov_hook, LUA_MASKCALL, 0);
+  lua_getglobal(L, "r5_hook_target");
+  lua_call(L, 0, 1);
+  assert(lua_tointeger(L, -1) == 77);
+  lua_pop(L, 1);
+  return 0;
+}
+
+static void r5_lua_frame_oom_hook(lua_State *L, lua_Debug *ar)
+{
+  int cp_ran = 0, avail = 0;
+  (void)ar;
+  lua_sethook(L, NULL, 0, 0);
+  assert(g_r5_oom != NULL);
+  g_r5_oom->fail_min_sz = 1;
+  while (avail < 4096 && lua_checkstack(L, avail + 1) == 1)
+    avail++;
+  assert(avail >= 4 && avail < 4096);
+  for (int i = 0; i < avail - 3; i++)
+    lua_pushinteger(L, 1000 + i);
+  lua_pushinteger(L, 777888);
+  lua_pushinteger(L, 999111); /* L->top == maxst - 1 (no incr_top growth!) */
+  int top_before = lua_gettop(L);
+  assert(lua_cpcall(L, l_r3_cpcall_ok, &cp_ran) == LUA_ERRMEM && cp_ran == 0); /* L->top == maxst */
+  assert(lua_cpcall(L, l_r3_cpcall_ok, &cp_ran) == LUA_ERRMEM && cp_ran == 0); /* L->top == maxst + 1 > maxst! */
+  int top_over_max = lua_gettop(L);
+  assert(top_over_max == top_before + 2);
+  /* Critical [R5-VM-2] check: lua_checkstack with L->top == maxst + 1 > maxst! */
+  assert(lua_checkstack(L, 64) == 0);
+  assert(lua_gettop(L) == top_over_max);
+  assert(lua_isstring(L, -1) && lua_isstring(L, -2));
+  assert(lua_tointeger(L, -3) == 999111 && lua_tointeger(L, -4) == 777888);
+  /* Consecutive OOM lua_cpcall at L->top == maxst + 1 must also push +1 without clobbering! */
+  assert(lua_cpcall(L, l_r3_cpcall_ok, &cp_ran) == LUA_ERRMEM && cp_ran == 0);
+  assert(lua_gettop(L) == top_over_max + 1);
+  assert(lua_isstring(L, -1) && lua_isstring(L, -2) && lua_isstring(L, -3));
+  assert(lua_tointeger(L, -4) == 999111);
+  g_r5_oom->fail_min_sz = 0;
+  lua_settop(L, 0);
+  g_r5_events |= 64;
+}
+
+static void test_r5_vm_cpgrowstack_cpcall_and_resume(void)
+{
+  /* Part A: [R5-VM-2] lj_err_mem frameless-cpcall when L->top > maxst (strict 16 MiB cap)
+  ** inside an active LUA_OK Lua frame (curr_funcisL(L)==1 via LUA_MASKCALL hook). */
+  {
+    R5BoundedAlloc oom = { 0, R5_OOM_CAP_BYTES, 0, 0 };
+    lua_State *L = lua_newstate(r5_bounded_allocf, &oom);
+    assert(L != NULL);
+    luaL_openlibs(L);
+    g_r5_oom = &oom;
+    g_r5_events = 0;
+    assert(luaL_dostring(L, "function r5_fn_a() local a,b,c = 10,20,30; return a+b+c end") == 0);
+    lua_sethook(L, r5_lua_frame_oom_hook, LUA_MASKCALL, 0);
+    lua_getglobal(L, "r5_fn_a");
+    assert(lua_pcall(L, 0, 1, 0) == 0);
+    assert(lua_tointeger(L, -1) == 60);
+    assert((g_r5_events & 64) != 0);
+    g_r5_oom = NULL;
+    lua_close(L);
+    assert(oom.cur_bytes == 0);
+  }
+
+  /* Part B: [R5-VM-3(a)] lua_resume(cur_L) OOM check when safe_top >= maxstack &
+  ** [R5-VM-3(b)] pre-pinned LJ_ERR_COSUSP under fail_min_sz=1 on a fresh VM (strict 16 MiB cap). */
+  {
+    R5BoundedAlloc oom = { 0, R5_OOM_CAP_BYTES, 0, 0 };
+    lua_State *L = lua_newstate(r5_bounded_allocf, &oom);
+    SJDirectCFuncDesc d;
+    assert(L != NULL);
+    luaL_openlibs(L);
+    g_L = L;
+    g_r5_oom = &oom;
+    g_r5_events = 0;
+
+    lua_pushcfunction(L, l_r5_direct_leaf);
+    lua_setglobal(L, "r5_direct_leaf");
+    memset(&d, 0, sizeof(d));
+    d.lua_cfunc = l_r5_direct_leaf;
+    d.native_fn = (void *)nat_r5_direct_leaf;
+    d.nlua_args = 2;
+    d.nnative_args = 2;
+    d.arg_kinds[0] = SJ_DARG_INT32;
+    d.arg_kinds[1] = SJ_DARG_INT32;
+    d.ret_kind = SJ_DRET_VOID;
+    assert(starvejit_register_direct_cfunc(L, &d) == 0);
+
+    const char *script =
+      "local function big_frame_loop(n, mode)\n"
+      "  local keep1, keep2 = 111, 222\n"
+      "  local sum = 0\n"
+      "  for i = 1, n do\n"
+      "    r5_direct_leaf(i, mode)\n"
+      "    sum = sum + i + keep1\n"
+      "    if i < 0 then\n"
+      "      local l01,l02,l03,l04,l05,l06,l07,l08,l09,l10 = 1,2,3,4,5,6,7,8,9,10\n"
+      "      local l11,l12,l13,l14,l15,l16,l17,l18,l19,l20 = 11,12,13,14,15,16,17,18,19,20\n"
+      "      local l21,l22,l23,l24,l25,l26,l27,l28,l29,l30 = 21,22,23,24,25,26,27,28,29,30\n"
+      "      sum = sum + l01 + l30\n"
+      "    end\n"
+      "  end\n"
+      "  assert(keep1 == 111 and keep2 == 222)\n"
+      "  return sum\n"
+      "end\n"
+      "assert(big_frame_loop(200, 0) == 20100 + 200 * 111)\n"
+      "return big_frame_loop\n";
+    assert(luaL_dostring(L, script) == 0);
+    /* First pad 48 nils while BC_JFORL is already compiled at maxstack=96 (53+40=93 < 96,
+    ** safe_top=97 >= 96) -> mode=20 hits sj_direct_reentry_guard_top_cp_slow OOM! */
+    for (int pad = 0; pad < 48; pad++)
+      lua_pushnil(L);
+    lua_pushvalue(L, 1);
+    lua_pushinteger(L, 10);
+    lua_pushinteger(L, 20);
+    assert(lua_pcall(L, 2, 1, 0) == 0);
+    assert(lua_tointeger(L, -1) == 55 + 10 * 111);
+    assert((g_r5_events & 8) != 0);
+    g_r5_oom = NULL;
+    lua_close(L);
+    assert(oom.cur_bytes == 0);
+  }
+
+  /* Part B2: [R5-VM-3(b)] Brand-new VM where lua_resume has NEVER run yet: verify
+  ** pre-pinned LJ_ERR_COSUSP succeeds under total OOM (fail_min_sz=1) with 0 throws! */
+  {
+    R5BoundedAlloc oom = { 0, R5_OOM_CAP_BYTES, 0, 0 };
+    lua_State *L = lua_newstate(r5_bounded_allocf, &oom);
+    SJDirectCFuncDesc d;
+    assert(L != NULL);
+    luaL_openlibs(L);
+    g_L = L;
+    g_r5_oom = &oom;
+    g_r5_events = 0;
+
+    assert(luaL_dostring(L,
+      "r5_dead_co = coroutine.create(function() error('boom') end)\n"
+      "assert(coroutine.resume(r5_dead_co) == false)\n") == 0);
+    lua_getglobal(L, "r5_dead_co");
+    g_r5_dead_co = lua_tothread(L, -1);
+    assert(g_r5_dead_co != NULL);
+    int dead_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    (void)dead_ref;
+
+    lua_pushcfunction(L, l_r5_direct_leaf);
+    lua_setglobal(L, "r5_direct_leaf");
+    memset(&d, 0, sizeof(d));
+    d.lua_cfunc = l_r5_direct_leaf;
+    d.native_fn = (void *)nat_r5_direct_leaf;
+    d.nlua_args = 2;
+    d.nnative_args = 2;
+    d.arg_kinds[0] = SJ_DARG_INT32;
+    d.arg_kinds[1] = SJ_DARG_INT32;
+    d.ret_kind = SJ_DRET_VOID;
+    assert(starvejit_register_direct_cfunc(L, &d) == 0);
+
+    assert(luaL_dostring(L,
+      "local function loop30(n, mode)\n"
+      "  local s = 0\n"
+      "  for i = 1, n do r5_direct_leaf(i, mode); s = s + i end\n"
+      "  return s\n"
+      "end\n"
+      "assert(loop30(200, 0) == 20100)\n"
+      "assert(loop30(10, 30) == 55)\n") == 0);
+    assert((g_r5_events & 16) != 0);
+
+    g_r5_dead_co = NULL;
+    g_r5_oom = NULL;
+    lua_close(L);
+    assert(oom.cur_bytes == 0);
+  }
+
+  /* Part C: [R5-VM-1] & [R5-VM-2] Tier-2 vm_jit_ccall FRAME_C preservation (OOM + LJ_STACK_MAX
+  ** overflow) and curr_funcisL frameless-cpcall LJ_STACK_MAX overflow slot preservation. */
+  {
+    R5BoundedAlloc oom = { 0, R5_STKOV_CAP_BYTES, 0, 0 };
+    lua_State *L = lua_newstate(r5_bounded_allocf, &oom);
+    SJDirectCFuncDesc d;
+    assert(L != NULL);
+    luaL_openlibs(L);
+    g_L = L;
+    g_r5_oom = &oom;
+    g_r5_events = 0;
+
+    lua_pushcfunction(L, l_r5_jit_ccall_probe);
+    lua_setglobal(L, "r5_jit_ccall_probe");
+    lua_pushcfunction(L, l_r5_direct_leaf);
+    lua_setglobal(L, "r5_direct_leaf");
+    memset(&d, 0, sizeof(d));
+    d.lua_cfunc = l_r5_direct_leaf;
+    d.native_fn = (void *)nat_r5_direct_leaf;
+    d.nlua_args = 2;
+    d.nnative_args = 2;
+    d.arg_kinds[0] = SJ_DARG_INT32;
+    d.arg_kinds[1] = SJ_DARG_INT32;
+    d.ret_kind = SJ_DRET_VOID;
+    assert(starvejit_register_direct_cfunc(L, &d) == 0);
+
+    const char *script =
+      "function r5_ccall_loop(n, mode)\n"
+      "  local s = 0\n"
+      "  for i = 1, n do\n"
+      "    s = s + r5_jit_ccall_probe(i, 987654, mode)\n"
+      "  end\n"
+      "  return s\n"
+      "end\n"
+      "function r5_direct_loop(n, mode)\n"
+      "  local keep1, keep2 = 111, 222\n"
+      "  local s = 0\n"
+      "  for i = 1, n do\n"
+      "    r5_direct_leaf(i, mode)\n"
+      "    s = s + i + keep1\n"
+      "  end\n"
+      "  assert(keep1 == 111 and keep2 == 222)\n"
+      "  return s\n"
+      "end\n"
+      "function r5_hook_target()\n"
+      "  local a, b = 33, 44\n"
+      "  return a + b\n"
+      "end\n"
+      "assert(r5_ccall_loop(200, 0) == 20300)\n"
+      "assert(r5_direct_loop(200, 0) == 20100 + 200 * 111)\n"
+      "assert(r5_ccall_loop(10, 1) == 65)\n";
+    assert(luaL_dostring(L, script) == 0);
+    assert((g_r5_events & 1) != 0);
+
+    /* Fill L near LUAI_MAXSTACK (349 * 6002 = ~2,094,700 slots) and trigger LJ_STACK_MAX
+    ** overflow via lua_checkstack(L, 4000) in vm_jit_ccall (mode=2), Direct-Bridge (mode=10),
+    ** and pure-Lua curr_funcisL==1 hook frame (bit 32)! */
+    lua_pushcfunction(L, l_r5_fill_near_maxstack);
+    lua_pushinteger(L, 349);
+    assert(lua_pcall(L, 1, 0, 0) == 0);
+    assert((g_r5_events & (2 | 4 | 32)) == (2 | 4 | 32));
+
+    g_r5_oom = NULL;
+    lua_close(L);
+    assert(oom.cur_bytes == 0);
+  }
+  printf("  [PASS] test_r5_vm_cpgrowstack_cpcall_and_resume\n");
+}
+
 int main(void)
 {
   printf("Running StarveJIT VM Direct-Reentry & luaSJ_in_jit tests...\n");
@@ -2519,6 +2953,7 @@ int main(void)
   test_r4_p01_snap_unsink_and_cpcall_oom();
   test_r4_p11_cross_coroutine_and_lowered_top_reentry();
   test_r4_dst_p12_class_props_metatable_guard();
+  test_r5_vm_cpgrowstack_cpcall_and_resume();
   printf("VM_DIRECT_REENTRY_OK\n");
   return 0;
 }
