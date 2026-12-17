@@ -601,6 +601,21 @@ local ok2, e2 = pcall(error, "raw_err", 0)
 local ok3, e3 = xpcall(function() error({ v = 7 }) end, function(e) return { w = e.v * 6 } end)
 print("ERR:", ok1, e1.code, ok2, e2, ok3, e3.w)
 """,
+    "giant_table_constructor_32k_boundary": (
+        "local dk = 'dyn_key'\n"
+        "local function tail2() return 777001, 777002 end\n"
+        "local t = { [0] = -9, tag = 'head', "
+        + ",".join(str((i * 29) % 101) for i in range(1, 32769))
+        + ", [dk] = 4242, mid = 'm', "
+        + ",".join(str((i * 29) % 101) for i in range(32769, 33056))
+        + ", tail2() }\n"
+        "local b = { "
+        + ",".join(str((i * 13) % 89) for i in range(1, 32768))
+        + ", tail2() }\n"
+        "print('GIANT32K:', #t, t[0], t.tag, t.mid, t[dk], "
+        "t[1], t[255], t[256], t[32767], t[32768], t[32769], t[33055], t[33056], t[33057], tostring(t[33058]), "
+        "#b, b[32767], b[32768], b[32769], tostring(b[32770]))\n"
+    ),
 }
 
 

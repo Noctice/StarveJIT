@@ -1,7 +1,7 @@
 [h1]StarveJIT[/h1]
 
 A high-performance engine replacement for [i]Don't Starve Together[/i] — dramatically higher frame rates, lower frame spikes, broad encrypted/giant mod compatibility, and drop-in LuaJIT plugin support.
-Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.6[/b]
+Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.7[/b]
 
 [h2]Performance Comparison[/h2]
 Sustained stress test: 1,504 persistent active entities on screen (781 invincible multi-faction fighting mobs, 50 continuously firing Houndius Shootius turrets, 38 powered Winona's Catapults, 375 active critters, and 50 Scaled Furnaces plus bushes/flowers — zero extinguishing, zero freezing, zero deaths). 10s warmup followed by 20s pure steady-state recording using the same probe script (median of 3 runs):
@@ -92,6 +92,12 @@ Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, m
 Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md]docs/windows-crash-reporting.md[/url]
 
 [h2]Recent Updates[/h2]
+[b]v1.2.7[/b] — 2026-12-17
+[list]
+[*]Fixed "more than 524288 constants" errors when loading giant 20MB+ late-game Cave and modded saves (zero-constant array index synthesis + 2.22M extended constant pool).
+[*]Aligned all hardcoded VM/compiler limits with DST's official Lua 5.1 engine (full 250-slot register frames, C-stack overflow protection, and deep pattern matching).
+[*]Enabled out-of-the-box compatibility with [i]DST Animation Tween[/i] (3844633071), and added automatic detection + Main Menu alerts for conflicting proxy DLLs (such as old 240FPS/HyperSmooth [b]dinput8.dll[/b]) in [b]bin64/[/b].
+[/list]
 [b]v1.2.6[/b] — 2026-12-17
 [list]
 [*]Fixed Ice Flingomatic and projectile landing drift at 2x+ game speed, and tuned client packet pacing so movement prediction feels crisp when lag compensation is enabled.
@@ -103,12 +109,6 @@ Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/d
 [*]Full Windows & Linux VM feature parity: enabled the Tier-1 Baseline Method JIT and the lean Tier-2 fast C-call trampoline on Windows 64-bit (Client, Self-Hosted, and Dedicated Server), cutting Trace JIT pressure by ~16% and lowering P95/peak frame spikes in heavy polymorphic/modded worlds with native Win64 SEH exception unwinding.
 [*]Replaced runtime external MSVCR90.dll delegation with a zero-dependency built-in pure-C VS2008 float parser, and aligned Lua 5.1.4 error chunk-name truncation and precompiled bytecode rejection with Vanilla DST.
 [*]Fixed crash reporter log parsing so LogUpLoad mod trace blocks no longer trigger false reports.
-[/list]
-[b]v1.2.4[/b] — 2026-12-16
-[list]
-[*]Fixed intermittent Windows crashes during entity position/teleport updates, and added a zero-overhead guard against a vanilla engine double-remove crash (preserving full performance).
-[*]Fixed startup errors on Windows-obfuscated mods (such as Colorful Helper / workshop-2845329337) caused by MSVC floating-point literal tie-breaking parity, and aligned bitwise library isolation with Vanilla DST.
-[*]Improved the Windows diagnostic script and crash reporter to prioritize the DST Client over Dedicated Server installs, parse mod version lines accurately, and ignore missing-token server startup refusals.
 [/list]
 For earlier releases and full technical details, see [url=https://github.com/f1sherb0y/StarveJIT/blob/main/CHANGELOG.md]CHANGELOG.md[/url].
 

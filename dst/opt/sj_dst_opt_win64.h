@@ -40,4 +40,9 @@ void sj_dst_opt_win64_install(uintptr_t exe_base, int is_client,
    when a Lua state closes (prevents UAF across StartNextInstance / shard switches). */
 void sj_dst_opt_win64_on_lua_close(struct lua_State *L);
 
+/* Restore DrawAnimFrame (0x0f30e0) 5-byte prologue before loading native client
+   animation-interpolation FFI plugins (e.g. workshop-3844633071 dst_animation_tween)
+   that verify DrawAnimFrame's untouched 10-byte prologue at initialization. */
+void sj_dst_opt_win64_yield_draw_anim_frame(void);
+
 #endif /* SJ_DST_OPT_WIN64_H */

@@ -26,6 +26,12 @@ extern "C" {
 #endif
 
 typedef void (*sj_dst_plugin_log_fn)(const char *msg);
+typedef void (*sj_dst_plugin_preload_cb)(const char *plugin_id, const char *modname);
+
+/* Register an optional pre-dispatch hook invoked right before executing a
+** discovered plugin's entry chunk (e.g. so Win64 client Opt 8B can yield
+** DrawAnimFrame's prologue before dst_animation_tween inspects it). */
+void sj_dst_plugins_set_preload_cb(sj_dst_plugin_preload_cb cb);
 
 /* Returns 1 if the Lua plugin host is enabled for this process/role.
 **   STARVEJIT_DST_PLUGINS=0|false|off|no -> 0 (hard kill-switch)

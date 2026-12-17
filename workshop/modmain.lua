@@ -81,6 +81,7 @@ local function GetStatusSummary()
             version = nil,
             semver = nil,
             update_needed = false,
+            conflict_dlls = nil,
             os = nil,
             arch = nil,
             jit_on = false,
@@ -92,11 +93,13 @@ local function GetStatusSummary()
     local ver_str = tostring(sj.version or "StarveJIT")
     local semver = ParseSemver(ver_str)
     local update_needed = IsOlder(semver, ParseSemver(COMPANION_VER))
+    local conflict_dlls = type(sj.conflict_dlls) == "string" and sj.conflict_dlls ~= "" and sj.conflict_dlls or nil
     return {
         active = true,
         version = ver_str,
         semver = semver,
         update_needed = update_needed,
+        conflict_dlls = conflict_dlls,
         os = tostring(sj.os or "?"),
         arch = tostring(sj.arch or "?"),
         jit_on = ok and (jit_on == true) or false,
@@ -123,6 +126,9 @@ do
                 st.version, st.os, st.arch, st.jit_on and "ON" or "OFF", st.app_build, COMPANION_VER,
                 st.update_needed and (" [Update available: v" .. COMPANION_VER .. "]") or ""
             ))
+            if st.conflict_dlls then
+                print("[StarveJIT] WARNING: Conflicting proxy DLL(s) detected in bin64: " .. st.conflict_dlls)
+            end
         else
             print(string.format(
                 "[StarveJIT] Not active (DST build=%s, target=%s). Download installer: %s",
@@ -162,7 +168,9 @@ local function AddStatusText(screen, st)
     local label
     if st.active then
         label = st.version
-        if st.update_needed then
+        if st.conflict_dlls then
+            label = label .. L(" (DLL Conflict!)", "（DLL 冲突！）", "（DLL 衝突！）", " (DLL 충돌!)")
+        elseif st.update_needed then
             label = label .. L(" (Update)", "（可更新）", "（可更新）", " (업데이트)")
         elseif not st.jit_on then
             label = label .. " (JIT OFF)"
@@ -239,7 +247,32 @@ if SHOW_MENU_BADGE then
             local primary_text
             local primary_url
 
-            if cur.active and not cur.update_needed then
+            if cur.active and cur.conflict_dlls then
+                title = L(
+                    "StarveJIT — Conflicting DLL in bin64",
+                    "StarveJIT — 检测到 bin64 冲突注入 DLL",
+                    "StarveJIT — 偵測到 bin64 衝突注入 DLL",
+                    "StarveJIT — bin64 충돌 DLL 감지"
+                )
+                body = string.format(L(
+                    "Detected conflicting third-party proxy DLL(s) in <DST>/bin64/:\n%s\n\n"
+                    .. "Old 240FPS / HyperSmooth (dinput8.dll) or residual LuaJIT2 (winmm.dll / Injector.dll) hooks stock Lua 5.1 internals and causes crashes.\n"
+                    .. "StarveJIT bypassed colliding C++ hooks, but you MUST quit DST and remove the above DLL(s) from bin64/ for stability.\n"
+                    .. "(Tip: Workshop 'DST Animation Tween' 3844633071 is supported.)",
+                    "在游戏目录 bin64 下检测到冲突的第三方注入文件：\n%s\n\n"
+                    .. "旧版 240 补帧 / HyperSmooth（dinput8.dll）或残留的 LuaJIT2（winmm.dll / Injector.dll）会强行读写原版 Lua 5.1 内存结构导致游戏闪退。\n"
+                    .. "StarveJIT 已自动避让底层 C++ 钩子，但请先退出游戏并移走 bin64 下的上述文件以彻底消除闪退！\n"
+                    .. "（提示：如需动画补帧，可搭配创意工坊《DST动画补帧》3844633071 使用。）",
+                    "在遊戲目錄 bin64 下偵測到衝突的第三方注入檔案：\n%s\n\n"
+                    .. "舊版 240 補幀 / HyperSmooth（dinput8.dll）或殘留的 LuaJIT2（winmm.dll / Injector.dll）會讀寫原版 Lua 5.1 記憶體結構導致閃退。\n"
+                    .. "請先退出遊戲並移除 bin64 下的上述檔案以徹底消除閃退！（如需補幀可搭配工作坊《DST動畫補幀》3844633071。）",
+                    "게임 폴더 bin64에서 충돌하는 프록시 DLL이 감지되었습니다:\n%s\n\n"
+                    .. "구버전 240FPS / HyperSmooth (dinput8.dll) 또는 잔여 LuaJIT2 (winmm.dll / Injector.dll) 파일은 크래시를 유발합니다.\n"
+                    .. "게임을 종료하고 bin64에서 위 파일을 제거한 뒤 다시 실행해 주세요."
+                ), cur.conflict_dlls)
+                primary_text = L("GitHub FAQ", "查看说明", "查看說明", "안내 보기")
+                primary_url = GITHUB_URL
+            elseif cur.active and not cur.update_needed then
                 title = cur.version
                 body = string.format(L(
                     "Engine active (%s / %s)\nClient JIT: %s   ·   DST build: %s\nWorkshop companion: v%s\n\nTo uninstall on Windows, run uninstall_windows.bat.",
@@ -345,7 +378,17 @@ if SHOW_MENU_BADGE then
         end
 
         btn:SetOnClick(function() ShowDialog(false) end)
-        if not st.active and st.build_match and not promptHandled then
+        if st.conflict_dlls and not promptHandled then
+            local previous = self.OnBecomeActive
+            self.OnBecomeActive = function(scr, ...)
+                previous(scr, ...)
+                if promptHandled then return end
+                scr.inst:DoTaskInTime(0.5, function()
+                    if promptHandled or G.TheFrontEnd:GetActiveScreen() ~= scr then return end
+                    ShowDialog(false)
+                end)
+            end
+        elseif not st.active and st.build_match and not promptHandled then
             OfferInstall(self, ShowDialog)
         end
         self.starvejit_badge = btn

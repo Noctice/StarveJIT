@@ -701,6 +701,27 @@ static int sj_install_opt8_uniform_cache(int *out_bones_trim)
 ** Public Entrypoints (Client-Only Hooks: Opt 3, Opt 7, Opt 8)
 ** ========================================================================= */
 
+void sj_dst_opt_win64_yield_draw_anim_frame(void)
+{
+  static const uint8_t orig_prolog[5] = { 0x4c, 0x89, 0x4c, 0x24, 0x20 };
+  DWORD old_prot = 0;
+  uint8_t *site;
+  if (!g_opt_exe_base || !g_orig_draw_anim_frame)
+    return;
+  site = (uint8_t *)(g_opt_exe_base + 0x0f30e0UL);
+  if (site[0] == 0xe9 &&
+      VirtualProtect(site, sizeof(orig_prolog), PAGE_EXECUTE_READWRITE, &old_prot)) {
+    memcpy(site, orig_prolog, sizeof(orig_prolog));
+    FlushInstructionCache(GetCurrentProcess(), site, sizeof(orig_prolog));
+    VirtualProtect(site, sizeof(orig_prolog), old_prot, &old_prot);
+    g_orig_draw_anim_frame = NULL;
+    if (g_fastanim_tls_idx != TLS_OUT_OF_INDEXES)
+      TlsSetValue(g_fastanim_tls_idx, (LPVOID)0);
+    if (g_opt_log)
+      g_opt_log("Client Opt 8B (BoneTrim): yielded DrawAnimFrame prologue for FFI animation plugin compatibility");
+  }
+}
+
 void sj_dst_opt_win64_on_lua_close(lua_State *L)
 {
   if (!g_opt_exe_base)

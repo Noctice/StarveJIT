@@ -12,7 +12,7 @@
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
-当前版本：**v1.2.6** · 适配版本：**DST Build 765779（64 位）** — Windows（客户端及自建房）/ Linux & Steam Deck（Proton）/ Linux 专用服务器。
+当前版本：**v1.2.7** · 适配版本：**DST Build 765779（64 位）** — Windows（客户端及自建房）/ Linux & Steam Deck（Proton）/ Linux 专用服务器。
 
 ## 性能对比
 

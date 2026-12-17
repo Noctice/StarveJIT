@@ -161,7 +161,11 @@ static int32_t sj_srv_dir_tr_update(void *proxy)
 {
   typedef void (*tr_upd_fn)(void *comp);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
+  const uint8_t *ent;
   if (!comp) return -1;
+  ent = *(const uint8_t *const *)(comp + 0x18);
+  if (ent && *(void *const *)(ent + 0xd8) != *(void *const *)(ent + 0xe0))
+    return -1; /* STARVEJIT-AY: attached FollowerComponent::UpdatePosition can wake/sleep -> Lua */
   ((tr_upd_fn)(g_srv_base + g_srv_rvas->direct.fn_tr_update))(comp);
   return 0;
 }
@@ -1098,6 +1102,8 @@ static inline int sj_srv_setpos_safe(const uint8_t *tr, const uint8_t *phys,
      UpdateActiveState -> lua_pcall("OnPhysicsSleep"). */
   if (*(void *const *)(ent + 0xb0) != *(void *const *)(ent + 0xb8))
     return 0;
+  if (*(void *const *)(ent + 0xd8) != *(void *const *)(ent + 0xe0))
+    return 0; /* STARVEJIT-AY: attached mFollowers -> FollowerComponent::UpdatePosition -> Lua */
   ent_reg = (ent[0x1c9] != 0);
   if (ent_reg && sj_srv_ent_subtree_has_plat_children(ent))
     has_plat_children = 1;
@@ -1159,6 +1165,8 @@ static inline int sj_srv_setrot_safe(const uint8_t *tr)
   const uint8_t *phys;
   int has_plat_children, has_phys, vel_safe;
   if (!ent) return 0;
+  if (*(void *const *)(ent + 0xd8) != *(void *const *)(ent + 0xe0))
+    return 0; /* STARVEJIT-AY: attached mFollowers -> FollowerComponent::UpdatePosition -> Lua */
   has_plat_children = (*(void *const *)(ent + 0xb0) != *(void *const *)(ent + 0xb8)) ? 1 : 0;
   phys = *(const uint8_t *const *)(tr + 0x28);
   has_phys = (phys != NULL) ? 1 : 0;
@@ -1356,8 +1364,12 @@ static int32_t sj_srv_dir_tr_set_scale(void *proxy, double x, double y, double z
 {
   typedef void (*fn_t)(void *, const float[3]);
   uint8_t *comp = sj_srv_comp_resolve(proxy);
+  const uint8_t *ent;
   float s[3];
   if (!comp) return -1;
+  ent = *(const uint8_t *const *)(comp + 0x18);
+  if (ent && *(void *const *)(ent + 0xd8) != *(void *const *)(ent + 0xe0))
+    return -1; /* STARVEJIT-AY: UpdateTransform loops ent->mFollowers -> SetPosition -> Lua */
   s[0] = (float)x; s[1] = (float)y; s[2] = (float)z;
   ((fn_t)(g_srv_base + g_srv_rvas->direct.fn_tr_set_scale))(comp, s);
   return 0;

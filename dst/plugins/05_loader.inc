@@ -1,5 +1,12 @@
 /* --- Dependency Resolution & Stable Topological Sort --------------------- */
 
+static sj_dst_plugin_preload_cb g_sj_plugin_preload_cb = NULL;
+
+void sj_dst_plugins_set_preload_cb(sj_dst_plugin_preload_cb cb)
+{
+  g_sj_plugin_preload_cb = cb;
+}
+
 static int sj_is_builtin_service(const char *id)
 {
   return (strcmp(id, "vm.luajit") == 0 || strcmp(id, "io2") == 0);
@@ -482,6 +489,9 @@ int sj_dst_plugins_dispatch_mods(lua_State *L, int mods_idx)
 
     sj_plog(log_fn, "loading plugin '%s' (mod '%s', entry '%s')",
             m->id, m->modname, m->lua_entry);
+
+    if (g_sj_plugin_preload_cb)
+      g_sj_plugin_preload_cb(m->id, m->modname);
 
     sj_plugin_depth_delta(L, state_idx, +1);
     status = lua_pcall(L, 1, 0, 0);

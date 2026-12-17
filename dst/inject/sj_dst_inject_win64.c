@@ -209,6 +209,71 @@ static void sj_plugin_log_cb(const char *msg)
   sj_log("%s", msg);
 }
 
+static void sj_win64_plugin_preload_cb(const char *plugin_id, const char *modname)
+{
+  (void)plugin_id;
+  (void)modname;
+  if (g_profile && g_profile->is_client)
+    sj_dst_opt_win64_yield_draw_anim_frame();
+}
+
+static char g_sj_conflict_dlls[128] = { 0 };
+
+/* Detect conflicting third-party proxy/injector DLLs placed directly inside
+   <DST>\bin64\ (e.g. old 240FPS / HyperSmooth dinput8.dll, DontStarveLuaJIT2
+   winmm.dll / Injector.dll, iphlpapi.dll, version.dll). Checks ONLY the game's
+   own executable directory on disk so Windows System32 DLLs never match. */
+static void sj_detect_local_bin64_conflicts(void)
+{
+  static const struct {
+    const wchar_t *wname;
+    const char *aname;
+  } k_proxies[] = {
+    { L"dinput8.dll",   "dinput8.dll" },
+    { L"winmm.dll",     "winmm.dll" },
+    { L"Injector.dll",  "Injector.dll" },
+    { L"frida-gum.dll", "frida-gum.dll" },
+    { L"iphlpapi.dll",  "iphlpapi.dll" },
+    { L"version.dll",   "version.dll" },
+  };
+  wchar_t exe_dir[MAX_PATH];
+  DWORD len = GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
+  wchar_t *sep = NULL;
+  size_t i, pos = 0;
+
+  g_sj_conflict_dlls[0] = '\0';
+  if (len == 0 || len >= MAX_PATH)
+    return;
+  for (i = 0; i < len; i++) {
+    if (exe_dir[i] == L'\\' || exe_dir[i] == L'/')
+      sep = &exe_dir[i];
+  }
+  if (!sep)
+    return;
+  sep[1] = L'\0';
+
+  for (i = 0; i < sizeof(k_proxies) / sizeof(k_proxies[0]); i++) {
+    wchar_t cand[MAX_PATH];
+    DWORD attr;
+    if (_snwprintf(cand, MAX_PATH, L"%ls%ls", exe_dir, k_proxies[i].wname) < 0)
+      continue;
+    cand[MAX_PATH - 1] = L'\0';
+    attr = GetFileAttributesW(cand);
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+      int n = snprintf(g_sj_conflict_dlls + pos, sizeof(g_sj_conflict_dlls) - pos,
+                       "%s%s", pos ? ", " : "", k_proxies[i].aname);
+      if (n > 0 && pos + (size_t)n < sizeof(g_sj_conflict_dlls))
+        pos += (size_t)n;
+    }
+  }
+  if (g_sj_conflict_dlls[0] != '\0') {
+    sj_log("WARNING: conflicting local proxy DLL(s) detected in bin64 (%s) — "
+           "bypassing colliding Win64 C++ engine/render detours for safety; "
+           "please remove %s from bin64",
+           g_sj_conflict_dlls, g_sj_conflict_dlls);
+  }
+}
+
 static volatile LONG g_coload_luajit2_warned = 0;
 
 /* Cold-path-only check for co-loaded DontStarveLuaJIT2 (Injector.dll /
@@ -251,6 +316,10 @@ static void sj_build_win64_patches(int is_client, char *buf, size_t sz)
 {
   if (sj_env_is_false("STARVEJIT_DST_ENGINE_OPT")) {
     snprintf(buf, sz, "disabled");
+    return;
+  }
+  if (g_sj_conflict_dlls[0] != '\0') {
+    snprintf(buf, sz, "bypassed_conflict(%.96s)", g_sj_conflict_dlls);
     return;
   }
   if (is_client) {
@@ -666,6 +735,15 @@ static void sj_dst_openlibs(lua_State *L)
   lua_call(L, 1, 0);
 
   sj_warn_if_coloaded_luajit2("openlibs");
+  if (g_sj_conflict_dlls[0] != '\0') {
+    lua_getfield(L, LUA_GLOBALSINDEX, LUA_STARVEJITLIBNAME);
+    if (lua_istable(L, -1)) {
+      lua_pushstring(L, g_sj_conflict_dlls);
+      lua_setfield(L, -2, "conflict_dlls");
+    }
+    lua_pop(L, 1);
+  }
+  sj_dst_plugins_set_preload_cb(sj_win64_plugin_preload_cb);
   sj_dst_plugins_init(L, g_profile ? g_profile->is_client : 0, sj_plugin_log_cb);
 
   if (jit_env && strcmp(jit_env, "0") == 0) {
@@ -1273,12 +1351,16 @@ static void starvejit_dst_inject_init(void)
   }
 #endif
 
-  /* 5. Install Win64 DST unified C++ engine optimizations FIRST (client & server),
-        then client-only render & network-pacing hooks (Opt 3 / Opt 7 / Opt 8) SECOND. */
-  sj_dst_opt_win64_engine_init(g_exe_base, prof->timestamp, prof->is_client, NULL, sj_log);
-  sj_dst_opt_win64_server_set_chunk_load_cb(sj_telemetry_on_chunk_load);
-  if (prof->is_client)
-    sj_dst_opt_win64_install(g_exe_base, prof->is_client, sj_log);
+  /* 5. Detect conflicting local bin64 proxy DLLs (e.g. old 240FPS/HyperSmooth
+        dinput8.dll or residual winmm.dll) before installing C++ engine/render
+        detours so colliding C++ hooks are safely bypassed and warned in UI. */
+  sj_detect_local_bin64_conflicts();
+  if (g_sj_conflict_dlls[0] == '\0') {
+    sj_dst_opt_win64_engine_init(g_exe_base, prof->timestamp, prof->is_client, NULL, sj_log);
+    sj_dst_opt_win64_server_set_chunk_load_cb(sj_telemetry_on_chunk_load);
+    if (prof->is_client)
+      sj_dst_opt_win64_install(g_exe_base, prof->is_client, sj_log);
+  }
 
 #ifdef STARVEJIT_ORACLE_TRACE
   if (sj_oracle_is_active()) {

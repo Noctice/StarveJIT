@@ -979,6 +979,8 @@ static inline int sj_dir_setpos_check_leaf_safe_impl(const uint8_t *tr,
      (0x1298e0) -> UpdateActiveState -> OnPhysicsSleep. */
   if (*(void *const *)(ent + 0x90) != *(void *const *)(ent + 0x98))
     return 0;
+  if (*(void *const *)(ent + 0xb0) != *(void *const *)(ent + 0xb8))
+    return 0; /* STARVEJIT-AY: Linux ent->mFollowers [ent+0xb0..0xb8] -> UpdatePosition -> Lua */
   if (ent[0x1b1] != 0u) {
     const uint8_t *sim = *(const uint8_t *const *)(ent + 0xc8);
     const uint8_t *em  = sim ? *(const uint8_t *const *)(sim + 0xa0) : NULL;
@@ -1047,6 +1049,8 @@ static inline int sj_dir_setrot_check_leaf_safe_impl(const uint8_t *tr)
   int has_plat_children, has_phys, vel_safe;
   if (!tr || !ent)
     return 0;
+  if (*(void *const *)(ent + 0xb0) != *(void *const *)(ent + 0xb8))
+    return 0; /* STARVEJIT-AY: Linux ent->mFollowers [ent+0xb0..0xb8] -> UpdatePosition -> Lua */
   has_plat_children = (*(void *const *)(ent + 0x90) != *(void *const *)(ent + 0x98)) ? 1 : 0;
   phys = *(const uint8_t *const *)(tr + 0x28);
   has_phys = (phys != NULL) ? 1 : 0;

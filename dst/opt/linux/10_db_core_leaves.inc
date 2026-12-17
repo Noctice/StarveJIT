@@ -1283,8 +1283,12 @@ static int32_t sj_dir_transform_set_scale(void *proxy, double sx, double sy, dou
 {
   typedef void (*tr_setscale_fn)(void *comp, const float *sc);
   uint8_t *comp = *(uint8_t **)((uint8_t *)proxy + 0x08);
+  const uint8_t *ent;
   float sc[3];
   if (!comp) return -1;
+  ent = *(const uint8_t *const *)(comp + 0x18);
+  if (ent && *(void *const *)(ent + 0xb0) != *(void *const *)(ent + 0xb8))
+    return -1; /* STARVEJIT-AY: Linux UpdateTransform (0x15095d) loops ent->mFollowers -> Lua */
   sc[0] = (float)sx; sc[1] = (float)sy; sc[2] = (float)sz;
   ((tr_setscale_fn)(g_opt_pie + DST_OFF_DB_TRANSFORM_SETSCALE_FN))(comp, sc);
   return 0;
@@ -1764,7 +1768,11 @@ static int32_t sj_dir_transform_update(void *proxy)
 {
   typedef void (*comp_void_fn)(void *comp);
   uint8_t *comp = sj_resolve_comp_proxy((uint8_t *)proxy);
+  const uint8_t *ent;
   if (!comp) return -1;
+  ent = *(const uint8_t *const *)(comp + 0x18);
+  if (ent && *(void *const *)(ent + 0xb0) != *(void *const *)(ent + 0xb8))
+    return -1; /* STARVEJIT-AY: Linux UpdateTransform (0x15095d) loops ent->mFollowers -> Lua */
   ((comp_void_fn)(g_opt_pie + DST_OFF_DB_TRANSFORM_UPDATE_FN))(comp);
   return 0;
 }

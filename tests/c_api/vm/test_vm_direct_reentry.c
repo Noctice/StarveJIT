@@ -2662,17 +2662,8 @@ static void r5_lua_frame_stkov_hook(lua_State *L, lua_Debug *ar)
 
 static int l_r5_fill_near_maxstack(lua_State *L)
 {
-  int rem = (int)lua_tointeger(L, 1);
-  assert(lua_checkstack(L, 6020) == 1);
-  for (int i = 0; i < 6000; i++)
-    lua_pushnil(L);
-  if (rem > 1) {
-    lua_pushcfunction(L, l_r5_fill_near_maxstack);
-    lua_pushinteger(L, rem - 1);
-    lua_call(L, 1, 0);
-    return 0;
-  }
-  /* At depth 349 (~2,094,700 slots used out of LUAI_MAXSTACK=2,097,152, ~2,450 avail):
+  /* Invoked at ~2,094,700 slots used out of LUAI_MAXSTACK=2,097,152 (~2,450 avail)
+  ** via pure-Lua vararg recursion (staying well under LUAI_MAXCCALLS=200 C frames):
   ** 1) Tier-2 vm_jit_ccall probe (mode=2) hitting LJ_STACK_MAX overflow.
   ** 2) Direct-Bridge probe (mode=10) hitting LJ_STACK_MAX overflow.
   ** 3) Pure Lua frame (curr_funcisL==1, jit_base==NULL) via LUA_MASKCALL hook. */
@@ -2916,12 +2907,23 @@ static void test_r5_vm_cpgrowstack_cpcall_and_resume(void)
     assert(luaL_dostring(L, script) == 0);
     assert((g_r5_events & 1) != 0);
 
-    /* Fill L near LUAI_MAXSTACK (349 * 6002 = ~2,094,700 slots) and trigger LJ_STACK_MAX
-    ** overflow via lua_checkstack(L, 4000) in vm_jit_ccall (mode=2), Direct-Bridge (mode=10),
-    ** and pure-Lua curr_funcisL==1 hook frame (bit 32)! */
+    /* Fill L near LUAI_MAXSTACK (300 * ~6,982 = ~2,094,600 slots, within LUAI_MAXCCALLS=200)
+    ** via pure-Lua vararg frames and trigger LJ_STACK_MAX overflow via lua_checkstack(L, 4000)
+    ** in vm_jit_ccall (mode=2), Direct-Bridge (mode=10), and pure-Lua hook frame (bit 32)! */
     lua_pushcfunction(L, l_r5_fill_near_maxstack);
-    lua_pushinteger(L, 349);
-    assert(lua_pcall(L, 1, 0, 0) == 0);
+    lua_setglobal(L, "r5_probe_near_maxstack");
+    assert(luaL_dostring(L,
+      "local pad = {}\n"
+      "for i = 1, 6980 do pad[i] = false end\n"
+      "local function fill_lua(rem, ...)\n"
+      "  if rem > 1 then\n"
+      "    local r = fill_lua(rem - 1, unpack(pad))\n"
+      "    return r\n"
+      "  end\n"
+      "  r5_probe_near_maxstack()\n"
+      "  return 0\n"
+      "end\n"
+      "assert(fill_lua(300, unpack(pad)) == 0)\n") == 0);
     assert((g_r5_events & (2 | 4 | 32)) == (2 | 4 | 32));
 
     g_r5_oom = NULL;
