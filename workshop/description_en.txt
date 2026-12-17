@@ -1,7 +1,7 @@
 [h1]StarveJIT[/h1]
 
 A high-performance engine replacement for [i]Don't Starve Together[/i] — dramatically higher frame rates, lower frame spikes, broad encrypted/giant mod compatibility, and drop-in LuaJIT plugin support.
-Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.5[/b]
+Supported build: [b]DST Build 765779 (64-bit)[/b] (Windows Client & Self-Hosted / Linux & Steam Deck / Linux Dedicated Server) | Current version: [b]v1.2.6[/b]
 
 [h2]Performance Comparison[/h2]
 Sustained stress test: 1,504 persistent active entities on screen (781 invincible multi-faction fighting mobs, 50 continuously firing Houndius Shootius turrets, 38 powered Winona's Catapults, 375 active critters, and 50 Scaled Furnaces plus bushes/flowers — zero extinguishing, zero freezing, zero deaths). 10s warmup followed by 20s pure steady-state recording using the same probe script (median of 3 runs):
@@ -70,7 +70,7 @@ Tested builds (all default settings): Vanilla DST (Build 765779), HyperCore Serv
 
 [h2]Compatibility[/h2]
 [list]
-[*]Supports encrypted, obfuscated, and giant content mods (such as [i]Island Adventures[/i] and [i]Tropical Experience[/i]) out of the box.
+[*]Supports encrypted, obfuscated, and giant content mods (such as [i]Island Adventures[/i], [i]Xuan'er[/i], and [i]Tropical Experience[/i]) out of the box.
 [*]Drop-in client compatibility with popular DontStarveLuaJIT2 plugins — including Fast Loading, Chinese IME Compat, DST Animation Interpolation, and FmodLimit (off by default on dedicated servers; configurable via [b]STARVEJIT_DST_PLUGINS=0|1[/b]).
 [*][b]Not currently compatible (do not co-install):[/b] other native engines or DLL injectors, including [b]DontStarveLuaJIT2[/b], [b]HyperSmooth[/b] (Pure / Pro), and [b]HyperCore[/b] (disable their companion mods and remove leftover proxy DLLs such as [b]dinput8.dll[/b], [b]winmm.dll[/b], and [b]iphlpapi.dll[/b] from your DST [b]bin64/[/b] folder to avoid hook conflicts, frame drops, or crashes); as well as the [b]Stutter-Free Loading[/b] plugin (automatically skipped safely). Broader compatibility will be added gradually.
 [*]Same world generation and save format as Vanilla; safe to install or remove at any time.
@@ -92,6 +92,12 @@ Crash reporting is on by default. Sentry receives unfiltered logs, Lua locals, m
 Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/docs/windows-crash-reporting.md]docs/windows-crash-reporting.md[/url]
 
 [h2]Recent Updates[/h2]
+[b]v1.2.6[/b] — 2026-12-17
+[list]
+[*]Fixed Ice Flingomatic and projectile landing drift at 2x+ game speed, and tuned client packet pacing so movement prediction feels crisp when lag compensation is enabled.
+[*]Fixed polymorphic loop hangs with mods such as [i]True Range+[/i], and verified full server + client multiplayer compatibility with [i]Xuan'er[/i] (workshop-3014076942).
+[*]Completed multi-round VM/JIT & engine stability hardening (Direct-Bridge re-entry stack sync, Tier-1 write-barrier safety, GC-free dirty-event probing, and Win64 SpawnPrefab error handling) plus console-typo crash-report filtering with zero performance regression.
+[/list]
 [b]v1.2.5[/b] — 2026-12-16
 [list]
 [*]Full Windows & Linux VM feature parity: enabled the Tier-1 Baseline Method JIT and the lean Tier-2 fast C-call trampoline on Windows 64-bit (Client, Self-Hosted, and Dedicated Server), cutting Trace JIT pressure by ~16% and lowering P95/peak frame spikes in heavy polymorphic/modded worlds with native Win64 SEH exception unwinding.
@@ -103,11 +109,6 @@ Details & opt-out guide: [url=https://github.com/f1sherb0y/StarveJIT/blob/main/d
 [*]Fixed intermittent Windows crashes during entity position/teleport updates, and added a zero-overhead guard against a vanilla engine double-remove crash (preserving full performance).
 [*]Fixed startup errors on Windows-obfuscated mods (such as Colorful Helper / workshop-2845329337) caused by MSVC floating-point literal tie-breaking parity, and aligned bitwise library isolation with Vanilla DST.
 [*]Improved the Windows diagnostic script and crash reporter to prioritize the DST Client over Dedicated Server installs, parse mod version lines accurately, and ignore missing-token server startup refusals.
-[/list]
-[b]v1.2.3[/b] — 2026-12-15
-[list]
-[*]Fixed Steam Workshop virtual-filesystem (VFS) script loading so mods like [i]Island Adventures[/i] that load Workshop scripts or save data via virtual paths run seamlessly on both Dedicated Servers and Windows Clients with zero performance overhead.
-[*]Restored native module-loader sandboxing and strengthened automated IR type-safety checks for long-running modded worlds.
 [/list]
 For earlier releases and full technical details, see [url=https://github.com/f1sherb0y/StarveJIT/blob/main/CHANGELOG.md]CHANGELOG.md[/url].
 

@@ -2,6 +2,22 @@
 
 All notable changes to **StarveJIT** will be documented in this file.
 
+## [1.2.6] - 2026-12-17
+
+Gameplay & simulation fixes (2×/high-speed projectile substep scaling, lag-compensation `NetPace` responsiveness, and *True Range+* polymorphic loop hang fix), deep multi-round VM/JIT & DST engine stability hardening, verified *【璇儿】Xuaner* (`workshop-3014076942`) server+client compatibility, and zero-overhead codebase modularization for **Don't Starve Together Build `765779` (64-bit)**.
+
+- **Upgrade note**: Recommended for all Windows and Linux users — fixes Ice Flingomatic / projectile landing offsets at `>= 2x` game speed, eliminates sluggish movement prediction ("heavy character feel") when lag compensation is enabled, fixes *True Range+* infinite-loop hangs, and hardens Direct-Bridge / Tier-1 MJIT / NetVar / Bullet edge cases at zero hot-path overhead. Quit DST and run the updated `install_windows.bat` (or `bash install_proton.sh` / `bash install_linux.sh --server`) to overwrite in place; no need to uninstall first.
+- **Gameplay, Simulation & Mod Compatibility Fixes (`dst/opt/linux/`, `dst/opt/win64_engine/`, `dst/opt/win64_client/`, `vm/src/mjit/`)**:
+  - **2× / High-Speed Bullet Substep Scaling:** Scaled the dynamic Bullet physics `maxSubSteps` cap with `dt / (1/30)` on both Linux and Win64 so `TheSim:SetTimeScale(2+)` (and fast-ticking mods) step projectiles accurately without Ice Flingomatic snowball landing drift.
+  - **Lag-Compensation (`NetPace`) Movement Responsiveness:** Tuned Win64 Client `Opt 3` `NetPace` packet pacing so local movement-prediction (`locomotor`) acknowledgements never queue behind deferred construction slices, eliminating sluggish character feel (e.g., Wolfgang / Mighty form) with lag compensation enabled.
+  - ***True Range+* Polymorphic Hang Fix & *【璇儿】Xuaner* Compatibility:** Fixed a Tier-1 MJIT polymorphic call/loop interaction triggered by *True Range+* (`0` hangs across all 7 reproduction cases under `MJIT=1/0`), and verified full end-to-end compatibility with *【璇儿】Xuaner* (`workshop-3014076942` v6.2.5, character `moyuxuanli` + 208 prefabs) across Linux Dedicated Server and live Windows 64-bit Server + Steam Client multiplayer.
+- **VM, Direct-Bridge & Engine Stability Hardening (`vm/src/`, `dst/opt/`, `dst/reporter/`)**:
+  - **Direct-Bridge (`IR_CALLXS`) & Tier-1 MJIT Safety:** Synchronized `L->base = jb` across frameless C-API re-entry slow paths (`lj_api.c`, `lj_state.c`), added cold black-table tombstone write-barrier protection (`mjit_h_anybarriert`) in inline `FF_rawset`, emitted exact SysV DWARF CFA transitions around `STUB_CALL_IC`, added zero-hot-cost cold snapshot frame recovery (`sj_ccall_recover_frames`) while skipping synthetic `vm_jit_ccall_c` frames during `xpcall`/unwind, and guarded `lj_err_mem` `trace_exit_cp` OOM and cross-coroutine `sj_ccall_reenter_end` stack sweeps.
+  - **GC-Free Engine Probes & Win64 Error Parity:** Added zero-allocation `starvejit_find_interned_str_pin` so `EntityManager::WallUpdate` dirty-event filtering and `OnPhysicsWake` probes never trigger GC inside `IR_CALLXS` / raw pointer spans; delegated Win64 `SimProxy:SpawnPrefab` Luna errors through `cSimulation::CallLuaFunction`; hardened `Class(props)` / `strict.lua` metatable guards, out-of-band tile invalidation, and 512-item Bullet DBVT frontier preservation.
+  - **Crash Reporter Noise Filtering (`dst/reporter/log.cpp`):** Filtered interactive console typo `LUA ERROR` traces (`STARVEJIT-6S`) from telemetry noise.
+- **Zero-Overhead Codebase Modularization (`vm/src/{mjit,profiler,luac51}/`, `dst/opt/{linux,win64_engine,win64_client}/`, `dst/plugins/`, `tools/{bin_cfg,sjprof_lib,release}/`, `docs/ARCHITECTURE_MAP.md`)**:
+  - Split monolithic C/Python modules and test suites into domain-organized `< 3,000`-line slices enforced by `tools/check_repo_invariants.py` with bit-identical `.text` machine code.
+
 ## [1.2.5] - 2026-12-16
 
 Full **Windows x64 ↔ Linux x64 StarveJIT VM parity** (enabling the Tier-1 Baseline Method JIT `SJ_HAS_MJIT=1` and the lean Tier-2 fast C-call trampoline `lj_vm_jit_ccall_c` on Win64 via a unified internal ABI + Win64 SEH), self-contained pure-C zero-dependency `MSVCR90` `strtod` literal parity, Klei DST Lua 5.1.4 `luaO_chunkid`/bytecode parity, and crash-reporter `LogUpLoad` filtering (`STARVEJIT-6J`) for **Don't Starve Together Build `765779` (64-bit)**.

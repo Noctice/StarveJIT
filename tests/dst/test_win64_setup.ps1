@@ -191,7 +191,7 @@ try {
         [IO.File]::WriteAllText((Join-Path $sOldGame 'bin64\dontstarve_steam_x64.exe'), 'MZ')
         [IO.File]::WriteAllText((Join-Path $sNewGame 'bin64\dontstarve_steam_x64.exe'), 'MZ')
         [IO.File]::WriteAllText((Join-Path $subOld 'SteamLibrary\steamapps\appmanifest_322330.acf'), "`"AppState`"`n{`n`t`"installdir`"`t`"Don't Starve Together`"`n`t`"buildid`"`t`"16244386`"`n}`n")
-        [IO.File]::WriteAllText((Join-Path $subNew 'SteamLibrary\steamapps\appmanifest_322330.acf'), "`"AppState`"`n{`n`t`"installdir`"`t`"Don't Starve Together`"`n`t`"buildid`"`t`"27075228`"`n}`n")
+        [IO.File]::WriteAllText((Join-Path $subNew 'SteamLibrary\steamapps\appmanifest_322330.acf'), "`"AppState`"`n{`n`t`"installdir`"`t`"Don't Starve Together`"`n`t`"buildid`"`t`"999999999`"`n}`n")
         & subst "${dOld}:" $subOld
         & subst "${dNew}:" $subNew
         try {
@@ -206,7 +206,7 @@ try {
             if ([IO.File]::Exists((Join-Path $sNewGame 'bin64\dbghelp.dll'))) {
                 throw "batch uninstall failed to remove from higher buildid on ${dNew}:"
             }
-            "PASS batch multi-library buildid scan (${dNew}: 27075228 beats ${dOld}: 16244386)"
+            "PASS batch multi-library buildid scan (${dNew}: 999999999 beats ${dOld}: 16244386)"
         } finally {
             & subst "${dOld}:" /d 2>$null
             & subst "${dNew}:" /d 2>$null

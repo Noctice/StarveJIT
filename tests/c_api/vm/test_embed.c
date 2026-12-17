@@ -1323,8 +1323,8 @@ int main(int argc, char **argv)
 
   /* 10. Verify starvejit_check_components_no_field (DST P0-3, A-04, A-16). */
   {
-    const void *mt_ptrs[16];
-    uint8_t mt_states[16];
+    const void *mt_ptrs[64];
+    uint8_t mt_states[64];
     const void *class_idx_fn;
     int ents_idx;
     memset(mt_ptrs, 0, sizeof(mt_ptrs));
@@ -1370,29 +1370,29 @@ int main(int argc, char **argv)
     ents_idx = lua_gettop(L) - 1;
 
     /* Run twice each to test BOTH uncached classification AND cached mt_states[] hits! */
-    assert(starvejit_check_components_no_field(L, ents_idx, 1, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
-    assert(starvejit_check_components_no_field(L, ents_idx, 1, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
-    assert(starvejit_check_components_no_field(L, ents_idx, 2, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
-    assert(starvejit_check_components_no_field(L, ents_idx, 2, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
-    assert(starvejit_check_components_no_field(L, ents_idx, 3, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
-    assert(starvejit_check_components_no_field(L, ents_idx, 3, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
-    assert(starvejit_check_components_no_field(L, ents_idx, 4, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
-    assert(starvejit_check_components_no_field(L, ents_idx, 5, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == -1);
-    assert(starvejit_check_components_no_field(L, ents_idx, 6, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == -1);
-    assert(starvejit_check_components_no_field(L, ents_idx, 7, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
-    assert(starvejit_check_components_no_field(L, ents_idx, 7, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
-    assert(starvejit_check_components_no_field(L, ents_idx, 8, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
-    assert(starvejit_check_components_no_field(L, ents_idx, 9, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == -1);
-    assert(starvejit_check_components_no_field(L, ents_idx, 10, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
-    assert(starvejit_check_components_no_field(L, ents_idx, 10, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
-    assert(starvejit_check_components_no_field(L, ents_idx, 11, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
-    assert(starvejit_check_components_no_field(L, ents_idx, 11, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 0);
-    assert(starvejit_check_components_no_field(L, ents_idx, 12, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
-    assert(starvejit_check_components_no_field(L, ents_idx, 12, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 15) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 1, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 1, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 2, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 2, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 3, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 3, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 4, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 5, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == -1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 6, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == -1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 7, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 7, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 8, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 9, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == -1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 10, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 10, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 11, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 11, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 0);
+    assert(starvejit_check_components_no_field(L, ents_idx, 12, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 1);
+    assert(starvejit_check_components_no_field(L, ents_idx, 12, "OnEntityWake", 12, class_idx_fn, mt_ptrs, mt_states, 63) == 1);
     /* Verify canonical mt_states values match SJ_COMP_MT_SAFE=1, UNSAFE=2, PROP=3. */
     {
       int saw_safe = 0, saw_unsafe = 0, saw_prop = 0, k;
-      for (k = 0; k < 16; k++) {
+      for (k = 0; k < 64; k++) {
         if (mt_states[k] == SJ_COMP_MT_SAFE) saw_safe = 1;
         else if (mt_states[k] == SJ_COMP_MT_UNSAFE) saw_unsafe = 1;
         else if (mt_states[k] == SJ_COMP_MT_PROP) saw_prop = 1;
